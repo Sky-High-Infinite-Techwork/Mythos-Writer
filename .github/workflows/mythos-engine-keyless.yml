@@ -132,13 +132,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here

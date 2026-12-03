@@ -673,6 +673,10 @@ elif "/actions/workflows/" in url:
         out("FAKE_GH_NONE")
 elif "/jobs" in url:
     out("FAKE_GH_JOBS")
+elif url.count("/") == 2 and url.startswith("repos/"):  # repos/<owner>/<repo>: --jq '[full_name, private, owner] | join(" ")'
+    if int(os.environ.get("FAKE_GH_REPO_RC", "0")):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    sys.stdout.write(os.environ.get("FAKE_GH_REPO", url[len("repos/"):] + " true SkyyPlayz"))
 else:
     sys.exit(9)
 '''
@@ -815,7 +819,7 @@ class Box:
             "HOME": self.root, "GIT_CONFIG_GLOBAL": self.gitconfig, "GIT_CONFIG_NOSYSTEM": "1",
             "GITHUB_OUTPUT": self.out, "GITHUB_ENV": self.envf, "RUNNER_TEMP": self.tmp, "LANES_LOG": self.log,
             "FAKE_GH_LOG": self.ghlog, "FAKE_WF_DIR": WF, "PY": sys.executable, "LANG": "C.UTF-8",
-            "GITHUB_WORKSPACE": self.root,
+            "GITHUB_WORKSPACE": self.root, "DATA_REPO": OPS,
         }
         e.update(extra)
         return e
@@ -1403,10 +1407,11 @@ class BusyBehaviour(Sandboxed):
 _TOK = re.compile(r"\s*(?:(\'(?:[^']|'')*\')|(==|!=|&&|\|\||!|\(|\))|([A-Za-z_][A-Za-z0-9_.\-]*)(\(\))?)")
 
 
-def gh_if(expr, ctx, failed=False):
+def gh_if(expr, ctx, failed=False, cancelled=False):
     """Evaluate a GitHub `if:` (the subset these workflows use) against ctx (dotted name -> string). A missing name is
     '' as on GitHub; == and != compare strings case-insensitively; && and || return an operand. failed: an earlier
-    step of the job failed (success() is false, failure() is true)."""
+    step of the job failed (success() is false, failure() is true). cancelled: the run was cancelled (cancelled() is
+    true, success() and failure() are false; always() stays true: that is why a write job must not use it)."""
     toks, pos, expr = [], 0, expr.strip()
     while pos < len(expr):
         m = _TOK.match(expr, pos)
@@ -1421,7 +1426,8 @@ def gh_if(expr, ctx, failed=False):
             fn = m.group(3)
             if fn not in ("always", "cancelled", "success", "failure"):
                 raise AssertionError(f"unknown function {fn}")
-            toks.append(("s", {"always": True, "cancelled": False, "success": not failed, "failure": failed}[fn]))
+            toks.append(("s", {"always": True, "cancelled": cancelled, "success": not failed and not cancelled,
+                               "failure": failed and not cancelled}[fn]))
         else:
             name = m.group(3)
             if name in ("true", "false"):
@@ -1482,21 +1488,21 @@ def gh_if(expr, ctx, failed=False):
 _STATUS_FN = re.compile(r"\b(?:always|success|failure|cancelled)\s*\(\s*\)")
 
 
-def job_runs(expr, ctx, needs_ok=True):
+def job_runs(expr, ctx, needs_ok=True, cancelled=False):
     """Whether a job runs. As on GitHub, a job `if:` with no status function gets an implicit success(): it is
     skipped when a job it needs failed."""
     if not _STATUS_FN.search(expr):
         expr = f"success() && ({expr})"
-    return gh_if(expr, ctx, failed=not needs_ok)
+    return gh_if(expr, ctx, failed=not needs_ok, cancelled=cancelled)
 
 
-def step_runs(st, ctx, failed=False):
+def step_runs(st, ctx, failed=False, cancelled=False):
     """Whether a step runs. As on GitHub, an `if:` with no status function gets an implicit success(): after an
     earlier failure in the job it is skipped."""
     expr = str(st.get("if") or "true")
     if not _STATUS_FN.search(expr):
         expr = f"success() && ({expr})"
-    return gh_if(expr, ctx, failed)
+    return gh_if(expr, ctx, failed, cancelled)
 
 
 class StageConditions(Sandboxed):
@@ -1647,6 +1653,185 @@ class StageConditions(Sandboxed):
         self.assertFalse(job_runs("a == 'x'", c, needs_ok=False))
         self.assertTrue(job_runs("always() && a == 'x'", c, needs_ok=False))
         self.assertTrue(job_runs("!cancelled() && a == 'x'", c, needs_ok=False))
+        # a cancelled run (R3): always() is still true, cancelled() is true, success() and failure() are false
+        self.assertTrue(gh_if("always()", c, cancelled=True))
+        self.assertFalse(gh_if("!cancelled()", c, cancelled=True))
+        self.assertTrue(gh_if("!cancelled()", c))
+        self.assertFalse(job_runs("a == 'x'", c, cancelled=True))
+        self.assertFalse(gh_if("success() || failure()", c, cancelled=True))
+        self.assertFalse(gh_if("failure()", c, failed=True, cancelled=True))
+
+
+
+# ================================================================ R3: a failed guard stops every state step; a cancelled run stops writes
+LOG_ONLY = ("privlog", "Public result (pass/fail only)")  # the two steps that may follow a failed guard or marker
+
+
+def step_key(st):
+    return st.get("id") or st.get("name")
+
+
+def written_outputs(st):
+    """The output names a step writes to $GITHUB_OUTPUT (assumed 'true' in the simulations: the worst case)."""
+    run = st.get("run") or ""
+    return set(re.findall(r'echo "(\w+)=', run)) if "GITHUB_OUTPUT" in run else set()
+
+
+def base_ctx():
+    """Everything fine around the job: admitted, a ready pass tick with work of every kind, gate pushed."""
+    ctx = {"github.ref": "refs/heads/main", "needs.admit.result": "success", "needs.admit.outputs.enabled": "true",
+           "needs.admit.outputs.fix": "on", "needs.tick.result": "success", "needs.gate.result": "success",
+           "needs.publish.result": "success", "needs.gate.outputs.changed": "true", "needs.gate.outputs.pushed": "true",
+           "steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true"}
+    for k in ("mode", "ready", "act", "plan", "fix", "work"):
+        ctx[f"needs.tick.outputs.{k}"] = "pass" if k == "mode" else "true"
+    for k in ("gate_busy", "plan_busy", "fix_busy"):
+        ctx[f"needs.tick.outputs.{k}"] = "false"
+    return ctx
+
+
+def simulate(job, fail_at=None, cancel_after=None):
+    """Walk one job's steps with GitHub's rules. Every step that runs succeeds and (worst case) sets each of its
+    outputs to 'true'. fail_at: a substring of the step's script; that step fails and later steps see failed.
+    cancel_after: same, but the run is cancelled right after that step. Returns the keys of the steps that ran."""
+    ctx, failed, cancelled, ran = base_ctx(), False, False, []
+    for st in LANES_DOC["jobs"][job]["steps"]:
+        key = step_key(st)
+        if not step_runs(st, ctx, failed, cancelled):
+            if st.get("id"):
+                ctx[f"steps.{st['id']}.outcome"] = "skipped"
+            continue
+        ran.append(key)
+        run = st.get("run") or ""
+        bad = fail_at is not None and fail_at in run
+        if st.get("id"):
+            ctx[f"steps.{st['id']}.outcome"] = "failure" if bad else "success"
+            if not bad:
+                for name in written_outputs(st):
+                    ctx.setdefault(f"steps.{st['id']}.outputs.{name}", "true")
+        failed = failed or bad
+        cancelled = cancelled or (cancel_after is not None and cancel_after in run)
+    return ran
+
+
+class GuardStopsState(unittest.TestCase):
+    """R3 (Critic must-fix 1, Shield-Codex must-fix 4, Critic S2): a failed cutover guard or marker hard-stops every
+    step that reads, packs, persists or posts from the data repo's engine-state. Only the private log and the public
+    pass/fail line may still run."""
+
+    JOBS = {"tick": "data_repo_cutover.py guard", "gate": "data_repo_cutover.py marker", "plan": "data_repo_cutover.py marker",
+            "fix": "data_repo_cutover.py marker", "publish": "data_repo_cutover.py marker", "act": "data_repo_cutover.py marker"}
+
+    def test_every_job_that_touches_state_has_a_guard_or_marker_step_with_an_id(self):
+        for job, needle in self.JOBS.items():
+            hits = [s for s in LANES_DOC["jobs"][job]["steps"] if needle in (s.get("run") or "")]
+            self.assertEqual(len(hits), 1, job)
+            self.assertEqual(hits[0].get("id"), "guard" if job == "tick" else "marker", job)
+
+    def test_after_a_failed_guard_or_marker_only_the_log_and_the_result_run(self):
+        for job, needle in self.JOBS.items():
+            ran = simulate(job, fail_at=needle)
+            self.assertTrue(set(ran) & {"privlog"}, (job, ran))  # the failure is still logged privately
+            extra = [k for k in ran[ran.index("guard" if job == "tick" else "marker") + 1:] if k not in LOG_ONLY]
+            self.assertEqual(extra, [], (job, "ran after the failed guard/marker", extra))
+
+    def test_the_same_jobs_do_persist_and_post_when_the_guard_passes(self):
+        # the simulation is not vacuous: without the failure the state steps run
+        want = {"tick": ("WAKE lines (to logs/engine/wake.jsonl + annotations)", "pack", "persist"),
+                "gate": ("pass", "pack", "persist"), "plan": ("pass", "pack", "persist"),
+                "fix": ("round", "push", "pack", "persist"),
+                "publish": ("Publish mythos/final-gate", "WAKE lines (annotations only; the next tick's publish persists its alert record)"),
+                "act": ("proof", "Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)")}
+        for job, keys in want.items():
+            ran = simulate(job)
+            for k in keys:
+                self.assertIn(k, ran, (job, ran))
+
+    def test_pack_and_persist_each_need_the_guard_or_marker_themselves(self):
+        # defence in depth: persist does not rely on pack alone
+        for job in ("tick", "gate", "plan", "fix"):
+            gate_id = "guard" if job == "tick" else "marker"
+            for key in ("pack", "persist"):
+                self.assertIn(f"steps.{gate_id}.outcome == 'success'", str(step(LANES_DOC, job, key)["if"]), (job, key))
+        for key in ("WAKE lines (to logs/engine/wake.jsonl + annotations)",):
+            self.assertIn("steps.guard.outcome == 'success'", str(step(LANES_DOC, "tick", key)["if"]))
+        self.assertIn("steps.marker.outcome == 'success'", str(step(LANES_DOC, "fix", "WAKE lines")["if"]))
+
+    def test_the_guard_error_no_longer_claims_nothing_is_written(self):
+        run = step(LANES_DOC, "tick", "guard")["run"]
+        self.assertNotIn("nothing read or written", run)
+        self.assertIn("reads, packs and persists no engine state", run)
+
+
+class CancelledRun(unittest.TestCase):
+    """R3 (Critic must-fix 2): a cancelled run starts no fix round, PROOF post, auto-merge arm or check-run publish."""
+
+    def ctx(self):
+        return base_ctx()
+
+    def test_fix_act_and_publish_do_not_use_always(self):
+        for job in ("fix", "act", "publish"):
+            self.assertNotIn("always()", cond(LANES_DOC["jobs"][job]), job)
+            self.assertIn("!cancelled()", cond(LANES_DOC["jobs"][job]), job)
+
+    def test_a_cancelled_run_starts_none_of_them_but_a_red_tick_still_does(self):
+        for job in ("fix", "act", "publish"):
+            expr = str(LANES_DOC["jobs"][job]["if"])
+            for needs_ok in (True, False):
+                self.assertFalse(job_runs(expr, self.ctx(), needs_ok, cancelled=True), (job, needs_ok))
+            self.assertTrue(job_runs(expr, self.ctx(), needs_ok=False), job)  # the `!cancelled()` reading of always()
+            self.assertTrue(job_runs(expr, self.ctx(), needs_ok=True), job)
+
+    def test_gate_plan_and_chain_were_already_cancel_safe(self):
+        for job in ("gate", "plan", "chain"):
+            self.assertNotIn("always()", cond(LANES_DOC["jobs"][job]), job)
+            self.assertIn("!cancelled()", cond(LANES_DOC["jobs"][job]), job)
+
+    def test_a_cancel_inside_a_job_stops_its_write_steps(self):
+        writes = {"act": ("proof", "Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)"),
+                  "publish": ("Publish mythos/final-gate",),
+                  "fix": ("round", "push")}
+        cancel_after = {"act": "data_repo_cutover.py marker", "publish": "data_repo_cutover.py marker",
+                        "fix": "data_repo_cutover.py marker"}
+        for job, steps in writes.items():
+            full = simulate(job)
+            for k in steps:
+                self.assertIn(k, full, (job, k))  # not vacuous
+            ran = simulate(job, cancel_after=cancel_after[job])
+            for k in steps:
+                self.assertNotIn(k, ran, (job, k, "ran after a cancel"))
+        # act: a cancel after PROOF started must not arm (the Arm step used always())
+        ran = simulate("act", cancel_after="nogrok_engine_proof.py")
+        self.assertIn("proof", ran)
+        self.assertNotIn("Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)", ran)
+        # while a failed PROOF step still lets arming run (the step's own intent)
+        ran = simulate("act", fail_at="nogrok_engine_proof.py")
+        self.assertIn("Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)", ran)
+
+    def test_state_is_still_saved_after_a_cancel(self):
+        # a cancel is not a guard failure: the jobs that persist their own state still do (their steps keep always())
+        ran = simulate("gate", cancel_after="nogrok_final_gate.py")
+        self.assertIn("persist", ran)
+
+
+class StaticPins(unittest.TestCase):
+    """R3 softs: Critic S1 (the admit DATA_REPO_VAR mapping) and S4 (every job's permissions)."""
+
+    def test_admit_maps_the_writer_variable_for_the_empty_check(self):
+        env = step(LANES_DOC, "admit", "gate")["env"]
+        self.assertEqual(env["DATA_REPO_VAR"], "${{ vars.MYTHOS_DATA_REPO }}")  # no fallback: unset means red
+        self.assertEqual(LANES_DOC["env"]["DATA_REPO"], "${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}")
+        self.assertEqual(LANES_DOC["env"]["MYTHOS_DATA_REPO"], LANES_DOC["env"]["DATA_REPO"])
+
+    def test_every_jobs_permissions_are_pinned(self):
+        want = {"admit": {}, "tick": {"contents": "read", "actions": "read"}, "gate": {"contents": "read"},
+                "plan": {"contents": "read"}, "publish": {"contents": "read"}, "act": {"contents": "read"},
+                "fix": {"contents": "read"}, "chain": {"actions": "write"}}
+        self.assertEqual({n: (j.get("permissions") if "permissions" in j else None) for n, j in LANES_DOC["jobs"].items()}, want)
+        self.assertEqual({n: j.get("permissions") for n, j in KEYLESS_DOC["jobs"].items()},
+                         {"admit": {}, "tests": {"contents": "read"}})
+        self.assertEqual(LANES_DOC["permissions"], {})
+        self.assertEqual(KEYLESS_DOC["permissions"], {})
 
 
 # ================================================================ behaviour: pack -> persist round trip (H2, H3, F1)
@@ -2158,6 +2343,33 @@ class PersistBehaviour(Sandboxed):
         self.assertEqual(r.returncode, 2)
         self.assertNotEqual(out.get("pushed"), "true")
 
+    def test_a_data_repo_that_is_not_private_and_ours_gets_nothing_pushed(self):
+        # R3 (Shield-Codex must-fix 3): name, visibility and owner are read back with the data token first
+        bad = ({"FAKE_GH_REPO": f"{OPS} false SkyyPlayz"},          # public
+               {"FAKE_GH_REPO": "SkyyPlayz/Mythos-Other true SkyyPlayz"},  # another repo answered
+               {"FAKE_GH_REPO": f"{OPS} true SomeoneElse"},         # not this owner
+               {"FAKE_GH_REPO": ""},                                # nothing readable
+               {"FAKE_GH_REPO_RC": "1"})                            # the read failed
+        for job in STATE_JOBS:
+            for fake in bad:
+                with self.subTest(job=job, fake=fake):
+                    self.box.git("fetch", "-q", "origin", cwd=self.state)
+                    self.box.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                    self.write(job, name=f"blocked-{len(fake)}.json")
+                    r, out = self.pack_and_persist(job, fake)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Persist::the data repo is not a private SkyyPlayz repo", r.stdout)
+                    self.assertNotIn("pushed", out)
+                    self.assertFalse(self.origin_has(f"data/{job}/blocked-{len(fake)}.json"))
+                    self.assertNotIn("tok-SENTINEL", r.stdout + r.stderr)
+        self.assertIn(f"api repos/{OPS}", open(self.box.ghlog).read())
+
+    def test_the_data_repo_check_ignores_case_and_lets_a_private_ours_through(self):
+        self.write("gate")
+        r, out = self.pack_and_persist("gate", {"FAKE_GH_REPO": f"{OPS.lower()} true skyyplayz"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(out.get("pushed"), "true")
+
     def test_nothing_new_is_pushed_false(self):
         # the same bytes are already on engine-state: nothing to commit, green, pushed=false
         self.write("tick")
@@ -2280,6 +2492,69 @@ class PrivateLogBehaviour(Sandboxed):
         self.assertIn("PRIVATE-LINE", self.logged("runs/5-1/tick/scan.log"))
         self.assertEqual(self.logged("runs/5-1/gate/scan.log"), "second job\n")
 
+    def privlogs(self):
+        for job in LOG_JOBS:
+            yield job, LANES_DOC, job
+        yield "tests", KEYLESS_DOC, "keyless"
+
+    def test_a_data_repo_that_is_not_private_and_ours_gets_no_log(self):
+        # R3 (Shield-Codex must-fix 3): all seven private-log steps read the repo back before they push
+        bad = ({"FAKE_GH_REPO": f"{OPS} false SkyyPlayz"}, {"FAKE_GH_REPO": f"{OPS} true SomeoneElse"},
+               {"FAKE_GH_REPO": "SkyyPlayz/Mythos-Other true SkyyPlayz"}, {"FAKE_GH_REPO": ""}, {"FAKE_GH_REPO_RC": "1"})
+        n = 0
+        for job, doc, _ in self.privlogs():
+            for fake in bad:
+                n += 1
+                with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+                    f.write("PRIVATE-LINE\n")
+                st = step(doc, job, "privlog")
+                env = {"DATA_TOKEN": "tok-SENTINEL-9", "RUN_KEY": "9-1", "DATA_REPO": OPS, "LOG_BRANCH": "lanes-logs"}
+                env.update(fake)
+                r = self.box.run_step(st, env)
+                self.assertEqual(r.returncode, 1, (job, fake, r.stdout, r.stderr))
+                self.assertIn("::error title=Private log::the data repo is not a private SkyyPlayz repo", r.stdout)
+                self.assertNotIn("PRIVATE", r.stdout + r.stderr)
+                self.assertNotIn("tok-SENTINEL", r.stdout + r.stderr)
+        self.assertEqual(n, 35)
+        r = subprocess.run(["git", "--git-dir", self.bare, "rev-parse", "--verify", "-q", "lanes-logs"],
+                           capture_output=True, env=self.box.env({}))
+        self.assertNotEqual(r.returncode, 0)  # nothing was pushed by any of them
+
+    def test_only_fixed_allowlisted_titles_are_public(self):
+        # R3 (Shield-Codex must-fix 1): a title that fits the old character class but is data stays private
+        lines = ("::error title=Alice Smith notes::PRIVATE-1\n"
+                 "::warning title=src/hooks/useMiniAgentChat.ts::PRIVATE-2\n"
+                 "::error title=PROOF author::PRIVATE-3\n"
+                 "::warning title=Engine WAKE (gate)::PRIVATE-4\n"
+                 "::error title=Data repo engine-state is behind Engine's::PRIVATE-5\n"
+                 "::error title=Claude login failed ::PRIVATE-6\n"      # a trailing space is another title
+                 "::error title=proof author::PRIVATE-7\n"              # case matters
+                 "::error title=PROOF author and more::PRIVATE-8\n")
+        for job, doc, jobname in self.privlogs():
+            with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+                f.write(lines)
+            r = self.privlog(job, doc=doc, key=f"7-{job}")
+            self.assertEqual(r.returncode, 0, (job, r.stdout, r.stderr))
+            self.assertEqual(sorted(l for l in r.stdout.splitlines() if l.startswith("::")),
+                             ["::error title=Data repo engine-state is behind Engine's::details are in the private log",
+                              "::error title=PROOF author::details are in the private log",
+                              "::warning title=Engine WAKE (gate)::details are in the private log"], job)
+            self.assertNotIn("PRIVATE", r.stdout + r.stderr, job)
+            self.assertNotIn("Alice", r.stdout, job)
+            self.assertIn("Alice Smith notes", self.logged(f"runs/7-{job}/{jobname}/scan.log"))  # private copy is whole
+
+    def test_every_allowlisted_title_is_fixed_text_and_the_same_in_all_seven_steps(self):
+        texts = {between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END")
+                 for doc in (LANES_DOC, KEYLESS_DOC) for _, _, st in all_steps(doc) if st.get("id") == "privlog"}
+        self.assertEqual(len(texts), 1)
+        text = texts.pop()
+        self.assertNotIn("[A-Za-z0-9 ()._/-]", text)  # the old character class republished any such title
+        case = text[text.index("case \"$title\" in"):text.index("echo \"${line}")]
+        titles = re.findall(r'"([^"]+)"', case)
+        self.assertGreaterEqual(len(titles), 10)
+        for tt in titles[1:]:
+            self.assertNotRegex(tt, r"[$`*?\[\]\\]", tt)
+
     def test_missing_token_fails_loud(self):
         with open(os.path.join(self.box.log, "a.log"), "w") as f:
             f.write("x\n")
@@ -2335,6 +2610,15 @@ class RedactionBehaviour(Sandboxed):
     def test_plan_scan(self):
         r, out = self.check("tick", "plan", {"FAKE_LINES": "work=2"})
         self.assertEqual(out.get("plan"), "true")
+
+    def test_a_failing_fix_scan_prints_a_fixed_warning_and_keeps_its_output_private(self):
+        # R3 (Shield-Codex must-fix 2): the warning had printed the captured stdout before it was validated
+        r, out = self.check("tick", "fix", {"FAKE_RC": "3", "FAKE_LINES": "PRIVATE-PATH crew/x/secret.md"})
+        self.assertIn("::warning title=Fix scan::exit 3; details are in the private log", r.stdout)
+        self.assertNotIn("counted", r.stdout)
+        self.assertEqual(out.get("fix"), "false")
+        self.assertIn("PRIVATE-PATH", self.box.logs_text())  # kept, in the private log
+        self.assertIn("PRIVATE-STDOUT", self.box.logs_text())
 
     def test_act_scan(self):
         r, out = self.check("tick", "act", {"FAKE_LINES": "3|#5: ready to arm"})

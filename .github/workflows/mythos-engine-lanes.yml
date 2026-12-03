@@ -5,7 +5,7 @@ name: mythos-engine-lanes
 # Public logs print only pass or fail. Every step that runs an engine script sends its full output to
 # $LANES_LOG (runner temp); each job's last step pushes those files to the private data repo branch
 # lanes-logs (runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/, day in MT) and prints only a short summary (exit codes, counts, and the
-# titles of the scripts' own error/warning lines). Prompts, notes, state and output go to the private data repo
+# fixed allowlisted titles of the scripts' own error/warning lines). Prompts, notes, state and output go to the private data repo
 # (vars.MYTHOS_DATA_REPO, default SkyyPlayz/Mythos-Ops). Writer never falls back to Engine.
 # Skyy creates the environment and its secrets; this file only names them.
 # The data-repo write token is never on disk: every checkout uses persist-credentials: false, and only the
@@ -246,6 +246,7 @@ jobs:
           persist-credentials: false
 
       - name: Cutover guard (marker present, nothing of Engine's missing)
+        id: guard
         if: steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run'
         run: |
           set -uo pipefail
@@ -254,7 +255,7 @@ jobs:
           # credentials, as in Engine. Output stays in the private log.
           rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py guard --reference engine-ref --data state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
           if [ "$rc" -ne 0 ]; then
-            echo "::error title=Cutover guard::the data repo's engine-state is not the verified cutover copy of Engine's (exit $rc). If source_sha is missing, the depth-1000 reference was exceeded. Redo the cutover copy (docs/DATA-REPO-CUTOVER.md); nothing read or written"
+            echo "::error title=Cutover guard::the data repo's engine-state is not the verified cutover copy of Engine's (exit $rc). If source_sha is missing, the depth-1000 reference was exceeded. Redo the cutover copy (docs/DATA-REPO-CUTOVER.md); this job reads, packs and persists no engine state"
             exit "$rc"
           fi
 
@@ -358,7 +359,12 @@ jobs:
           FIX_ON: ${{ needs.admit.outputs.fix }}
         run: |
           set -uo pipefail
-          n="$("$PY" code/scripts/nogrok_autofix.py --count 2>>"$LANES_LOG/fix-scan.log")" || echo "::warning title=Fix scan::exit $? (counted ${n:-0})"
+          rc=0; n="$("$PY" code/scripts/nogrok_autofix.py --count 2>>"$LANES_LOG/fix-scan.log")" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # Fixed text and the exit code only: a failing scan's stdout can hold private diagnostics. It goes to the private log.
+            printf '%s\n' "$n" >>"$LANES_LOG/fix-scan.log"
+            echo "::warning title=Fix scan::exit $rc; details are in the private log"
+          fi
           case "$n" in ''|*[!0-9]*) n=0 ;; esac
           echo "fix: $n PR(s) due a fix round"
           if [ "$n" -gt 0 ] && [ "$FIX_ON" != on ]; then
@@ -479,7 +485,7 @@ jobs:
           { echo "gate=$gate"; echo "plan=$plan"; echo "fix=$fix"; } >> "$GITHUB_OUTPUT"
 
       - name: WAKE lines (to logs/engine/wake.jsonl + annotations)
-        if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success'
+        if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success' && steps.guard.outcome == 'success'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -491,7 +497,7 @@ jobs:
 
       - name: Pack tick state writes
         id: pack
-        if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success'
+        if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success' && steps.guard.outcome == 'success'
         run: |
           set -euo pipefail
           base="$(git -C state rev-parse HEAD)"
@@ -508,7 +514,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true'
+        if: always() && steps.pack.outputs.changed == 'true' && steps.guard.outcome == 'success'
         env:
           PRODUCER: tick
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
@@ -522,6 +528,17 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
+          fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
           sgit() { git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
@@ -589,13 +606,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
@@ -690,6 +728,7 @@ jobs:
           persist-credentials: false
 
       - name: Cutover marker (data repo only)
+        id: marker
         if: needs.tick.outputs.mode != 'selftest'
         run: |
           set -uo pipefail
@@ -845,7 +884,7 @@ jobs:
 
       - name: Pack state writes
         id: pack
-        if: always() && needs.tick.outputs.mode == 'pass' && steps.pass.outputs.base != ''
+        if: always() && needs.tick.outputs.mode == 'pass' && steps.pass.outputs.base != '' && steps.marker.outcome == 'success'
         env:
           BASE: ${{ steps.pass.outputs.base }}
         run: |
@@ -867,7 +906,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true'
+        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success'
         env:
           PRODUCER: gate
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
@@ -881,6 +920,17 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
+          fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
           sgit() { git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
@@ -948,13 +998,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
@@ -1054,6 +1125,7 @@ jobs:
           persist-credentials: false
 
       - name: Cutover marker (data repo only)
+        id: marker
         run: |
           set -uo pipefail
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
@@ -1148,7 +1220,7 @@ jobs:
 
       - name: Pack plan state writes
         id: pack
-        if: always() && steps.pass.outputs.base != ''
+        if: always() && steps.pass.outputs.base != '' && steps.marker.outcome == 'success'
         env:
           BASE: ${{ steps.pass.outputs.base }}
         run: |
@@ -1173,7 +1245,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true'
+        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success'
         env:
           PRODUCER: plan
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
@@ -1187,6 +1259,17 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
+          fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
           sgit() { git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
@@ -1254,13 +1337,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
@@ -1306,7 +1410,7 @@ jobs:
     needs: [admit, tick, gate]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      always() && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true'
+      !cancelled() && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: lanes
@@ -1344,6 +1448,7 @@ jobs:
           persist-credentials: false
 
       - name: Cutover marker (data repo only)
+        id: marker
         run: |
           set -uo pipefail
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
@@ -1379,7 +1484,7 @@ jobs:
           echo "publish: exit $rc"; exit "$rc"
 
       - name: WAKE lines (annotations only; the next tick's publish persists its alert record)
-        if: always()
+        if: "!cancelled() && steps.marker.outcome == 'success'"
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -1408,13 +1513,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
@@ -1466,7 +1592,7 @@ jobs:
     needs: [admit, tick, gate, publish]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      always() && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
+      !cancelled() && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
       (needs.tick.outputs.act == 'true' || needs.publish.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1508,6 +1634,7 @@ jobs:
           persist-credentials: false
 
       - name: Cutover marker (data repo only)
+        id: marker
         run: |
           set -uo pipefail
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
@@ -1535,7 +1662,7 @@ jobs:
           echo "proof: exit $rc"; exit "$rc"
 
       - name: Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)
-        if: always()
+        if: "!cancelled() && steps.marker.outcome == 'success'"
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
@@ -1563,13 +1690,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
@@ -1620,7 +1768,7 @@ jobs:
     needs: [admit, tick]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      always() && needs.admit.outputs.fix == 'on' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
+      !cancelled() && needs.admit.outputs.fix == 'on' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
       needs.tick.outputs.fix == 'true' && needs.tick.outputs.fix_busy == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -1671,6 +1819,7 @@ jobs:
           persist-credentials: false
 
       - name: Cutover marker (data repo only)
+        id: marker
         run: |
           set -uo pipefail
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
@@ -1791,7 +1940,7 @@ jobs:
           echo "fix push: exit $rc"; exit "$rc"
 
       - name: WAKE lines (to logs/engine/wake.jsonl + annotations)
-        if: always() && steps.round.outputs.base != ''
+        if: always() && steps.round.outputs.base != '' && steps.marker.outcome == 'success'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -1803,7 +1952,7 @@ jobs:
 
       - name: Pack fix state writes
         id: pack
-        if: always() && steps.round.outputs.base != ''
+        if: always() && steps.round.outputs.base != '' && steps.marker.outcome == 'success'
         env:
           BASE: ${{ steps.round.outputs.base }}
         run: |
@@ -1825,7 +1974,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true'
+        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success'
         env:
           PRODUCER: fix
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
@@ -1839,6 +1988,17 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
+          fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
           sgit() { git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
@@ -1906,13 +2066,34 @@ jobs:
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
-            grep -ohE '^::(error|warning) title=[A-Za-z0-9 ()._/-]{1,60}::' "$f" 2>/dev/null || true
-          done | sort -u | sed 's/::$/::details are in the private log/'
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
           if [ -z "${DATA_TOKEN:-}" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
