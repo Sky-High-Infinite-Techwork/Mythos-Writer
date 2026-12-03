@@ -20,6 +20,10 @@ permissions: {}
 env:
   DATA_REPO: ${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}
   LOG_BRANCH: lanes-logs
+  # R5 (Codex Shield 1): every job that holds a secret runs Engine code (scripts and the engine-setup composite action)
+  # from this one reviewed Engine commit, never Engine's moving main. Moving Engine forward is a reviewed Writer change
+  # to this line (and the same line in mythos-engine-lanes.yml); the tests pin both to the same full sha.
+  ENGINE_SHA: 605f38a0af958be4552dc1a8fef54a8c66d87da3
 
 concurrency:
   group: mythos-engine-keyless
@@ -94,11 +98,11 @@ jobs:
             exit 1
           fi
 
-      - name: Check out private Engine (read-only token)
+      - name: Check out private Engine at ENGINE_SHA (read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -132,7 +136,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -165,9 +178,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -175,27 +195,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -210,19 +260,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi

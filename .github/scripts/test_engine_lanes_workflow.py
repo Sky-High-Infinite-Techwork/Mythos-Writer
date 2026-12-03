@@ -3,7 +3,8 @@
 Run: python3 .github/scripts/test_engine_lanes_workflow.py   (CI: ci.yml lint job)
 PyYAML is required: without it this file fails (exit 2), it never skips.
 Behaviour tests run the workflows' own step scripts under bash with a stub `gh`, fake engine scripts and local git
-remotes (url.insteadOf), so nothing here reaches the network or needs a token.
+remotes (a `git` on PATH that adds url.insteadOf on the command line for every git call except a get-url query, so
+the workflows' own rewrite checks still see clean config), so nothing here reaches the network or needs a token.
 """
 from __future__ import annotations
 
@@ -667,7 +668,14 @@ def out(key):
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(rc)
     sys.stdout.write(os.environ.get(key, ""))
 if "/actions/variables" in url:
-    out("FAKE_GH_VARS")
+    if int(os.environ.get("FAKE_GH_VARS_RC", "0")):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    # R5: admit's own --jq runs against fixture JSON (a list of name/value pairs), as gh --jq would (raw strings).
+    jq = next((args[i+1] for i, a in enumerate(args) if a == "--jq" and i+1 < len(args)), "")
+    import json, subprocess
+    body = json.dumps({"variables": [{"name": n, "value": v} for n, v in json.loads(os.environ["FAKE_GH_VARS_JSON"])]})
+    p = subprocess.run(["jq", "-r", jq], input=body, text=True, capture_output=True)
+    sys.stdout.write(p.stdout); sys.stderr.write(p.stderr); sys.exit(p.returncode)
 elif "/actions/workflows/" in url:
     wf = url.split("/actions/workflows/")[1].split("/")[0]
     if not os.path.isfile(os.path.join(os.environ["FAKE_WF_DIR"], wf)):
@@ -780,6 +788,20 @@ class Box:
         self.root = tempfile.mkdtemp(prefix="lanes-test-")
         self.bin = os.path.join(self.root, "bin")
         os.makedirs(self.bin)
+        # The network: a git after bin on PATH that maps https://github.com/<repo>.git to a local bare repo with a
+        # command-line url.insteadOf, except for `remote get-url` / `ls-remote --get-url` (the workflows' rewrite checks
+        # see only real config). Test wrappers in bin exec self.netgit, never the system git, so they keep the map.
+        self.netbin = os.path.join(self.root, "netbin")
+        os.makedirs(self.netbin)
+        self.remotes = os.path.join(self.root, "remotes.tsv")
+        open(self.remotes, "w").close()
+        self.netgit = os.path.join(self.netbin, "git")
+        with open(self.netgit, "w") as f:
+            f.write(f'#!/bin/bash\nreal={shutil.which("git")}\nfor a in "$@"; do\n'
+                    '  case "$a" in get-url|--get-url) exec "$real" "$@" ;; esac\ndone\nargs=()\n'
+                    f'while IFS=$\'\\t\' read -r u b; do args+=(-c "url.file://$b.insteadOf=$u"); done < {self.remotes}\n'
+                    'exec "$real" "${args[@]}" "$@"\n')
+        os.chmod(self.netgit, 0o755)
         gh = os.path.join(self.bin, "gh")
         with open(gh, "w") as f:
             f.write(GH_STUB.replace("/usr/bin/env python3", sys.executable, 1))
@@ -821,16 +843,16 @@ class Box:
                               check=check)
 
     def remote(self, name, repo):
-        """A bare repo standing in for https://github.com/<repo>.git (url.insteadOf, no network)."""
+        """A bare repo standing in for https://github.com/<repo>.git (the netgit map, no network)."""
         bare = os.path.join(self.root, name + ".git")
         subprocess.run(["git", "init", "-q", "--bare", bare], check=True, env=self.env({}))
-        with open(self.gitconfig, "a") as f:
-            f.write(f'[url "file://{bare}"]\n\tinsteadOf = https://github.com/{repo}.git\n')
+        with open(self.remotes, "a") as f:
+            f.write(f"https://github.com/{repo}.git\t{bare}\n")
         return bare
 
     def env(self, extra):
         e = {
-            "PATH": self.bin + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+            "PATH": os.pathsep.join((self.bin, self.netbin, os.environ.get("PATH", "/usr/bin:/bin"))),
             "HOME": self.root, "GIT_CONFIG_GLOBAL": self.gitconfig, "GIT_CONFIG_NOSYSTEM": "1",
             "GITHUB_OUTPUT": self.out, "GITHUB_ENV": self.envf, "RUNNER_TEMP": self.tmp, "LANES_LOG": self.log,
             "FAKE_GH_LOG": self.ghlog, "FAKE_WF_DIR": WF, "PY": sys.executable, "LANG": "C.UTF-8",
@@ -956,8 +978,8 @@ class CheckoutsAndTokens(unittest.TestCase):
                         self.assertEqual((name, w.get("ref"), w.get("fetch-depth")), ("tick", "engine-state", 1000))
                     else:
                         self.assertEqual(path, "code", (name, st.get("name")))
-                        # S3: this checkout floats on ref: main (the live Engine tip). It is not sha-pinned.
-                        self.assertEqual(w.get("ref"), "main")
+                        # R5 (Codex Shield 1, replaces S3's floating main): pinned to the one reviewed ENGINE_SHA.
+                        self.assertEqual(w.get("ref"), "${{ env.ENGINE_SHA }}", (name, st.get("name")))
                 elif repo == "${{ env.DATA_REPO }}":
                     self.assertIn(path, ("state", "notes"), (name, st.get("name")))
                     self.assertEqual(w.get("token"), DATA_TOKEN)
@@ -1035,6 +1057,28 @@ def state_checkout_index(steps):
     return None
 
 
+def raw_step_if_lines(text, job, name):
+    """Step-level `if:` lines in the raw YAML of `job`'s step `name`.
+
+    yaml.safe_load keeps the last key when a second `if:` is inserted. The cutover
+    mismatch-if mutant does that when `id:` precedes `if:` (gate marker, tick guard),
+    so the parsed step's `if` is not enough: the raw step must have exactly the same
+    `if:` lines as the state checkout it follows.
+    """
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if l == f"  {job}:")
+    end = next((j for j in range(start + 1, len(lines)) if re.match(r"^  [A-Za-z][A-Za-z0-9_-]*:\s*$", lines[j])),
+               len(lines))
+    block = lines[start:end]
+    idxs = [i for i, l in enumerate(block) if l.startswith("      - name:")]
+    want = f"      - name: {name}"
+    hits = [block[i:idxs[n + 1] if n + 1 < len(idxs) else len(block)]
+            for n, i in enumerate(idxs) if block[i] == want]
+    if len(hits) != 1:
+        raise AssertionError((job, name, len(hits)))
+    return [l.strip() for l in hits[0] if l.startswith("        if:")]
+
+
 class CutoverGuard(unittest.TestCase):
     """Engine's cutover marker (every job) and guard (tick) follow each Ops engine-state checkout (R2)."""
 
@@ -1066,6 +1110,21 @@ class CutoverGuard(unittest.TestCase):
                 self.assertNotIn(bad, chk, name)
         self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix"})
 
+    def test_the_marker_and_guard_raw_if_matches_the_state_checkout(self):
+        # pins the raw `if:` so a second `if: always()` above `id:` (hidden by yaml.safe_load) is red
+        for name, job in LANES_DOC["jobs"].items():
+            steps = job.get("steps") or []
+            i = state_checkout_index(steps)
+            if i is None:
+                continue
+            checkout = steps[i]
+            targets = (steps[i + 1], steps[i + 2]) if name == "tick" else (steps[i + 1],)
+            want = raw_step_if_lines(LANES_TEXT, name, checkout["name"])
+            for st in targets:
+                got = raw_step_if_lines(LANES_TEXT, name, st["name"])
+                self.assertEqual(got, want, (name, st.get("name"), got, want))
+                self.assertEqual(len(got), 0 if checkout.get("if") is None else 1, (name, st.get("name"), got))
+
     def test_the_tick_reference_checkout_is_engines_engine_state_read_only(self):
         steps = LANES_DOC["jobs"]["tick"]["steps"]
         ref = steps[state_checkout_index(steps) + 1]
@@ -1080,7 +1139,7 @@ class CutoverGuard(unittest.TestCase):
             i = state_checkout_index(steps)
             if i is not None:
                 code = [k for k, s in enumerate(steps) if (s.get("with") or {}).get("path") == "code"]
-                self.assertTrue(code and code[0] < i, name)  # Engine code floats on ref: main (the live tip), not a sha pin
+                self.assertTrue(code and code[0] < i, name)  # Engine code at ENGINE_SHA (R5), before the marker
 
     def run_step(self, job, key, rc):
         """The step's own script against a fake data_repo_cutover.py that prints a detail line and exits rc."""
@@ -1170,15 +1229,18 @@ class Wiring(unittest.TestCase):
         self.assertEqual(len(texts), 1)
         t = texts.pop()
         self.assertIn("for try in 1 2 3 4 5; do", t)
-        self.assertEqual(t.count("git -C state clean -ffdxq"), 2)  # after both resets (S7)
+        # after both resets (S7): one sync_state (fetch, reset, clean) used for the first fetch and every re-fetch
+        self.assertEqual(t.count("pgit clean -ffdxq"), 1)
+        self.assertEqual(t.count("if ! sync_state >>\"$log\" 2>&1; then"), 2)
+        self.assertNotIn("git -C state clean", t)
         self.assertIn('sleep "$(( try * 3 + RANDOM % 5 ))"', t)
         self.assertIn("MYTHOS_DATA_ROOT", str(step(LANES_DOC, "gate", "persist")["env"]))
         self.assertNotRegex(t, r"engine_state\.py apply [^\n]*--root")  # Engine's apply has no --root
         # S17: git log is captured (a failure is an explicit error), then matched off the text
-        self.assertIn('if ! subjects=$(git -C state log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then', t)
+        self.assertIn('if ! subjects=$(pgit log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then', t)
         self.assertIn("::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have "
                       'landed: check $STATE_BRANCH for \\"$msg\\" before re-running', t)
-        self.assertNotRegex(t, r"git -C state log[^\n]*\|\s*grep")
+        self.assertNotRegex(t, r"git (-C state )?log[^\n]*\|\s*grep")
 
     def test_publish_and_chain_wait_for_pushed_state(self):
         self.assertIn("needs.gate.outputs.pushed == 'true'", cond(self.jobs["publish"]))
@@ -1287,7 +1349,7 @@ class KeylessStatic(unittest.TestCase):
             self.assertNotIn(s, KEYLESS_TEXT)
         names = [st.get("name") for st in tests["steps"]]
         self.assertLess(names.index("Secrets present (fail loud, never skip)"),
-                        names.index("Check out private Engine (read-only token)"))
+                        names.index("Check out private Engine at ENGINE_SHA (read-only token)"))
 
     def test_suite_failure_is_never_swallowed(self):
         st = step(KEYLESS_DOC, "tests", "Run the engine test suite")
@@ -1304,8 +1366,8 @@ class AdmitBehaviour(Sandboxed):
     def admit(self, vars_=None, gh_rc=0, **kw):
         env = dict(self.BASE)
         env.update(kw)
-        lines = "".join(f"{k}={v}\n" for k, v in (vars_ or {}).items())
-        env.update({"FAKE_GH_VARS": lines, "FAKE_GH_VARS_RC": str(gh_rc)})
+        pairs = list(vars_.items()) if isinstance(vars_, dict) else list(vars_ or ())
+        env.update({"FAKE_GH_VARS_JSON": json.dumps(pairs), "FAKE_GH_VARS_RC": str(gh_rc)})
         st = step(LANES_DOC, "admit", "gate")
         open(self.box.out, "w").close()
         r = self.box.run_step(st, {k: v for k, v in env.items()})
@@ -2105,7 +2167,7 @@ class PersistBehaviour(PersistFixture):
             self.box.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", f"old {n}",
                          cwd=self.seed)
         self.box.git("push", "-q", "origin", "HEAD:engine-state", cwd=self.seed)
-        real = shutil.which("git")
+        real = self.box.netgit
         flag = os.path.join(self.box.root, "push-lied")
         wrapper = os.path.join(self.box.bin, "git")
         with open(wrapper, "w") as f:
@@ -2127,7 +2189,7 @@ class PersistBehaviour(PersistFixture):
 
     def clean_fails(self, on_call):
         """A git wrapper whose `clean` fails on call number on_call (1 = the first fetch, 2 = the re-fetch)."""
-        real = shutil.which("git")
+        real = self.box.netgit
         cnt = os.path.join(self.box.root, "clean-count")
         wrapper = os.path.join(self.box.bin, "git")
         with open(wrapper, "w") as f:
@@ -2382,7 +2444,7 @@ class PersistBehaviour(PersistFixture):
         # A git log failure must not read as "not landed": that would re-apply and (with one
         # rejection already used) push on the next try. Fail the step with an explicit error.
         self.hook(reject=1)
-        real = shutil.which("git")
+        real = self.box.netgit
         wrapper = os.path.join(self.box.bin, "git")
         with open(wrapper, "w") as f:
             f.write(f'#!/bin/bash\nfor a in "$@"; do\n'
@@ -2404,7 +2466,7 @@ class PersistBehaviour(PersistFixture):
         # HARD-H (Probe's S17 repro): the push lands but reports failure, then the landed check's git log fails. That
         # must not read as "not landed" (re-apply onto the newest state, a second commit, a doubled append row, green).
         # Every job's persist copy is run, so a revert in any one of the four is caught by behaviour, not only text.
-        real = shutil.which("git")
+        real = self.box.netgit
         wrapper = os.path.join(self.box.bin, "git")
         self.addCleanup(lambda: os.path.exists(wrapper) and os.unlink(wrapper))
         for job in STATE_JOBS:
@@ -2436,7 +2498,7 @@ class PersistBehaviour(PersistFixture):
                 self.box.git("reset", "-q", "--hard", "FETCH_HEAD", cwd=self.state)
 
     def test_a_push_that_landed_but_reported_failure_is_not_applied_twice(self):
-        real = shutil.which("git")
+        real = self.box.netgit
         flag = os.path.join(self.box.root, "push-lied")
         wrapper = os.path.join(self.box.bin, "git")
         with open(wrapper, "w") as f:
@@ -2569,7 +2631,8 @@ class PrivateLogBehaviour(Sandboxed):
                 if st.get("id") == "privlog":
                     n += 1
                     self.assertEqual(st["env"]["RUN_KEY"], "${{ github.run_id }}-${{ github.run_attempt }}", name)
-                    self.assertIn('dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"', st["run"], name)
+                    self.assertIn('dest="runs/$day/$RUN_KEY/$JOB"', st["run"], name)
+                    self.assertIn('if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ', st["run"], name)
         self.assertEqual(n, 7)
 
     def test_a_second_attempt_keeps_the_first_attempts_logs(self):
@@ -3233,8 +3296,458 @@ class TokenAndLogCopy(PersistFixture):
                 # after the unset, $DATA_TOKEN expands only inside the credential helper's own shell
                 self.assertEqual(rest.count("$DATA_TOKEN"), rest.count('echo "password=$DATA_TOKEN"'), (name, st["id"]))
                 self.assertIn('GH_TOKEN="$data_token" gh api', rest)
-                self.assertIn('{ DATA_TOKEN="$data_token" git -C ', rest)
+                # persist's helper is git "${giso[@]}" (R5: its own git dir); the private log's is git -C "$repo"
+                self.assertRegex(rest, r'\{ DATA_TOKEN="\$data_token" git (-C |"\$\{giso\[@\]\}" )')
                 self.assertEqual(rest.count("$data_token"), 2 + (1 if st["id"] == "privlog" else 0), (name, st["id"]))
+
+# ================================================================ R5: Codex final-gate findings on 74bddb2c (fold 19)
+ENGINE_SHA_RE = re.compile(r"[0-9a-f]{40}")
+PASS_STEPS = (("gate", "pass", "nogrok_final_gate.py"), ("plan", "pass", "nogrok_engine_plan.py"),
+              ("fix", "round", "nogrok_autofix.py"))
+CLOCK_STEPS = (("gate", "Job clock"), ("plan", "Job clock"), ("fix", "Job clock"))
+HOOKS = ("pre-commit", "commit-msg", "post-commit", "pre-push", "post-checkout", "post-merge", "pre-auto-gc")
+
+
+class R5EngineVariables(Sandboxed):
+    """Codex Critic 1 / Shield 2: a multiline (or lookalike) Engine variable can never act as a control switch."""
+    BASE = AdmitBehaviour.BASE
+    admit = AdmitBehaviour.admit
+    LIVE = [("MYTHOS_LANES_HOST", "writer"), ("MYTHOS_ENGINE_SCHEDULE", "on")]
+
+    def test_a_multiline_value_cannot_supply_a_switch(self):
+        spoof = "x\nMYTHOS_LANES_HOST=writer\nMYTHOS_ENGINE_SCHEDULE=on\nMYTHOS_ENGINE_FIX=on\nMYTHOS_ENGINE_CHAIN=on"
+        for pairs in ([("AAA_NOTES", spoof), ("MYTHOS_LANES_HOST", "engine"), ("MYTHOS_ENGINE_SCHEDULE", "on")],
+                      [("AAA_NOTES", spoof), ("MYTHOS_ENGINE_SCHEDULE", "on")],
+                      [("AAA_NOTES", "MYTHOS_LANES_HOST=writer"), ("MYTHOS_ENGINE_SCHEDULE", "on")],
+                      [("AAA_TAB", "z\tMYTHOS_LANES_HOST\t\"writer\""), ("MYTHOS_ENGINE_SCHEDULE", "on")],
+                      [("MYTHOS_LANES_HOST_OLD", "writer"), ("MYTHOS_ENGINE_SCHEDULE", "on")],
+                      [("XMYTHOS_LANES_HOST", "writer"), ("MYTHOS_ENGINE_SCHEDULE", "on")]):
+            with self.subTest(pairs=pairs):
+                r, out = self.admit(pairs)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertNotIn("enabled", out)
+                self.assertIn("not writer", r.stdout)
+        # a live host whose fix/chain switch is only "set" by another variable's extra lines stays off
+        r, out = self.admit([("AAA_NOTES", spoof)] + self.LIVE)
+        self.assertEqual((r.returncode, out.get("enabled"), out.get("fix"), out.get("chain")), (0, "true", "off", "off"),
+                         r.stdout + r.stderr)
+        r, out = self.admit(self.LIVE + [("MYTHOS_ENGINE_FIX", "on"), ("MYTHOS_ENGINE_CHAIN", "on")])
+        self.assertEqual((out.get("enabled"), out.get("fix"), out.get("chain")), ("true", "on", "on"))
+
+    def test_a_malformed_or_repeated_switch_fails_admit(self):
+        for name, value in (("MYTHOS_LANES_HOST", "writer\n"), ("MYTHOS_LANES_HOST", "writer\nengine"),
+                            ("MYTHOS_ENGINE_FIX", "on\nx"), ("MYTHOS_ENGINE_CHAIN", 'o"n'), ("MYTHOS_ENGINE_SCHEDULE", "on\t"),
+                            ("MYTHOS_LANES_HOST", "wri ter"), ("MYTHOS_ENGINE_FIX", "on\\n")):
+            with self.subTest(name=name, value=value):
+                pairs = [(k, v) for k, v in self.LIVE if k != name] + [(name, value)]
+                r, out = self.admit(pairs)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn(f"::error title=Lanes admit::Engine variable {name} is repeated or not a plain one-line "
+                              "value; nothing runs", r.stdout)
+                self.assertNotIn("enabled", out)
+        r, out = self.admit(self.LIVE + [("MYTHOS_ENGINE_CHAIN", "on"), ("MYTHOS_ENGINE_CHAIN", "on")])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("MYTHOS_ENGINE_CHAIN is repeated", r.stdout)
+        self.assertNotIn("enabled", out)
+
+    def test_the_read_is_one_record_per_variable(self):
+        run = between(step(LANES_DOC, "admit", "gate")["run"], "# ADMIT-BEGIN", "# ADMIT-END")
+        self.assertIn("""--jq '.variables[] | "\\(.name)\\t\\(.value | tojson)"'""", run)
+        self.assertIn("""awk -F '\\t' -v want="$1" '$1 == want { print $2 }'""", run)
+        self.assertNotIn("sed -n \"s/^$1=", run)
+
+
+class R5NoMaskedSubstitution(PersistFixture):
+    """Codex Critic 2: the state base (gate, plan, fix, tick) and the job clock are read on their own and checked."""
+
+    def run_pass(self, job, key, extra=None):
+        env = {"MYTHOS_DATA_ROOT": self.state, "PR": "", "MODE": "pass", "JOB_T0": str(int(time.time()))}
+        env.update(extra or {})
+        open(self.box.out, "w").close()
+        return self.box.run_step(step(LANES_DOC, job, key), env, LANES_DOC["jobs"][job].get("env"))
+
+    def ran(self, script):
+        return f"PRIVATE-STDOUT {script}" in self.box.logs_text()
+
+    def test_a_good_base_is_written_and_the_pass_runs(self):
+        head = self.box.git("rev-parse", "HEAD", cwd=self.state).stdout.strip()
+        for job, key, script in PASS_STEPS:
+            with self.subTest(job=job):
+                r = self.run_pass(job, key)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.box.outputs().get("base"), head)
+                self.assertTrue(self.ran(script))
+
+    def test_a_failed_base_read_stops_each_pass_before_it_starts(self):
+        os.rename(os.path.join(self.state, ".git"), os.path.join(self.state, ".git-off"))
+        self.addCleanup(os.rename, os.path.join(self.state, ".git-off"), os.path.join(self.state, ".git"))
+        for job, key, script in PASS_STEPS:
+            with self.subTest(job=job):
+                r = self.run_pass(job, key)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("::error title=State base::cannot read the engine-state base commit", r.stdout)
+                self.assertNotIn("base", self.box.outputs())
+                self.assertFalse(self.ran(script), f"{script} ran without a base")
+        open(self.box.out, "w").close()
+        r = self.box.run_step(step(LANES_DOC, "tick", "pack"), {}, LANES_DOC["jobs"]["tick"].get("env"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("::error title=State base::", r.stdout)
+        self.assertNotIn("changed", self.box.outputs())
+
+    def test_a_bad_job_clock_stops_each_pass(self):
+        for t0 in ("", "12a", " "):
+            for job, key, script in PASS_STEPS:
+                with self.subTest(job=job, t0=t0):
+                    r = self.run_pass(job, key, {"JOB_T0": t0})
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("::error title=Job clock::", r.stdout)
+                    self.assertFalse(self.ran(script))
+
+    def test_the_job_clock_step_fails_when_date_fails(self):
+        for job, key in CLOCK_STEPS:
+            with self.subTest(job=job):
+                open(self.box.envf, "w").close()
+                r = self.box.run_step(step(LANES_DOC, job, key), {})
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertRegex(open(self.box.envf).read(), r"^JOB_T0=\d+\n$")
+        date = os.path.join(self.box.bin, "date")
+        with open(date, "w") as f:
+            f.write("#!/bin/sh\necho 'date: clock read failed' >&2\nexit 1\n")
+        os.chmod(date, 0o755)
+        self.addCleanup(os.unlink, date)
+        for job, key in CLOCK_STEPS:
+            with self.subTest(job=job, date="fails"):
+                open(self.box.envf, "w").close()
+                r = self.box.run_step(step(LANES_DOC, job, key), {})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("::error title=Job clock::", r.stdout)
+                self.assertNotIn("JOB_T0", open(self.box.envf).read())
+
+    def test_no_command_substitution_inside_an_echo_of_a_value(self):
+        # the class, not only the cited line: no git, date, gh or Python call is expanded inside an echo argument
+        bad = re.compile(r'\becho\b[^\n#]*\$\(\s*(git|date|gh|"\$PY"|\$PY|/usr/bin/python3|python3|TZ=)')
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                for line in str(st.get("run") or "").splitlines():
+                    self.assertIsNone(bad.search(line), (name, st.get("name"), line))
+
+
+class R5EnginePin(unittest.TestCase):
+    """Codex Shield 1: secret-bearing jobs run Engine code from one reviewed immutable commit."""
+
+    def test_one_full_sha_pin_shared_by_both_workflows(self):
+        lanes, keyless = LANES_DOC["env"].get("ENGINE_SHA"), KEYLESS_DOC["env"].get("ENGINE_SHA")
+        self.assertRegex(str(lanes), ENGINE_SHA_RE)
+        self.assertTrue(ENGINE_SHA_RE.fullmatch(str(lanes)), lanes)
+        self.assertEqual(lanes, keyless)
+
+    def test_every_engine_code_checkout_uses_the_pin_and_nothing_floats(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, job in doc["jobs"].items():
+                pinned_at = None
+                for i, st in enumerate(job.get("steps") or []):
+                    w = st.get("with") or {}
+                    if "actions/checkout@" in str(st.get("uses") or "") and w.get("repository") == ENGINE:
+                        if w.get("path") == "engine-ref":  # Engine's engine-state data (read only), not code
+                            self.assertEqual(w.get("ref"), "engine-state", name)
+                            continue
+                        n += 1
+                        self.assertEqual(w.get("ref"), "${{ env.ENGINE_SHA }}", (name, st.get("name")))
+                        pinned_at = i if pinned_at is None else pinned_at
+                    uses = str(st.get("uses") or "")
+                    if uses.startswith("./code/"):  # the composite action comes from the pinned checkout
+                        self.assertIsNotNone(pinned_at, (name, st.get("name")))
+                        self.assertLess(pinned_at, i, (name, st.get("name")))
+                    self.assertNotIn("Mythos-Engine/", uses, (name, st.get("name")))  # no remote Engine action @ a ref
+        self.assertEqual(n, 7)
+        for text in (LANES_TEXT, KEYLESS_TEXT):
+            self.assertNotRegex(text, r"repository: SkyyPlayz/Mythos-Engine\n\s+ref: main\n")
+
+
+class R5IsolatedGit(PersistFixture):
+    """Codex Shield 3: persist and the private log fetch and push only the verified data repo URL, in a git context
+    nothing earlier in the job could have changed (hooks, fsmonitor, remotes, rewrites)."""
+
+    def setUp(self):
+        super().setUp()
+        self.evil = self.box.remote("evil", "evil/never")
+        self.marker = os.path.join(self.box.root, "hook-ran")
+
+    def hook_dir(self, d):
+        os.makedirs(d, exist_ok=True)
+        for h in HOOKS:
+            with open(os.path.join(d, h), "w") as f:
+                f.write(f"#!/bin/sh\necho {h} >> {self.marker}\nexit 0\n")
+            os.chmod(os.path.join(d, h), 0o755)
+        fsm = os.path.join(d, "fsmonitor")
+        with open(fsm, "w") as f:
+            f.write(f"#!/bin/sh\necho fsmonitor >> {self.marker}\nexit 1\n")
+        os.chmod(fsm, 0o755)
+        return fsm
+
+    def evil_refs(self):
+        return subprocess.run(["git", "--git-dir", self.evil, "for-each-ref"], capture_output=True, text=True,
+                              env=self.box.env({})).stdout
+
+    def global_config(self, text):
+        with open(self.box.gitconfig, "a") as f:
+            f.write(text)
+
+    def persist_after(self, job, between_fn):
+        """pack (the job's own step), then between_fn() (the tampering an earlier step could do), then persist."""
+        b = self.box
+        job_env = dict(LANES_DOC["jobs"][job].get("env") or {})
+        base = b.git("rev-parse", "HEAD", cwd=self.state).stdout.strip()
+        open(b.out, "w").close()
+        r = b.run_step(step(LANES_DOC, job, "pack"), {"BASE": base}, job_env)
+        self.assertEqual((r.returncode, b.outputs().get("changed")), (0, "true"), r.stdout + r.stderr)
+        undo = between_fn()
+        open(b.out, "w").close()
+        env = {"STATE_BRANCH": "engine-state", "RUN_URL": "https://example.invalid/run/1",
+               "MYTHOS_DATA_ROOT": self.state, "DATA_TOKEN": "tok-SENTINEL-123"}
+        try:
+            return b.run_step(step(LANES_DOC, job, "persist"), env, job_env), b.outputs()
+        finally:
+            undo()
+
+    def test_a_tampered_state_git_dir_is_never_used(self):
+        fsm = self.hook_dir(os.path.join(self.state, ".git", "hooks"))
+        for job in STATE_JOBS:
+            with self.subTest(job=job):
+                self.box.git("fetch", "-q", "origin", cwd=self.state)
+                self.box.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                cfg = os.path.join(self.state, ".git", "config")
+                saved = open(cfg).read()
+
+                def tamper():
+                    for k, v in (("remote.origin.url", f"file://{self.evil}"),
+                                 ("remote.origin.pushurl", f"file://{self.evil}"),
+                                 (f"url.file://{self.evil}.insteadOf", f"https://github.com/{OPS}.git"),
+                                 (f"url.file://{self.evil}.pushInsteadOf", f"https://github.com/{OPS}.git"),
+                                 ("core.fsmonitor", fsm), ("core.hooksPath", os.path.join(self.state, ".git", "hooks"))):
+                        subprocess.run(["git", "config", "--file", cfg, k, v], check=True, env=self.box.env({}))
+                    return lambda: open(cfg, "w").write(saved)  # the fixture's own later git reads stay clean
+                self.write(job, name="iso.json")
+                r, out = self.persist_after(job, tamper)
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), r.stdout + r.stderr)
+                self.assertTrue(self.origin_has(f"data/{job}/iso.json"))
+                self.assertEqual(self.evil_refs(), "")
+                self.assertFalse(os.path.exists(self.marker), open(self.marker).read() if os.path.exists(self.marker) else "")
+
+    def test_a_url_rewrite_in_git_config_stops_persist(self):
+        for kind in ("insteadOf", "pushInsteadOf"):
+            for job in STATE_JOBS:
+                with self.subTest(kind=kind, job=job):
+                    saved = open(self.box.gitconfig).read()
+                    self.global_config(f'[url "file://{self.evil}"]\n\t{kind} = https://github.com/{OPS}.git\n')
+                    self.write(job, name=f"rw-{kind}.json")
+                    r, out = self.pack_and_persist(job)
+                    with open(self.box.gitconfig, "w") as f:
+                        f.write(saved)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("::error title=Persist::git config rewrites the data repo URL; nothing was pushed",
+                                  r.stdout)
+                    self.assertNotIn("pushed", out)
+                    self.assertFalse(self.origin_has(f"data/{job}/rw-{kind}.json"))
+                    self.assertEqual(self.evil_refs(), "")
+
+    def test_global_hooks_and_fsmonitor_never_run_in_persist(self):
+        fsm = self.hook_dir(os.path.join(self.box.root, "global-hooks"))
+
+        def hooks_on():
+            saved = open(self.box.gitconfig).read()
+            self.global_config(f"[core]\n\thooksPath = {self.box.root}/global-hooks\n\tfsmonitor = {fsm}\n")
+            return lambda: open(self.box.gitconfig, "w").write(saved)
+        for job in STATE_JOBS:
+            with self.subTest(job=job):
+                self.write(job, name="gh.json")
+                r, out = self.persist_after(job, hooks_on)
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), r.stdout + r.stderr)
+                self.assertFalse(os.path.exists(self.marker), open(self.marker).read() if os.path.exists(self.marker) else "")
+                os.path.exists(self.marker) and os.unlink(self.marker)
+
+    def privlog_steps(self):
+        for job in LOG_JOBS:
+            yield job, LANES_DOC
+        yield "tests", KEYLESS_DOC
+
+    def privlog(self, job, doc, key, **extra):
+        env = {"DATA_TOKEN": "tok-SENTINEL-5", "RUN_KEY": key, "DATA_REPO": OPS, "LOG_BRANCH": "lanes-logs"}
+        env.update(extra)
+        return self.box.run_step(step(doc, job, "privlog"), env)
+
+    def log_tree(self, bare=None):
+        r = subprocess.run(["git", "--git-dir", bare or self.bare, "ls-tree", "-r", "--name-only", "lanes-logs"],
+                           capture_output=True, text=True, env=self.box.env({}))
+        return r.stdout.splitlines() if r.returncode == 0 else None
+
+    def test_only_fetch_and_push_see_the_data_token(self):
+        # local git commands (remote, reset, clean, add, diff, commit, log) run without the token in their env
+        real, calls = self.box.netgit, os.path.join(self.box.root, "git-calls")
+        wrapper = os.path.join(self.box.bin, "git")
+
+        def spy():
+            with open(wrapper, "w") as f:
+                f.write('#!/bin/bash\nsub=; skip=0\nfor a in "$@"; do\n  if [ $skip = 1 ]; then skip=0; continue; fi\n'
+                        '  case "$a" in -c|-C) skip=1;; -*) ;; *) sub=$a; break;; esac\ndone\n'
+                        f'echo "$sub ${{DATA_TOKEN:+T}}" >> {calls}\n'
+                        # the first push lands but reports failure, so the landed check (git log) runs too
+                        f'if [ "$sub" = push ] && [ ! -e {calls}.lied ]; then : > {calls}.lied; {real} "$@"; exit 1; fi\n'
+                        f'exec {real} "$@"\n')
+            os.chmod(wrapper, 0o755)
+            return lambda: os.unlink(wrapper)
+        for job in STATE_JOBS:
+            with self.subTest(job=job):
+                for p in (calls, calls + ".lied"):
+                    os.path.exists(p) and os.unlink(p)
+                self.write(job, name="tok.json")
+                r, out = self.persist_after(job, spy)
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), r.stdout + r.stderr)
+                seen = {}
+                for line in open(calls).read().splitlines():
+                    sub, _, t = line.partition(" ")
+                    seen.setdefault(sub, set()).add(t == "T")
+                self.assertEqual(seen.get("fetch"), {True}, seen)
+                self.assertEqual(seen.get("push"), {True}, seen)
+                for sub in ("init", "remote", "reset", "clean", "add", "diff", "commit", "log"):
+                    self.assertEqual(seen.get(sub), {False}, (sub, seen))
+
+    def test_a_url_rewrite_in_git_config_stops_every_private_log(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("x\n")
+        for kind in ("insteadOf", "pushInsteadOf"):
+            for i, (job, doc) in enumerate(self.privlog_steps()):
+                with self.subTest(kind=kind, job=job):
+                    saved = open(self.box.gitconfig).read()
+                    self.global_config(f'[url "file://{self.evil}"]\n\t{kind} = https://github.com/{OPS}.git\n')
+                    r = self.privlog(job, doc, f"rw-{kind}-{i}")
+                    with open(self.box.gitconfig, "w") as f:
+                        f.write(saved)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Private log::git config rewrites the data repo URL; nothing was saved",
+                                  r.stdout)
+                    self.assertIsNone(self.log_tree())
+                    self.assertEqual(self.evil_refs(), "")
+
+    def test_global_hooks_and_fsmonitor_never_run_in_the_private_log(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("x\n")
+        fsm = self.hook_dir(os.path.join(self.box.root, "global-hooks"))
+        self.global_config(f"[core]\n\thooksPath = {self.box.root}/global-hooks\n\tfsmonitor = {fsm}\n")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.privlog(job, doc, f"hk-{i}")
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: saved", r.stdout)
+                self.assertFalse(os.path.exists(self.marker), open(self.marker).read() if os.path.exists(self.marker) else "")
+
+    def test_the_persist_text_never_touches_state_git_or_origin(self):
+        t = between(step(LANES_DOC, "gate", "persist")["run"], "# PERSIST-BEGIN", "# PERSIST-END")
+        code = "\n".join(l for l in t.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("git -C state", code)
+        self.assertIn('giso=(-C state --git-dir="$gdir" --work-tree=. --literal-pathspecs -c core.hooksPath=/dev/null', code)
+        # the token goes to fetch and push only: every other git command is pgit (no token in its env)
+        self.assertEqual(sorted(set(re.findall(r"\bsgit (\w+)", code))), ["fetch", "push"])
+        self.assertNotIn(" origin", code)
+        self.assertIn('url="https://github.com/$DATA_REPO.git"', code)
+        self.assertIn('sgit push -q data "HEAD:refs/heads/$STATE_BRANCH"', code)
+
+
+class R5LogDirs(PersistFixture):
+    """Codex Critic 3 (an unreadable log dir is red) and Shield 4 (no symlinked directory is followed), all 7 copies."""
+
+    privlog_steps = R5IsolatedGit.privlog_steps
+    privlog = R5IsolatedGit.privlog
+    log_tree = R5IsolatedGit.log_tree
+
+    def test_an_unreadable_log_dir_is_red_not_nothing_to_save(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 dir; CI runners are not root")
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("PRIVATE-LOG\n")
+        os.chmod(self.box.log, 0)
+        self.addCleanup(os.chmod, self.box.log, 0o700)
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.privlog(job, doc, f"ur-{i}")
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("::error title=Private log::cannot read this job's log dir; nothing was saved", r.stdout)
+                self.assertNotIn("nothing to save", r.stdout)
+                self.assertIsNone(self.log_tree())
+
+    def test_a_missing_or_linked_log_dir_is_red(self):
+        real = os.path.join(self.box.root, "real-log")
+        os.makedirs(real)
+        with open(os.path.join(real, "scan.log"), "w") as f:
+            f.write("PRIVATE-LOG\n")
+        link = os.path.join(self.box.root, "link-log")
+        os.symlink(real, link)
+        for where in (os.path.join(self.box.root, "no-such-dir"), link):
+            for i, (job, doc) in enumerate(self.privlog_steps()):
+                with self.subTest(where=where, job=job):
+                    r = self.privlog(job, doc, f"ml-{i}", LANES_LOG=where)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Private log::cannot read this job's log dir; nothing was saved",
+                                  r.stdout)
+                    self.assertIsNone(self.log_tree())
+
+    def test_an_empty_readable_log_dir_is_still_a_green_no_op(self):
+        open(os.path.join(self.box.log, "mode.log"), "w").close()
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.privlog(job, doc, f"em-{i}")
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: nothing to save", r.stdout)
+
+    def test_a_symlinked_ancestor_of_the_log_dir_is_never_followed(self):
+        real = os.path.join(self.box.root, "real-parent", "lanes-log")
+        os.makedirs(real)
+        with open(os.path.join(real, "scan.log"), "w") as f:
+            f.write("PRIVATE-LOG\n")
+        os.symlink(os.path.join(self.box.root, "real-parent"), os.path.join(self.box.root, "parent-link"))
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.privlog(job, doc, f"an-{i}", LANES_LOG=os.path.join(self.box.root, "parent-link", "lanes-log"))
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("::error title=Private log::cannot copy this job's logs; nothing was saved", r.stdout)
+                self.assertIsNone(self.log_tree())
+
+    def test_a_symlinked_dir_on_the_log_branch_is_never_followed(self):
+        outside = os.path.join(self.box.root, "outside")
+        os.makedirs(outside)
+        b = self.box
+        b.git("checkout", "-q", "--orphan", "lanes-logs", cwd=self.seed)
+        b.git("rm", "-rq", "--cached", ".", cwd=self.seed)
+        for n in os.listdir(self.seed):
+            if n != ".git":
+                shutil.rmtree(os.path.join(self.seed, n))
+        os.symlink(outside, os.path.join(self.seed, "runs"))
+        b.git("add", "runs", cwd=self.seed)
+        b.git("commit", "-q", "-m", "a link where runs/ should be", cwd=self.seed)
+        b.git("push", "-q", "origin", "HEAD:lanes-logs", cwd=self.seed)
+        before = self.log_tree()
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("PRIVATE-LOG\n")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.privlog(job, doc, f"sl-{i}")
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("::error title=Private log::cannot copy this job's logs; nothing was saved", r.stdout)
+                self.assertEqual(os.listdir(outside), [])
+                self.assertEqual(self.log_tree(), before)
+
+    def test_the_copier_opens_every_directory_without_following_links(self):
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                if st.get("id") != "privlog":
+                    continue
+                run = st["run"]
+                self.assertIn("D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC", run, name)
+                self.assertIn('dfd = opendir(rel, at=rfd, make=True)', run, name)
+                self.assertNotIn('mkdir -p "$repo/$dest"', run, name)
+                self.assertNotIn("os.path.join(src", run, name)
+                self.assertNotIn("os.path.join(dst", run, name)
 
 
 class ThisFile(unittest.TestCase):

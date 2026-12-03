@@ -53,6 +53,10 @@ env:
   PYTHONUNBUFFERED: "1"
   TZ: America/Denver
   ENGINE_REPO: SkyyPlayz/Mythos-Engine
+  # R5 (Codex Shield 1): every job that holds a secret runs Engine code (scripts and the engine-setup composite action)
+  # from this one reviewed Engine commit, never Engine's moving main. Moving Engine forward is a reviewed Writer change
+  # to this line (and the same line in mythos-engine-keyless.yml); the tests pin both to the same full sha.
+  ENGINE_SHA: 605f38a0af958be4552dc1a8fef54a8c66d87da3
   DATA_REPO: ${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}
   # Engine's Phase 2 scripts read MYTHOS_DATA_REPO (and fall back to Engine when it is unset): same value here.
   MYTHOS_DATA_REPO: ${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}
@@ -108,12 +112,32 @@ jobs:
           fi
           # One read of Engine's Actions variables (names and values; these are not secrets). A failed read (expired
           # token, missing variables: read, network) is an error, never "off". Never print the token or the body.
+          # R5 (Codex Critic 1 / Shield 2): one record per variable, NAME<TAB>VALUE with the value JSON-encoded by jq, so
+          # no value (a multiline one included) can ever add a line that reads as another variable. var() matches the
+          # name field exactly, refuses a name seen twice, and takes only a plain one-line value ("on", "writer"): a value
+          # with an escape, a quote, a control character or anything outside [A-Za-z0-9._-] fails admit (red), never off.
           if ! vars="$(GH_TOKEN="$CONTROL" gh api --paginate "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
-                --jq '.variables[] | "\(.name)=\(.value)"' 2>/dev/null)"; then
+                --jq '.variables[] | "\(.name)\t\(.value | tojson)"' 2>/dev/null)"; then
             echo "::error title=Lanes admit::cannot read SkyyPlayz/Mythos-Engine variables with MYTHOS_CONTROL_READ_TOKEN; nothing runs"
             exit 1
           fi
-          var() { printf '%s\n' "$vars" | sed -n "s/^$1=//p" | head -n 1; }
+          plain='^"[A-Za-z0-9._-]{0,64}"$'
+          var() {
+            local hits
+            hits="$(printf '%s\n' "$vars" | awk -F '\t' -v want="$1" '$1 == want { print $2 }')" || return 1
+            case "$hits" in
+              "") return 0 ;;          # not set: the switch is off
+              *$'\n'*) return 1 ;;    # the same name twice: refused
+            esac
+            [[ "$hits" =~ $plain ]] || return 1
+            hits="${hits#\"}"; printf '%s' "${hits%\"}"
+          }
+          for v in MYTHOS_LANES_HOST MYTHOS_ENGINE_SCHEDULE MYTHOS_ENGINE_CHAIN MYTHOS_ENGINE_FIX; do
+            if ! var "$v" >/dev/null; then
+              echo "::error title=Lanes admit::Engine variable $v is repeated or not a plain one-line value; nothing runs"
+              exit 1
+            fi
+          done
           host="$(var MYTHOS_LANES_HOST)"
           sched="$(var MYTHOS_ENGINE_SCHEDULE)"
           chain="$(var MYTHOS_ENGINE_CHAIN)"
@@ -212,11 +236,11 @@ jobs:
           install -d -m 0700 "$RUNNER_TEMP/lanes-log"
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
 
-      - name: Code (Engine main, read-only token)
+      - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -525,7 +549,10 @@ jobs:
         if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success' && steps.guard.outcome == 'success'
         run: |
           set -euo pipefail
-          base="$(git -C state rev-parse HEAD)"
+          if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=State base::cannot read the engine-state base commit; nothing packed or pushed"
+            exit 1
+          fi
           /usr/bin/python3 code/scripts/engine_state.py pack --producer tick --root state --base "$base" \
             --out "$RUNNER_TEMP/$DELTA_NAME" >>"$LANES_LOG/pack.log" 2>&1
           n="$(/usr/bin/python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$RUNNER_TEMP/$DELTA_NAME/manifest.json")"
@@ -567,14 +594,36 @@ jobs:
           if ! data_repo_private; then
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
-          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
-            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          # R5 (Codex Shield 3): every git command below runs in a git dir this step creates (persist-git), with the
+          # state checkout as its work tree only. Nothing an earlier step could change in state/.git (origin, a push URL,
+          # hooks, fsmonitor, any config) is ever read. The URL is fixed from the DATA_REPO read back above, hooks and
+          # fsmonitor are off, and a rewrite of it anywhere in git config (insteadOf, pushInsteadOf, pushurl) stops the
+          # step before any fetch or push.
+          url="https://github.com/$DATA_REPO.git"
+          gdir="$RUNNER_TEMP/persist-git"
           log="$LANES_LOG/persist.log"
+          # pgit: every local git command (no token); sgit: fetch and push only (the token, through the helper).
+          giso=(-C state --git-dir="$gdir" --work-tree=. --literal-pathspecs -c core.hooksPath=/dev/null
+            -c core.fsmonitor=false -c advice.addEmptyPathspec=false)
+          pgit() { git "${giso[@]}" "$@"; }
+          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
+          sgit() { DATA_TOKEN="$data_token" git "${giso[@]}" -c credential.helper= \
+            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          if ! { rm -rf "$gdir" && git init -q --bare "$gdir" && pgit remote add data "$url"; } >>"$log" 2>&1; then
+            echo "::error title=Persist::cannot make this step's own git dir; nothing was pushed"; exit 1
+          fi
+          if ! got_url="$(pgit remote get-url --all data 2>>"$log")" || [ "$got_url" != "$url" ] \
+             || ! got_url="$(pgit remote get-url --push --all data 2>>"$log")" || [ "$got_url" != "$url" ]; then
+            echo "::error title=Persist::git config rewrites the data repo URL; nothing was pushed"; exit 1
+          fi
           msg="engine: $PRODUCER state ($RUN_URL)"
           delta="$RUNNER_TEMP/$DELTA_NAME"
           # reset + clean: the job's own untracked writes go, so apply puts each append line on exactly once (S7)
-          if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+          sync_state() {
+            sgit fetch -q --depth 50 --no-tags data "+refs/heads/$STATE_BRANCH:refs/remotes/data/$STATE_BRANCH" \
+              && pgit reset -q --hard FETCH_HEAD && pgit clean -ffdxq
+          }
+          if ! sync_state >>"$log" 2>&1; then
             echo "::error title=Persist::cannot fetch $STATE_BRANCH from the data repo"; exit 1
           fi
           for try in 1 2 3 4 5; do
@@ -582,29 +631,29 @@ jobs:
             # 3 = a verdict conflict (the rest applied): pushed, then the step fails with 3, as in Engine.
             if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then echo "persist: apply exit $rc"; exit "$rc"; fi
             if ! /usr/bin/python3 code/scripts/engine_state.py list --producer "$PRODUCER" --root state -z 2>>"$log" \
-                | (cd state && xargs -0 -r git add --); then
+                | pgit add --pathspec-from-file=- --pathspec-file-nul >>"$log" 2>&1; then
               echo "persist: list or add failed"; exit 1
             fi
-            if git -C state diff --cached --quiet; then
+            if pgit diff --cached --quiet; then
               echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: nothing new to push (apply exit $rc)"; exit "$rc"
             fi
-            git -C state -c user.name="github-actions[bot]" \
+            pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
-            if sgit push -q origin "HEAD:$STATE_BRANCH" >>"$log" 2>&1; then
+            if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
             if [ "$try" -lt 5 ]; then
               sleep "$(( try * 3 + RANDOM % 5 ))"  # jittered backoff: gate, plan and fix often finish together
             fi
-            if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+            if ! sync_state >>"$log" 2>&1; then
               echo "::error title=Persist::cannot re-fetch $STATE_BRANCH after a rejected push"; exit 1
             fi
             # a push that landed but reported failure (timeout) is not applied twice
             # A git log failure must fail loud: treating it as "not landed" would re-apply.
             # Subjects are captured first, then matched (no pipe from git log into grep): under pipefail an
             # early-exit grep can SIGPIPE git log and read as "not landed". git log's stderr goes to the private log.
-            if ! subjects=$(git -C state log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
+            if ! subjects=$(pgit log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
@@ -634,7 +683,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -667,9 +725,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -677,27 +742,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -712,19 +807,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
@@ -768,13 +865,18 @@ jobs:
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
 
       - name: Job clock (the pass's TERM deadline counts from here)
-        run: echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          if ! t0="$(date +%s)" || [[ ! "$t0" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Job clock::cannot read the clock; nothing runs this job"; exit 1
+          fi
+          echo "JOB_T0=$t0" >> "$GITHUB_ENV"
 
-      - name: Code (Engine main, read-only token)
+      - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -930,13 +1032,22 @@ jobs:
           MODE: ${{ needs.tick.outputs.mode }}
         run: |
           set -uo pipefail
-          echo "base=$(git -C state rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # R5 (Codex Critic 2): the state base is read on its own line and checked (never inside echo, where a failed
+          # rev-parse is masked and an empty base silently skips WAKE and pack). No base = nothing runs this pass.
+          if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=State base::cannot read the engine-state base commit; nothing ran, packed or pushed"
+            exit 1
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           live=""; [ "$MODE" = pass ] && live="--live"
           # The pass's TERM deadline is 335 min after the job's first step (setup, cache misses, preflight and the
           # login checks all come out of it), at most 330 min of pass, and -k 120 kills 2 min later: always before
           # the job's 350-min cap, so the pass gets TERM and its own cleanup instead of GitHub cancelling the job.
           # Under 20 min left = no pass this run (nothing gated; the next tick retries).
-          left=$(( (JOB_T0 + 335 * 60 - $(date +%s)) / 60 ))
+          if ! now="$(date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Job clock::cannot read the job clock; nothing ran this job"; exit 1
+          fi
+          left=$(( (JOB_T0 + 335 * 60 - now) / 60 ))
           [ "$left" -le 330 ] || left=330
           if [ "$left" -lt 20 ]; then
             echo "::warning title=No pass::only ${left} min of job time left after setup; nothing gated this run"
@@ -1000,14 +1111,36 @@ jobs:
           if ! data_repo_private; then
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
-          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
-            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          # R5 (Codex Shield 3): every git command below runs in a git dir this step creates (persist-git), with the
+          # state checkout as its work tree only. Nothing an earlier step could change in state/.git (origin, a push URL,
+          # hooks, fsmonitor, any config) is ever read. The URL is fixed from the DATA_REPO read back above, hooks and
+          # fsmonitor are off, and a rewrite of it anywhere in git config (insteadOf, pushInsteadOf, pushurl) stops the
+          # step before any fetch or push.
+          url="https://github.com/$DATA_REPO.git"
+          gdir="$RUNNER_TEMP/persist-git"
           log="$LANES_LOG/persist.log"
+          # pgit: every local git command (no token); sgit: fetch and push only (the token, through the helper).
+          giso=(-C state --git-dir="$gdir" --work-tree=. --literal-pathspecs -c core.hooksPath=/dev/null
+            -c core.fsmonitor=false -c advice.addEmptyPathspec=false)
+          pgit() { git "${giso[@]}" "$@"; }
+          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
+          sgit() { DATA_TOKEN="$data_token" git "${giso[@]}" -c credential.helper= \
+            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          if ! { rm -rf "$gdir" && git init -q --bare "$gdir" && pgit remote add data "$url"; } >>"$log" 2>&1; then
+            echo "::error title=Persist::cannot make this step's own git dir; nothing was pushed"; exit 1
+          fi
+          if ! got_url="$(pgit remote get-url --all data 2>>"$log")" || [ "$got_url" != "$url" ] \
+             || ! got_url="$(pgit remote get-url --push --all data 2>>"$log")" || [ "$got_url" != "$url" ]; then
+            echo "::error title=Persist::git config rewrites the data repo URL; nothing was pushed"; exit 1
+          fi
           msg="engine: $PRODUCER state ($RUN_URL)"
           delta="$RUNNER_TEMP/$DELTA_NAME"
           # reset + clean: the job's own untracked writes go, so apply puts each append line on exactly once (S7)
-          if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+          sync_state() {
+            sgit fetch -q --depth 50 --no-tags data "+refs/heads/$STATE_BRANCH:refs/remotes/data/$STATE_BRANCH" \
+              && pgit reset -q --hard FETCH_HEAD && pgit clean -ffdxq
+          }
+          if ! sync_state >>"$log" 2>&1; then
             echo "::error title=Persist::cannot fetch $STATE_BRANCH from the data repo"; exit 1
           fi
           for try in 1 2 3 4 5; do
@@ -1015,29 +1148,29 @@ jobs:
             # 3 = a verdict conflict (the rest applied): pushed, then the step fails with 3, as in Engine.
             if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then echo "persist: apply exit $rc"; exit "$rc"; fi
             if ! /usr/bin/python3 code/scripts/engine_state.py list --producer "$PRODUCER" --root state -z 2>>"$log" \
-                | (cd state && xargs -0 -r git add --); then
+                | pgit add --pathspec-from-file=- --pathspec-file-nul >>"$log" 2>&1; then
               echo "persist: list or add failed"; exit 1
             fi
-            if git -C state diff --cached --quiet; then
+            if pgit diff --cached --quiet; then
               echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: nothing new to push (apply exit $rc)"; exit "$rc"
             fi
-            git -C state -c user.name="github-actions[bot]" \
+            pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
-            if sgit push -q origin "HEAD:$STATE_BRANCH" >>"$log" 2>&1; then
+            if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
             if [ "$try" -lt 5 ]; then
               sleep "$(( try * 3 + RANDOM % 5 ))"  # jittered backoff: gate, plan and fix often finish together
             fi
-            if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+            if ! sync_state >>"$log" 2>&1; then
               echo "::error title=Persist::cannot re-fetch $STATE_BRANCH after a rejected push"; exit 1
             fi
             # a push that landed but reported failure (timeout) is not applied twice
             # A git log failure must fail loud: treating it as "not landed" would re-apply.
             # Subjects are captured first, then matched (no pipe from git log into grep): under pipefail an
             # early-exit grep can SIGPIPE git log and read as "not landed". git log's stderr goes to the private log.
-            if ! subjects=$(git -C state log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
+            if ! subjects=$(pgit log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
@@ -1067,7 +1200,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -1100,9 +1242,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1110,27 +1259,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -1145,19 +1324,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
@@ -1208,13 +1389,18 @@ jobs:
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
 
       - name: Job clock (the pass's TERM deadline counts from here)
-        run: echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          if ! t0="$(date +%s)" || [[ ! "$t0" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Job clock::cannot read the clock; nothing runs this job"; exit 1
+          fi
+          echo "JOB_T0=$t0" >> "$GITHUB_ENV"
 
-      - name: Code (Engine main, read-only token)
+      - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -1306,10 +1492,19 @@ jobs:
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
         run: |
           set -uo pipefail
-          echo "base=$(git -C state rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # R5 (Codex Critic 2): the state base is read on its own line and checked (never inside echo, where a failed
+          # rev-parse is masked and an empty base silently skips WAKE and pack). No base = nothing runs this pass.
+          if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=State base::cannot read the engine-state base commit; nothing ran, packed or pushed"
+            exit 1
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           # TERM 55 min after the job's first step (setup and login checks come out of it), KILL 2 min later: always
           # before the job's 60-min cap, so the pass gets TERM and its own child clean-up. Under 10 min left = no pass.
-          left=$(( (JOB_T0 + 55 * 60 - $(date +%s)) / 60 ))
+          if ! now="$(date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Job clock::cannot read the job clock; nothing ran this job"; exit 1
+          fi
+          left=$(( (JOB_T0 + 55 * 60 - now) / 60 ))
           if [ "$left" -lt 10 ]; then
             echo "::warning title=No plan pass::only ${left} min of job time left after setup; nothing planned this run"
             echo "rc=0" >> "$GITHUB_OUTPUT"; exit 0
@@ -1377,14 +1572,36 @@ jobs:
           if ! data_repo_private; then
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
-          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
-            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          # R5 (Codex Shield 3): every git command below runs in a git dir this step creates (persist-git), with the
+          # state checkout as its work tree only. Nothing an earlier step could change in state/.git (origin, a push URL,
+          # hooks, fsmonitor, any config) is ever read. The URL is fixed from the DATA_REPO read back above, hooks and
+          # fsmonitor are off, and a rewrite of it anywhere in git config (insteadOf, pushInsteadOf, pushurl) stops the
+          # step before any fetch or push.
+          url="https://github.com/$DATA_REPO.git"
+          gdir="$RUNNER_TEMP/persist-git"
           log="$LANES_LOG/persist.log"
+          # pgit: every local git command (no token); sgit: fetch and push only (the token, through the helper).
+          giso=(-C state --git-dir="$gdir" --work-tree=. --literal-pathspecs -c core.hooksPath=/dev/null
+            -c core.fsmonitor=false -c advice.addEmptyPathspec=false)
+          pgit() { git "${giso[@]}" "$@"; }
+          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
+          sgit() { DATA_TOKEN="$data_token" git "${giso[@]}" -c credential.helper= \
+            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          if ! { rm -rf "$gdir" && git init -q --bare "$gdir" && pgit remote add data "$url"; } >>"$log" 2>&1; then
+            echo "::error title=Persist::cannot make this step's own git dir; nothing was pushed"; exit 1
+          fi
+          if ! got_url="$(pgit remote get-url --all data 2>>"$log")" || [ "$got_url" != "$url" ] \
+             || ! got_url="$(pgit remote get-url --push --all data 2>>"$log")" || [ "$got_url" != "$url" ]; then
+            echo "::error title=Persist::git config rewrites the data repo URL; nothing was pushed"; exit 1
+          fi
           msg="engine: $PRODUCER state ($RUN_URL)"
           delta="$RUNNER_TEMP/$DELTA_NAME"
           # reset + clean: the job's own untracked writes go, so apply puts each append line on exactly once (S7)
-          if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+          sync_state() {
+            sgit fetch -q --depth 50 --no-tags data "+refs/heads/$STATE_BRANCH:refs/remotes/data/$STATE_BRANCH" \
+              && pgit reset -q --hard FETCH_HEAD && pgit clean -ffdxq
+          }
+          if ! sync_state >>"$log" 2>&1; then
             echo "::error title=Persist::cannot fetch $STATE_BRANCH from the data repo"; exit 1
           fi
           for try in 1 2 3 4 5; do
@@ -1392,29 +1609,29 @@ jobs:
             # 3 = a verdict conflict (the rest applied): pushed, then the step fails with 3, as in Engine.
             if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then echo "persist: apply exit $rc"; exit "$rc"; fi
             if ! /usr/bin/python3 code/scripts/engine_state.py list --producer "$PRODUCER" --root state -z 2>>"$log" \
-                | (cd state && xargs -0 -r git add --); then
+                | pgit add --pathspec-from-file=- --pathspec-file-nul >>"$log" 2>&1; then
               echo "persist: list or add failed"; exit 1
             fi
-            if git -C state diff --cached --quiet; then
+            if pgit diff --cached --quiet; then
               echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: nothing new to push (apply exit $rc)"; exit "$rc"
             fi
-            git -C state -c user.name="github-actions[bot]" \
+            pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
-            if sgit push -q origin "HEAD:$STATE_BRANCH" >>"$log" 2>&1; then
+            if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
             if [ "$try" -lt 5 ]; then
               sleep "$(( try * 3 + RANDOM % 5 ))"  # jittered backoff: gate, plan and fix often finish together
             fi
-            if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+            if ! sync_state >>"$log" 2>&1; then
               echo "::error title=Persist::cannot re-fetch $STATE_BRANCH after a rejected push"; exit 1
             fi
             # a push that landed but reported failure (timeout) is not applied twice
             # A git log failure must fail loud: treating it as "not landed" would re-apply.
             # Subjects are captured first, then matched (no pipe from git log into grep): under pipefail an
             # early-exit grep can SIGPIPE git log and read as "not landed". git log's stderr goes to the private log.
-            if ! subjects=$(git -C state log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
+            if ! subjects=$(pgit log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
@@ -1444,7 +1661,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -1477,9 +1703,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1487,27 +1720,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -1522,19 +1785,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
@@ -1570,11 +1835,11 @@ jobs:
           install -d -m 0700 "$RUNNER_TEMP/lanes-log"
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
 
-      - name: Code (Engine main, read-only token)
+      - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -1654,7 +1919,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -1687,9 +1961,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1697,27 +1978,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -1732,19 +2043,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
@@ -1790,11 +2103,11 @@ jobs:
           install -d -m 0700 "$RUNNER_TEMP/lanes-log"
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
 
-      - name: Code (Engine main, read-only token)
+      - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -1867,7 +2180,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -1900,9 +2222,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1910,27 +2239,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -1945,19 +2304,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
@@ -2009,13 +2370,18 @@ jobs:
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
 
       - name: Job clock (the round's TERM deadline counts from here)
-        run: echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          if ! t0="$(date +%s)" || [[ ! "$t0" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Job clock::cannot read the clock; nothing runs this job"; exit 1
+          fi
+          echo "JOB_T0=$t0" >> "$GITHUB_ENV"
 
-      - name: Code (Engine main, read-only token)
+      - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: SkyyPlayz/Mythos-Engine
-          ref: main
+          ref: ${{ env.ENGINE_SHA }}
           token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
           path: code
           persist-credentials: false
@@ -2127,10 +2493,19 @@ jobs:
           PR: ${{ needs.tick.outputs.pr }}
         run: |
           set -uo pipefail
-          echo "base=$(git -C state rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # R5 (Codex Critic 2): the state base is read on its own line and checked (never inside echo, where a failed
+          # rev-parse is masked and an empty base silently skips WAKE and pack). No base = nothing runs this pass.
+          if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=State base::cannot read the engine-state base commit; nothing ran, packed or pushed"
+            exit 1
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           # TERM 125 min after the job's first step (at most 120 min of round), -k 120 kills 2 min later: the push
           # step (15 min cap), WAKE and pack still fit inside the job's 150 min. Under 30 min left = no round.
-          left=$(( (JOB_T0 + 125 * 60 - $(date +%s)) / 60 ))
+          if ! now="$(date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Job clock::cannot read the job clock; nothing ran this job"; exit 1
+          fi
+          left=$(( (JOB_T0 + 125 * 60 - now) / 60 ))
           [ "$left" -le 120 ] || left=120
           if [ "$left" -lt 30 ]; then
             echo "::warning title=No fix round::only ${left} min of job time left after setup; nothing run"
@@ -2218,14 +2593,36 @@ jobs:
           if ! data_repo_private; then
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
-          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
-            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          # R5 (Codex Shield 3): every git command below runs in a git dir this step creates (persist-git), with the
+          # state checkout as its work tree only. Nothing an earlier step could change in state/.git (origin, a push URL,
+          # hooks, fsmonitor, any config) is ever read. The URL is fixed from the DATA_REPO read back above, hooks and
+          # fsmonitor are off, and a rewrite of it anywhere in git config (insteadOf, pushInsteadOf, pushurl) stops the
+          # step before any fetch or push.
+          url="https://github.com/$DATA_REPO.git"
+          gdir="$RUNNER_TEMP/persist-git"
           log="$LANES_LOG/persist.log"
+          # pgit: every local git command (no token); sgit: fetch and push only (the token, through the helper).
+          giso=(-C state --git-dir="$gdir" --work-tree=. --literal-pathspecs -c core.hooksPath=/dev/null
+            -c core.fsmonitor=false -c advice.addEmptyPathspec=false)
+          pgit() { git "${giso[@]}" "$@"; }
+          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
+          sgit() { DATA_TOKEN="$data_token" git "${giso[@]}" -c credential.helper= \
+            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          if ! { rm -rf "$gdir" && git init -q --bare "$gdir" && pgit remote add data "$url"; } >>"$log" 2>&1; then
+            echo "::error title=Persist::cannot make this step's own git dir; nothing was pushed"; exit 1
+          fi
+          if ! got_url="$(pgit remote get-url --all data 2>>"$log")" || [ "$got_url" != "$url" ] \
+             || ! got_url="$(pgit remote get-url --push --all data 2>>"$log")" || [ "$got_url" != "$url" ]; then
+            echo "::error title=Persist::git config rewrites the data repo URL; nothing was pushed"; exit 1
+          fi
           msg="engine: $PRODUCER state ($RUN_URL)"
           delta="$RUNNER_TEMP/$DELTA_NAME"
           # reset + clean: the job's own untracked writes go, so apply puts each append line on exactly once (S7)
-          if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+          sync_state() {
+            sgit fetch -q --depth 50 --no-tags data "+refs/heads/$STATE_BRANCH:refs/remotes/data/$STATE_BRANCH" \
+              && pgit reset -q --hard FETCH_HEAD && pgit clean -ffdxq
+          }
+          if ! sync_state >>"$log" 2>&1; then
             echo "::error title=Persist::cannot fetch $STATE_BRANCH from the data repo"; exit 1
           fi
           for try in 1 2 3 4 5; do
@@ -2233,29 +2630,29 @@ jobs:
             # 3 = a verdict conflict (the rest applied): pushed, then the step fails with 3, as in Engine.
             if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then echo "persist: apply exit $rc"; exit "$rc"; fi
             if ! /usr/bin/python3 code/scripts/engine_state.py list --producer "$PRODUCER" --root state -z 2>>"$log" \
-                | (cd state && xargs -0 -r git add --); then
+                | pgit add --pathspec-from-file=- --pathspec-file-nul >>"$log" 2>&1; then
               echo "persist: list or add failed"; exit 1
             fi
-            if git -C state diff --cached --quiet; then
+            if pgit diff --cached --quiet; then
               echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: nothing new to push (apply exit $rc)"; exit "$rc"
             fi
-            git -C state -c user.name="github-actions[bot]" \
+            pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
-            if sgit push -q origin "HEAD:$STATE_BRANCH" >>"$log" 2>&1; then
+            if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
             if [ "$try" -lt 5 ]; then
               sleep "$(( try * 3 + RANDOM % 5 ))"  # jittered backoff: gate, plan and fix often finish together
             fi
-            if ! { sgit fetch -q origin "$STATE_BRANCH" && git -C state reset -q --hard FETCH_HEAD && git -C state clean -ffdxq; } >>"$log" 2>&1; then
+            if ! sync_state >>"$log" 2>&1; then
               echo "::error title=Persist::cannot re-fetch $STATE_BRANCH after a rejected push"; exit 1
             fi
             # a push that landed but reported failure (timeout) is not applied twice
             # A git log failure must fail loud: treating it as "not landed" would re-apply.
             # Subjects are captured first, then matched (no pipe from git log into grep): under pipefail an
             # early-exit grep can SIGPIPE git log and read as "not landed". git log's stderr goes to the private log.
-            if ! subjects=$(git -C state log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
+            if ! subjects=$(pgit log -n 50 --format=%s FETCH_HEAD 2>>"$log"); then
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
@@ -2285,7 +2682,16 @@ jobs:
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
           data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
-          if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
@@ -2318,9 +2724,16 @@ jobs:
             echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
           fi
           repo="$RUNNER_TEMP/lanes-log-repo"
-          dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -2328,27 +2741,57 @@ jobs:
             fi
             rm -rf "$repo"; git init -q "$repo"
             git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && git -C "$repo" reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
-              git -C "$repo" symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
-            mkdir -p "$repo/$dest"
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
             # before the commit, so a partial or empty tail is never saved as the log.
-            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
           import errno, os, stat, sys
-          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
           try:
-              for name in sorted(os.listdir(src)):
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
                   try:
-                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
                   except OSError as e:
                       if e.errno == errno.ELOOP:
                           continue  # a symlink: never followed, never saved
@@ -2363,19 +2806,21 @@ jobs:
                       data = f.read(want)
                   if len(data) != want:
                       sys.exit(1)
-                  part = os.path.join(dst, "." + name + ".part")
-                  with open(part, "xb") as out:
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
                       out.write(data)
-                  os.replace(part, os.path.join(dst, name))
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
           except OSError:
               sys.exit(1)
           EOF
             then
               echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
             fi
-            git -C "$repo" add -- "$dest"
-            if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
-            git -C "$repo" -c user.name="github-actions[bot]" \
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
