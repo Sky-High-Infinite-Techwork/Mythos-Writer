@@ -931,10 +931,13 @@ class CheckoutsAndTokens(unittest.TestCase):
         for doc in (LANES_DOC, KEYLESS_DOC):
             for name, st, w in self.checkouts(doc):
                 repo, path = w.get("repository"), w.get("path")
-                if repo == ENGINE:  # Engine is only ever code, read-only
-                    self.assertEqual(path, "code", (name, st.get("name")))
-                    self.assertEqual(w.get("ref"), "main")
+                if repo == ENGINE:  # Engine is read-only: its code, plus the tick's cutover-guard reference
                     self.assertEqual(w.get("token"), "${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}")
+                    if path == "engine-ref":
+                        self.assertEqual((name, w.get("ref"), w.get("fetch-depth")), ("tick", "engine-state", 1000))
+                    else:
+                        self.assertEqual(path, "code", (name, st.get("name")))
+                        self.assertEqual(w.get("ref"), "main")
                 elif repo == "${{ env.DATA_REPO }}":
                     self.assertIn(path, ("state", "notes"), (name, st.get("name")))
                     self.assertEqual(w.get("token"), DATA_TOKEN)
@@ -987,6 +990,101 @@ class CheckoutsAndTokens(unittest.TestCase):
             for name, job in doc["jobs"].items():
                 self.assertNotIn("MYTHOS_DATA_TOKEN", str(job.get("env") or {}), name)
             self.assertTrue(holders)
+
+
+# ================================================================ cutover marker / guard (R2)
+MARKER_CMD = "/usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state"
+GUARD_CMD = "/usr/bin/python3 code/scripts/data_repo_cutover.py guard --reference engine-ref --data state"
+REF_STEP = "Engine state reference (cutover guard, read only)"
+
+
+def state_checkout_index(steps):
+    """Index of the job's Ops engine-state checkout (path state), else None."""
+    for i, st in enumerate(steps):
+        w = st.get("with") or {}
+        if "actions/checkout@" in str(st.get("uses") or "") and w.get("path") == "state":
+            return i
+    return None
+
+
+class CutoverGuard(unittest.TestCase):
+    """Engine's cutover marker (every job) and guard (tick) follow each Ops engine-state checkout (R2)."""
+
+    def test_every_ops_state_checkout_is_followed_by_the_marker_or_guard(self):
+        seen = set()
+        for name, job in LANES_DOC["jobs"].items():
+            steps = job.get("steps") or []
+            i = state_checkout_index(steps)
+            if i is None:
+                continue
+            seen.add(name)
+            checkout = steps[i]
+            self.assertEqual(checkout["with"]["repository"], "${{ env.DATA_REPO }}", name)
+            self.assertEqual(checkout["with"]["ref"], "engine-state", name)
+            if name == "tick":  # the guard needs Engine's own engine-state beside it (read only)
+                self.assertEqual(steps[i + 1].get("name"), REF_STEP)
+                self.assertEqual(steps[i + 1].get("if"), checkout.get("if"))
+                chk = steps[i + 2]
+            else:
+                chk = steps[i + 1]  # the very next step: no notes checkout, setup or engine script reads state first
+            self.assertEqual(chk.get("if"), checkout.get("if"), (name, chk.get("name")))
+            run = chk.get("run") or ""
+            self.assertIn(GUARD_CMD if name == "tick" else MARKER_CMD, run, (name, chk.get("name")))
+            self.assertIn('>>"$LANES_LOG/cutover.log" 2>&1 || rc=$?', run, name)
+            self.assertIn('exit "$rc"', run, name)  # a non-zero exit fails the job
+            self.assertNotIn("|| true", run, name)
+            self.assertNotIn("::notice", run, name)
+            for bad in ("continue-on-error", "shell"):
+                self.assertNotIn(bad, chk, name)
+        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix"})
+
+    def test_the_tick_reference_checkout_is_engines_engine_state_read_only(self):
+        steps = LANES_DOC["jobs"]["tick"]["steps"]
+        ref = steps[state_checkout_index(steps) + 1]
+        w = ref["with"]
+        self.assertEqual((w["repository"], w["ref"], w["path"], w["fetch-depth"], w["persist-credentials"]),
+                         (ENGINE, "engine-state", "engine-ref", 1000, False))
+        self.assertEqual(w["token"], "${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}")  # never the data token
+
+    def test_engines_code_is_checked_out_before_the_marker_in_every_job(self):
+        for name, job in LANES_DOC["jobs"].items():
+            steps = job.get("steps") or []
+            i = state_checkout_index(steps)
+            if i is not None:
+                code = [k for k, s in enumerate(steps) if (s.get("with") or {}).get("path") == "code"]
+                self.assertTrue(code and code[0] < i, name)  # the same pinned Engine ref the script runs from
+
+    def run_step(self, job, key, rc):
+        """The step's own script against a fake data_repo_cutover.py that prints a detail line and exits rc."""
+        box = Box()
+        try:
+            with open(os.path.join(box.root, "code", "scripts", "data_repo_cutover.py"), "w") as f:
+                f.write("import sys\nprint('DETAIL ' + ' '.join(sys.argv[1:]))\n"
+                        f"sys.stderr.write('STDERR-DETAIL\\n')\nsys.exit({rc})\n")
+            script = step(LANES_DOC, job, key)["run"].replace("/usr/bin/python3", sys.executable)
+            r = box.bash(script, flags=("-eo", "pipefail"))
+            return r, box.logs_text()
+        finally:
+            box.close()
+
+    def test_marker_and_guard_fail_the_job_with_the_exit_code_and_keep_detail_private(self):
+        for job, key, title in (("tick", "Cutover guard", "Cutover guard"), ("gate", "Cutover marker", "Cutover marker"),
+                                ("plan", "Cutover marker", "Cutover marker"), ("publish", "Cutover marker", "Cutover marker"),
+                                ("act", "Cutover marker", "Cutover marker"), ("fix", "Cutover marker", "Cutover marker")):
+            for rc in (4, 1, 2):
+                r, log = self.run_step(job, key, rc)
+                self.assertEqual(r.returncode, rc, (job, rc, r.stdout, r.stderr))
+                self.assertIn(f"::error title={title}::", r.stdout)
+                self.assertNotIn("DETAIL", r.stdout + r.stderr, job)
+                self.assertIn("DETAIL", log, job)  # kept, in the private log
+            ok, log = self.run_step(job, key, 0)
+            self.assertEqual((ok.returncode, ok.stdout, ok.stderr), (0, "", ""), job)
+
+    def test_marker_and_guard_call_engines_script_with_the_exact_args(self):
+        _, log = self.run_step("gate", "Cutover marker", 0)
+        self.assertIn("DETAIL marker --root state\n", log)
+        _, log = self.run_step("tick", "Cutover guard", 0)
+        self.assertIn("DETAIL guard --reference engine-ref --data state\n", log)
 
 
 # ================================================================ static: lanes wiring (H1-H5)

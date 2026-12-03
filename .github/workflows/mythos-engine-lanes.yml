@@ -234,6 +234,30 @@ jobs:
           path: state
           persist-credentials: false
 
+      - name: Engine state reference (cutover guard, read only)
+        if: steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SkyyPlayz/Mythos-Engine
+          ref: engine-state
+          token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
+          path: engine-ref
+          fetch-depth: 1000
+          persist-credentials: false
+
+      - name: Cutover guard (marker present, nothing of Engine's missing)
+        if: steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run'
+        run: |
+          set -uo pipefail
+          # Engine's tick guard: the marker is present and the data repo holds every dedupe record of Engine's own
+          # engine-state (engine-ref; Engine's watcher files are ignored). engine-ref is depth 1000 with no kept
+          # credentials, as in Engine. Output stays in the private log.
+          rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py guard --reference engine-ref --data state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cutover guard::the data repo's engine-state is not the verified cutover copy of Engine's (exit $rc). If source_sha is missing, the depth-1000 reference was exceeded. Redo the cutover copy (docs/DATA-REPO-CUTOVER.md); nothing read or written"
+            exit "$rc"
+          fi
+
       - name: Setup (read)
         if: steps.mode.outputs.mode != 'off'
         uses: ./code/.github/actions/engine-setup
@@ -665,6 +689,18 @@ jobs:
           path: state
           persist-credentials: false
 
+      - name: Cutover marker (data repo only)
+        if: needs.tick.outputs.mode != 'selftest'
+        run: |
+          set -uo pipefail
+          # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
+          # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
+          rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
+            exit "$rc"
+          fi
+
 
       - name: Notes (data repo main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1017,6 +1053,17 @@ jobs:
           path: state
           persist-credentials: false
 
+      - name: Cutover marker (data repo only)
+        run: |
+          set -uo pipefail
+          # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
+          # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
+          rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
+            exit "$rc"
+          fi
+
       - name: Notes (data repo main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1296,6 +1343,17 @@ jobs:
           path: state
           persist-credentials: false
 
+      - name: Cutover marker (data repo only)
+        run: |
+          set -uo pipefail
+          # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
+          # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
+          rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
+            exit "$rc"
+          fi
+
       - name: Setup (read)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -1449,6 +1507,17 @@ jobs:
           path: state
           persist-credentials: false
 
+      - name: Cutover marker (data repo only)
+        run: |
+          set -uo pipefail
+          # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
+          # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
+          rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
+            exit "$rc"
+          fi
+
       - name: Setup (read)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -1600,6 +1669,17 @@ jobs:
           token: ${{ secrets.MYTHOS_DATA_TOKEN }}
           path: state
           persist-credentials: false
+
+      - name: Cutover marker (data repo only)
+        run: |
+          set -uo pipefail
+          # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
+          # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
+          rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
+            exit "$rc"
+          fi
 
       # No token = no round: a staged round could never be pushed, so a Claude session would be spent for nothing.
       - name: Notes (data repo main)
