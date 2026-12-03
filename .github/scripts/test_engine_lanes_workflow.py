@@ -1847,11 +1847,102 @@ class StaticPins(unittest.TestCase):
         self.assertEqual(LANES_DOC["env"]["DATA_REPO"], "${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}")
         self.assertEqual(LANES_DOC["env"]["MYTHOS_DATA_REPO"], LANES_DOC["env"]["DATA_REPO"])
 
+    def test_admit_maps_its_secrets(self):
+        # Probe soft (f3-admit-token-env-dropped): without DATA_TOKEN admit would only ever fail closed (liveness), so
+        # the mapping was untested. Pin both secrets and that no other secret reaches the admit step.
+        env = step(LANES_DOC, "admit", "gate")["env"]
+        self.assertEqual(env["DATA_TOKEN"], "${{ secrets.MYTHOS_DATA_TOKEN }}")
+        self.assertEqual(env["CONTROL"], "${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}")
+        self.assertEqual({k for k, v in env.items() if "secrets." in str(v)}, {"DATA_TOKEN", "CONTROL"})
+
     def test_every_state_job_needs_admit(self):
         # S2b / I10: dropping needs: admit from a job that consumes state (or from chain / keyless) must go red
         for name in ("tick", "gate", "plan", "publish", "act", "fix", "chain"):
             self.assertIn("admit", LANES_DOC["jobs"][name].get("needs") or [], name)
         self.assertIn("admit", KEYLESS_DOC["jobs"]["tests"].get("needs") or [])
+
+    def test_every_state_job_requires_the_admit_job_to_have_succeeded(self):
+        # Probe soft: `needs.admit.result == 'success'` in each job's `if:`. Redundant with enabled == 'true' today
+        # (admit writes enabled last), but it is the stated contract, so dropping it must go red. Each job runs
+        # with admit green and with every other admit result it must not run on.
+        base = {"needs.admit.result": "success", "needs.admit.outputs.enabled": "true",
+                "needs.admit.outputs.fix": "on", "needs.admit.outputs.chain": "on", "github.ref": "refs/heads/main",
+                "needs.tick.result": "success", "needs.tick.outputs.mode": "pass", "needs.tick.outputs.ready": "true",
+                "needs.tick.outputs.work": "true", "needs.tick.outputs.plan": "true", "needs.tick.outputs.fix": "true",
+                "needs.tick.outputs.act": "true", "needs.tick.outputs.pr": "", "needs.tick.outputs.gate_busy": "false",
+                "needs.tick.outputs.plan_busy": "false", "needs.tick.outputs.fix_busy": "false",
+                "needs.publish.result": "success", "needs.act.result": "success", "needs.gate.result": "success",
+                "needs.gate.outputs.changed": "true", "needs.gate.outputs.pushed": "true"}
+        jobs = [(LANES_DOC, n) for n in ("tick", "gate", "plan", "publish", "act", "fix", "chain")] + [(KEYLESS_DOC, "tests")]
+        self.assertEqual(len(jobs), 8)
+        for doc, name in jobs:
+            expr = str(doc["jobs"][name]["if"])
+            with self.subTest(job=name):
+                self.assertIn("needs.admit.result == 'success'", expr)
+                # the evaluator has no contains(fromJSON(..)): chain's two `[success, skipped]` terms are spelled out
+                expr = re.sub(r"""contains\(fromJSON\('\["success","skipped"\]'\),\s*([\w.]+)\)""",
+                              r"(\1 == 'success' || \1 == 'skipped')", expr)
+                self.assertNotIn("fromJSON", expr)
+                self.assertTrue(job_runs(expr, base), "vacuous: the job must run with admit green")
+                for result in ("failure", "skipped", "cancelled", ""):
+                    self.assertFalse(job_runs(expr, dict(base, **{"needs.admit.result": result})), result)
+                # and enabled stays a separate, required term
+                self.assertFalse(job_runs(expr, dict(base, **{"needs.admit.outputs.enabled": "false"})))
+
+    def test_the_fail_closed_steps_keep_their_exact_if_guards(self):
+        # Probe HARD-1: nothing evaluated the step-level `if:` of the steps that fail a job, so making one never run
+        # (or deleting its guard) stayed green. Pin each guard exactly, then evaluate it both ways.
+        def norm(st):
+            return " ".join(str(st["if"]).split()) if "if" in st else None
+
+        # (job, step key, exact guard, ctx where it runs, ctx where it must not run)
+        pr = lambda sid: ({f"steps.{sid}.outcome": "success"},
+                               [{f"steps.{sid}.outcome": o} for o in ("failure", "skipped", "cancelled", "")])
+        GATE_KEY_IF = ("(steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true') || "
+                       "steps.mode.outputs.mode == 'selftest'")
+        cases = [
+            ("gate", "Pass result", "steps.pass.outcome == 'success'", *pr("pass")),
+            ("plan", "Pass result", "steps.pass.outcome == 'success'", *pr("pass")),
+            ("fix", "Round result", "steps.round.outcome == 'success'", *pr("round")),
+            ("fix", "Preflight", "steps.token.outputs.ok == 'true'", {"steps.token.outputs.ok": "true"},
+             [{"steps.token.outputs.ok": v} for v in ("false", "")]),
+            ("tick", "Selftest", "steps.mode.outputs.mode == 'selftest'", {"steps.mode.outputs.mode": "selftest"},
+             [{"steps.mode.outputs.mode": m} for m in ("pass", "dry-run", "off", "")]),
+            # the tick's Gate App key (Probe's f1-gate-preflight-step-if-weakened hit this one): live pass and selftest
+            ("tick", "Gate App key", GATE_KEY_IF, {"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true"},
+             [{"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": ""}, {"steps.mode.outputs.mode": "dry-run"},
+              {"steps.mode.outputs.mode": "off"}, {}]),
+            ("tick", "Gate App key", GATE_KEY_IF, {"steps.mode.outputs.mode": "selftest"},
+             [{"steps.mode.outputs.mode": "dry-run", "steps.ready.outputs.ok": "true"}]),
+            # the gate Preflight has no guard at all: it runs in every mode, so no `if:` may be added
+            ("gate", "Preflight", None, {}, []),
+        ]
+        for job, key, want, runs_ctx, skip_ctxs in cases:
+            st = step(LANES_DOC, job, key)
+            with self.subTest(job=job, step=key):
+                self.assertEqual(norm(st), want)
+                self.assertTrue(step_runs(st, runs_ctx), "the step must run when its guard holds")
+                for c in skip_ctxs:
+                    self.assertFalse(step_runs(st, c), c)
+                # an earlier failure in the job skips it (implicit success()); none of them uses a status function
+                self.assertFalse(step_runs(st, runs_ctx, failed=True))
+                self.assertNotRegex(str(st.get("if") or ""), _STATUS_FN)
+                self.assertIsNone(st.get("continue-on-error"))
+        # the Pass/Round result steps are the ones that turn rc != 0 into a red job
+        for job, key in (("gate", "Pass result"), ("plan", "Pass result"), ("fix", "Round result")):
+            self.assertIn('[ "$RC" = 0 ]', step(LANES_DOC, job, key)["run"], job)
+
+    def test_every_checkout_action_is_pinned_to_a_commit_sha(self):
+        # Probe soft (unpin-engine-ref-checkout-action): `uses: actions/checkout@v4` on any step stayed green. Every
+        # checkout in both workflows must be one full 40-hex commit sha, the same one throughout.
+        seen = set()
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _job, st in all_steps(doc):
+                uses = str(st.get("uses") or "")
+                if uses.startswith("actions/checkout@"):
+                    self.assertRegex(uses, r"^actions/checkout@[0-9a-f]{40}$", (name, st.get("name")))
+                    seen.add(uses)
+        self.assertEqual(len(seen), 1, seen)
 
     def test_every_jobs_permissions_are_pinned(self):
         want = {"admit": {}, "tick": {"contents": "read", "actions": "read"}, "gate": {"contents": "read"},
@@ -2825,14 +2916,30 @@ class FailClosedBehaviour(Sandboxed):
     def test_preflight_and_selftest_heredocs_keep_their_asserts(self):
         # The behaviour tests use a fake $PY that does not execute the heredoc body, so deleting an assert
         # inside one stays green unless we pin the text. These are the fail-closed checks a live runner runs.
+        # Each pin is a LINE-ANCHORED regex (a heredoc body sits at column 0 in the parsed `run`): a substring
+        # test passes on `# assert ...`, which keeps the text and disables the check (Probe HARD-2).
+        def has_assert(run, tail):
+            return re.search(r"(?m)^[ \t]*assert " + tail, run) is not None
+
         gate = step(LANES_DOC, "gate", "Preflight")["run"]
-        self.assertIn('assert ok or not cfg["parallel"]', gate)
-        self.assertIn('assert ok, "Probe sandbox boundary:', gate)
         tick = step(LANES_DOC, "tick", "Selftest")["run"]
-        self.assertIn("assert isinstance(pulls, list)", tick)
-        self.assertIn("assert tok, why", tick)
         fix = step(LANES_DOC, "fix", "Preflight")["run"]
-        self.assertIn("assert E.launch_ok(run=True)", fix)
+        pins = (
+            (gate, r'ok or not cfg\["parallel"\], "parallel mode needs Linux >= 6\.9 group pidfd signals; nothing gated"$'),
+            (gate, r'ok, "Probe sandbox boundary: " \+ "; "\.join\(fails\[:8\]\)$'),
+            (tick, r'isinstance\(pulls, list\), f"gh_ro read failed \(\{gh_ro\.LAST_ERROR\[0\]\}\)"$'),
+            (tick, r"tok, why$"),
+            (fix, r'E\.launch_ok\(run=True\), "nogrok_exec sandbox selftest failed; no fix round"$'),
+        )
+        for run, tail in pins:
+            with self.subTest(tail=tail):
+                self.assertTrue(has_assert(run, tail), tail)
+        # the matcher itself: a commented-out, indented-comment or neutered line must not count, a real one must
+        probe = 'assert ok or not cfg["parallel"], "m"'
+        tail = r'ok or not cfg\["parallel"\], "m"$'
+        for text, want in ((probe, True), ("  " + probe, True), ("# " + probe, False), ("  # " + probe, False),
+                           ("#" + probe, False), ("assert True  # " + probe[7:], False), ("x = '" + probe, False)):
+            self.assertEqual(has_assert("a\n" + text + "\nb", tail), want, text)
 
     # ---- Probe must-fix 1: host check
     def test_another_engine_host_turns_a_pass_off(self):
