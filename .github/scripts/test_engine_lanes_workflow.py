@@ -12,6 +12,7 @@ import json
 import os
 import py_compile
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -115,8 +116,12 @@ def _long_option(name):
 
 def _grep_early_exit_flag(argv_text, prog="grep"):
     """The early-exit option in a grep argv, else None. GNU grep takes options anywhere before `--` (also after the
-    pattern), so every word is read: -q, -m, -l or -L in any short cluster, and the long forms."""
-    tokens = argv_text.split()
+    pattern), so every word is read: -q, -m, -l or -L in any short cluster, and the long forms. Words are split as
+    the shell splits them (quotes kept together and removed): `grep 'a -q b'` has no -q, `grep "-q" x` does."""
+    try:
+        tokens = shlex.split(argv_text)
+    except ValueError:  # an unbalanced quote (a fragment of a larger line): fall back to whitespace words
+        tokens = argv_text.split()
     i = 0
     while i < len(tokens):
         t = tokens[i]
@@ -739,7 +744,9 @@ elif a.cmd == "list":
             rel = os.path.relpath(os.path.join(d, f), a.root)
             if a.producer == "engine" or mine(rel, a.producer):
                 got.append(rel)
+    got += [x for x in os.environ.get("FAKE_LIST_EXTRA", "").split("|") if x]  # a path git add then refuses
     sys.stdout.write("".join(r + ("\0" if a.z else "\n") for r in sorted(got)))
+    sys.exit(int(os.environ.get("FAKE_LIST_RC", "0")))
 elif a.cmd == "wake":
     print("::warning title=Engine WAKE (x)::ALERT PRIVATE-WAKE-TEXT")
 '''
@@ -981,6 +988,14 @@ class CheckoutsAndTokens(unittest.TestCase):
                     if "MYTHOS_DATA_TOKEN" in str(v):
                         holders.append((name, st.get("id")))
                         self.assertEqual(k, "DATA_TOKEN")
+                        if (name, st.get("id")) == ("admit", "gate"):
+                            # R2 must-fix 3: admit reads the data repo back with it, one gh call, no git, no script
+                            run = between(st["run"], "# ADMIT-BEGIN", "# ADMIT-END")
+                            self.assertEqual(run.count('"$DATA_TOKEN"'), 1, run)  # the value goes to one gh read only
+                            self.assertIn('GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO_VAR"', run)
+                            self.assertNotIn("nogrok_", run)
+                            self.assertNotRegex(run, r"\bpython|\$PY|\bgit ")
+                            continue
                         self.assertIn(st.get("id"), ("persist", "privlog"), (name, st.get("name")))
                         run = st["run"]
                         self.assertNotIn("nogrok_", run)  # never next to a model or PR-code step
@@ -1275,7 +1290,7 @@ class KeylessStatic(unittest.TestCase):
 # ================================================================ behaviour: admit (H6, H4, S2, S3)
 class AdmitBehaviour(Sandboxed):
     BASE = {"REPO": WRITER, "REF": "refs/heads/main", "EVENT": "schedule", "MODE": "", "PR": "", "CHAINED": "",
-            "CONTROL": "ctl-token", "DATA_REPO_VAR": OPS}
+            "CONTROL": "ctl-token", "DATA_REPO_VAR": OPS, "DATA_TOKEN": "data-SENTINEL-7"}
 
     def admit(self, vars_=None, gh_rc=0, **kw):
         env = dict(self.BASE)
@@ -1579,7 +1594,7 @@ class StageConditions(Sandboxed):
             self.assertFalse(self.runs("plan", outs, False), mode)
 
     def test_a_tick_that_fails_before_the_busy_step_keeps_fix_closed(self):
-        # HARD-I: the header's claim. fix's own `if:` has always() and no tick-success term, so this holds only because
+        # HARD-I: the header's claim. fix's own `if:` has !cancelled() and no tick-success term, so this holds only because
         # the busy step is skipped after an earlier failure (fix_busy stays empty). A status function on it would
         # run it anyway, write all false and open fix after a red tick.
         busy_if = str(step(LANES_DOC, "tick", "busy")["if"])
@@ -1603,7 +1618,7 @@ class StageConditions(Sandboxed):
         # reads the newest persisted engine-state itself, and a long or failed tick must not block fixes.
         self.assertNotIn("needs.tick.result", cond(LANES_DOC["jobs"]["fix"]))
         # S24 (Probe): both directions. runs() applies GitHub's implicit success() on a job `if:` without a status
-        # function, so dropping fix's always() (fix would then skip after a red tick) fails the assertTrue below.
+        # function, so dropping fix's !cancelled() (fix would then skip after a red tick) fails the assertTrue below.
         outs, ok = self.tick_outputs("pass", FAKE_GH_RUNS="", FAKE_GH_JOBS="")
         self.assertTrue(ok)
         self.assertTrue(self.runs("fix", outs, tick_ok=False))  # the tick went red after the check
@@ -1835,7 +1850,9 @@ class StaticPins(unittest.TestCase):
 
 
 # ================================================================ behaviour: pack -> persist round trip (H2, H3, F1)
-class PersistBehaviour(Sandboxed):
+class PersistFixture(Sandboxed):
+    """A bare data repo with a seeded engine-state and a state clone; runs a job's pack + persist steps."""
+
     def setUp(self):
         super().setUp()
         b = self.box
@@ -1886,6 +1903,9 @@ class PersistBehaviour(Sandboxed):
         r = subprocess.run(["git", "--git-dir", self.bare, "show", f"engine-state:{rel}"], capture_output=True,
                            text=True, env=self.box.env({}))
         return r.returncode == 0
+
+
+class PersistBehaviour(PersistFixture):
 
     def test_each_job_round_trips_its_state(self):
         for job in STATE_JOBS:
@@ -2038,6 +2058,11 @@ class PersistBehaviour(Sandboxed):
         self.assertIsNotNone(early_exit_pipe_grep('git log | grep -m1 -xF -- "$msg"'))
         self.assertIsNotNone(early_exit_pipe_grep('git log | grep --max-count=1 -xF -- "$msg"'))
         self.assertIsNone(early_exit_pipe_grep('git log | grep -xF -- "$msg" >/dev/null'))
+        # R2 (Critic-Codex must-fix 5): quoted words are one word, as in the shell
+        self.assertIsNone(early_exit_pipe_grep("gh pr list | grep 'release -q candidate' >/dev/null"))
+        self.assertIsNone(early_exit_pipe_grep('gh pr list | grep "a -m b" -- >/dev/null'))
+        self.assertIsNotNone(early_exit_pipe_grep('gh pr list | grep "-q" x'))
+        self.assertIsNotNone(early_exit_pipe_grep("gh pr list | grep 'x' -q"))
         self.assertIsNone(early_exit_pipe_grep(r"""printf '%s\n' "$names" | grep -x gate >/dev/null"""))
         # S16 (Probe): the forms that bypassed the fold-4 rule, and the safe forms that must stay allowed
         self.assertIsNotNone(early_exit_pipe_grep('if git log | grep -x -q -- "$msg"; then :; fi'))
@@ -2671,6 +2696,368 @@ class RedactionBehaviour(Sandboxed):
             self.assertIn("::error title=Keyless secrets::", r.stdout)
         r = self.box.run_step(st, {"HAS_READ": "true", "HAS_DATA": "true"})
         self.assertEqual(r.returncode, 0)
+
+
+# ================================================================ R2 (gate @ ec9c0868): fail-closed lines, each red on delete
+# A script that records its argv and prints exactly FAKE_STDOUT (no private text): for argv and count checks.
+ARGV_SCRIPT = r"""import json, os, sys
+with open(os.environ["FAKE_ARGV_LOG"], "a") as f:
+    f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\n")
+sys.stdout.write(os.environ.get("FAKE_STDOUT", ""))
+sys.exit(int(os.environ.get("FAKE_RC", "0")))
+"""
+
+# $PY for steps that run inline heredocs: `$PY -` reads the heredoc and fails (FAKE_HEREDOC_RC) when it contains one
+# of the |-separated FAKE_HEREDOC_FAIL markers, else passes; any other argv runs the real interpreter.
+FAKE_PY = r"""import os, sys
+if sys.argv[1:2] == ["-"]:
+    src = sys.stdin.read()
+    for frag in os.environ.get("FAKE_HEREDOC_FAIL", "").split("|"):
+        if frag and frag in src:
+            print("heredoc failed: " + frag)
+            sys.exit(int(os.environ.get("FAKE_HEREDOC_RC", "1")))
+    print("heredoc ok")
+    sys.exit(0)
+os.execv(REAL, [REAL] + sys.argv[1:])
+"""
+
+# Imported by every Python the steps start (PYTHONPATH): records whether a token sentinel is in that process's env.
+SITECUSTOMIZE = r"""import os, sys
+_log = os.environ.get("FAKE_ENV_LOG")
+if _log:
+    seen = any("SENTINEL" in v for v in os.environ.values())
+    with open(_log, "a") as f:
+        f.write(f"{os.path.basename(sys.argv[0] if sys.argv and sys.argv[0] else '-')} {'seen' if seen else 'clean'}\n")
+"""
+
+
+class FailClosedBehaviour(Sandboxed):
+    """Probe must-fix 1-4 and Critic/Shield must-fix 1, 2, 4: each fail-closed line has a behaviour test that goes red
+    when the line is deleted (tools/mutants: writer1958-r2 proof)."""
+
+    def setUp(self):
+        super().setUp()
+        b = self.box
+        st = os.path.join(b.root, "state")
+        b.git("init", "-q", st)
+        b.git("commit", "-q", "--allow-empty", "-m", "s", cwd=st)
+        self.argv_log = os.path.join(b.root, "argv-log")
+        self.fakepy = os.path.join(b.bin, "fakepy")
+        with open(self.fakepy, "w") as f:
+            f.write(f"#!{sys.executable}\nREAL = {sys.executable!r}\n" + FAKE_PY)
+        os.chmod(self.fakepy, 0o755)
+        with open(os.path.join(b.root, "code", "scripts", "nogrok_exec.py"), "w") as f:
+            f.write("import os, sys\nprint('selftest')\nsys.exit(int(os.environ.get('FAKE_EXEC_RC', '0')))\n")
+
+    def script(self, rel, body=ARGV_SCRIPT):
+        with open(os.path.join(self.box.root, "code", "scripts", rel), "w") as f:
+            f.write(body)
+
+    def run_named(self, job, key, extra=None):
+        env = {"MYTHOS_DATA_ROOT": os.path.join(self.box.root, "state"), "JOB_T0": str(int(time.time())),
+               "MODE": "pass", "PR": "", "FIX_ON": "on", "FAKE_ARGV_LOG": self.argv_log,
+               "GATE_APP_ID": "1", "INSTALLATION_ID": "2"}
+        env.update(extra or {})
+        open(self.box.out, "w").close()
+        return self.box.run_step(step(LANES_DOC, job, key), env, LANES_DOC["jobs"][job].get("env"))
+
+    def argvs(self):
+        if not os.path.exists(self.argv_log):
+            return []
+        with open(self.argv_log) as f:
+            got = [json.loads(l) for l in f.read().splitlines()]
+        os.remove(self.argv_log)
+        return got
+
+    # ---- must-fix 1: preflight / selftest subshells
+    def preflight(self, job, key, **fake):
+        env = {"PY": self.fakepy, "MYTHOS_DATA_ROOT": os.path.join(self.box.tmp, "pre"), "NOGROK_HOME": self.box.root}
+        env.update(fake)
+        return self.run_named(job, key, env)
+
+    def test_a_failed_preflight_check_is_never_masked_by_a_later_passing_one(self):
+        # gate: sandbox selftest, then the pidfd assertion, then the Probe boundary (the last one passes)
+        for fake, rc in (({}, 0), ({"FAKE_EXEC_RC": "5"}, 5), ({"FAKE_HEREDOC_FAIL": "group_pidfd_ok"}, 1),
+                         ({"FAKE_HEREDOC_FAIL": "PT.preflight", "FAKE_HEREDOC_RC": "3"}, 3)):
+            with self.subTest(job="gate", fake=fake):
+                r = self.preflight("gate", "Preflight", **fake)
+                self.assertEqual(r.returncode, rc, (r.stdout, r.stderr))
+                self.assertIn(f"preflight: exit {rc}", r.stdout)
+                self.assertNotIn("heredoc", r.stdout)  # output stays in the private log
+        for (job, key, mark) in (("fix", "Preflight", "launch_ok"), ("tick", "Selftest", "load_app")):
+            for fake, rc in (({}, 0), ({"FAKE_HEREDOC_FAIL": mark, "FAKE_HEREDOC_RC": "4"}, 4)):
+                with self.subTest(job=job, fake=fake):
+                    r = self.preflight(job, key, **fake)
+                    self.assertEqual(r.returncode, rc, (r.stdout, r.stderr))
+
+    def test_no_set_e_subshell_is_tested_by_or_and(self):
+        # bash ignores `set -e` inside a ( ) that is the left side of || / && or an if/while condition
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                lines = (st.get("run") or "").splitlines()
+                for i, line in enumerate(lines):
+                    if line.strip().startswith("( set -e"):
+                        n += 1
+                        self.assertNotRegex("\n".join(lines[max(0, i - 1):i + 1]), r"\b(if|while|until)\b|&&\s*$|\|\|\s*$",
+                                            (name, st.get("name")))
+                        close = next(l for l in lines[i + 1:] if l.startswith(")"))
+                        self.assertNotRegex(close, r"\|\||&&", (name, st.get("name")))
+        self.assertEqual(n, 3)
+
+    # ---- Probe must-fix 1: host check
+    def test_another_engine_host_turns_a_pass_off(self):
+        self.script("engine_host.py", 'import os\nprint(os.environ["FAKE_HOST"])\n')
+        for mode, host, want in (("pass", "box", "off"), ("pass", "actions", "pass"), ("dry-run", "box", "dry-run")):
+            with self.subTest(mode=mode, host=host):
+                r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": "", "FAKE_HOST": host})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.box.outputs().get("mode"), want)
+                self.assertEqual("Engine host is box" in r.stdout, want == "off")
+
+    # ---- Probe must-fix 2: exit codes pass up
+    def test_engine_script_exit_codes_fail_the_step(self):
+        os.makedirs(os.path.join(self.box.tmp, "fix-stage"))
+        open(os.path.join(self.box.tmp, "fix-stage", "round.json"), "w").close()
+        cases = (("tick", "Flow step", "flow step"), ("tick", "Publish mythos/final-gate", "publish"),
+                 ("publish", "Publish mythos/final-gate", "publish"), ("act", "proof", "proof"),
+                 ("act", "Arm auto-merge", "arm"), ("fix", "push", "fix push"))
+        for job, key, word in cases:
+            for rc in ("0", "5"):
+                with self.subTest(job=job, key=key, rc=rc):
+                    r = self.run_named(job, key, {"FAKE_RC": rc})
+                    self.assertEqual(r.returncode, int(rc), (r.stdout, r.stderr))
+                    self.assertIn(f"{word}: exit {rc}", r.stdout)
+
+    # ---- Probe must-fix 3: result steps
+    def test_result_steps_fail_on_a_failed_pass(self):
+        for job, key in (("gate", "Pass result"), ("plan", "Pass result"), ("fix", "Round result")):
+            for rc, want in (("0", 0), ("4", 1), ("", 1)):
+                with self.subTest(job=job, rc=rc):
+                    r = self.run_named(job, key, {"RC": rc})
+                    self.assertEqual(r.returncode, want, (r.stdout, r.stderr))
+        r = self.run_named("plan", "Pass result", {"RC": "0", "PLAN_CLAUDE_LOGIN": "failed"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("::error title=Claude login failed::", r.stdout)
+
+    # ---- must-fix 4: a failed fix scan never opens the fix job
+    def test_a_failed_fix_scan_never_emits_fix_true(self):
+        self.script("nogrok_autofix.py")
+        for out, rc, want in (("3\n", "0", "true"), ("3\n", "2", "false"), ("0\n", "0", "false"), ("x\n", "0", "false")):
+            with self.subTest(out=out, rc=rc):
+                r = self.run_named("tick", "fix", {"FAKE_STDOUT": out, "FAKE_RC": rc})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.box.outputs().get("fix"), want)
+                self.assertEqual("::warning title=Fix scan::" in r.stdout, rc != "0")
+
+    # ---- must-fix 2: a one-PR dispatch touches only that PR
+    PR_CALLS = (("tick", "Flow step", "nogrok_flow_step.py", ["--live"]),
+                ("tick", "act", "nogrok_engine_arm.py", []),
+                ("tick", "fix", "nogrok_autofix.py", ["--count"]),
+                ("act", "proof", "nogrok_engine_proof.py", ["--post"]),
+                ("act", "Arm auto-merge", "nogrok_engine_arm.py", ["--live"]),
+                ("fix", "round", "nogrok_autofix.py", ["--live", "--stage", "<stage>"]))
+
+    def test_a_one_pr_pass_gives_every_live_script_that_pr(self):
+        for job, key, script, args in self.PR_CALLS:
+            self.script(script)
+            self.script("nogrok_engine_proof.py")
+            for pr in ("1958", ""):
+                with self.subTest(job=job, key=key, pr=pr):
+                    r = self.run_named(job, key, {"PR": pr, "FAKE_STDOUT": "0\n"})
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    got = [a for a in self.argvs() if a[0] == script]
+                    self.assertEqual(len(got), 1, got)
+                    want = [script] + [os.path.join(self.box.tmp, "fix-stage") if a == "<stage>" else a for a in args]
+                    self.assertEqual(got[0], want + (["--pr", pr] if pr else []))
+        for job, key, _, _ in self.PR_CALLS:  # the PR value is admit's (via the tick), never a second input
+            src = step(LANES_DOC, job, key)["env"]["PR"]
+            self.assertEqual(src, "${{ steps.mode.outputs.pr }}" if job == "tick" else "${{ needs.tick.outputs.pr }}")
+
+    def test_a_one_pr_pass_runs_no_unscoped_stage(self):
+        # publish (no PR filter in Engine), plan (issues) and chain (queues an unscoped run) stay off for one PR
+        for job in ("publish", "plan", "chain"):
+            # the evaluator's subset has no contains(fromJSON(...)): spelled out as the same string test
+            expr = re.sub(r"""contains\(fromJSON\('\["success","skipped"\]'\), ([\w.]+)\)""",
+                          r"(\1 == 'success' || \1 == 'skipped')", str(LANES_DOC["jobs"][job]["if"]))
+            ctx = base_ctx()
+            ctx.update({"needs.admit.outputs.chain": "on", "needs.plan.result": "success",
+                        "needs.plan.outputs.changed": "true", "needs.plan.outputs.pushed": "true",
+                        "needs.act.result": "success", "needs.tick.outputs.plan_busy": "false"})
+            self.assertTrue(job_runs(expr, ctx), job)
+            ctx["needs.tick.outputs.pr"] = "1958"
+            self.assertFalse(job_runs(expr, ctx), job)
+        st = step(LANES_DOC, "tick", "Publish mythos/final-gate")
+        ctx = base_ctx()
+        self.assertTrue(step_runs(st, ctx))
+        ctx["steps.mode.outputs.pr"] = "1958"
+        self.assertFalse(step_runs(st, ctx))
+        for job in ("gate", "act", "fix"):  # these scope themselves (--pr) and still run
+            self.assertNotIn("outputs.pr ==", cond(LANES_DOC["jobs"][job]), job)
+
+
+class AdmitDataRepo(Sandboxed):
+    """Shield-Codex must-fix 1 (R2 must-fix 3): admit reads the data repo back before any job consumes its state."""
+    BASE = AdmitBehaviour.BASE
+    LIVE = AdmitBehaviour.LIVE
+    admit = AdmitBehaviour.admit
+
+    def test_only_the_private_skyyplayz_data_repo_admits(self):
+        bad = ({"FAKE_GH_REPO": f"{OPS} false SkyyPlayz"}, {"FAKE_GH_REPO": f"{OPS} true SomeoneElse"},
+               {"FAKE_GH_REPO": "SkyyPlayz/Mythos-Other true SkyyPlayz"}, {"FAKE_GH_REPO": ""},
+               {"FAKE_GH_REPO_RC": "1"}, {"DATA_TOKEN": ""})
+        for kw in bad:
+            for ev in ({}, {"EVENT": "workflow_dispatch", "MODE": "pass", "PR": "1958"}):
+                with self.subTest(kw=kw, ev=ev):
+                    r, out = self.admit(self.LIVE, **dict(ev, **kw))
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Lanes admit::", r.stdout)
+                    self.assertNotIn("enabled", out)
+                    self.assertNotIn("SENTINEL", r.stdout + r.stderr)
+        r, out = self.admit(self.LIVE, FAKE_GH_REPO=f"{OPS.lower()} true skyyplayz")
+        self.assertEqual((r.returncode, out.get("enabled")), (0, "true"), r.stdout + r.stderr)
+        self.assertIn(f"api repos/{OPS} --jq", open(self.box.ghlog).read())
+
+    def test_no_read_when_admit_exits_without_work(self):
+        r, out = self.admit({"MYTHOS_LANES_HOST": "engine"}, FAKE_GH_REPO_RC="1")
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn(f"api repos/{OPS} ", open(self.box.ghlog).read())
+
+
+class TokenAndLogCopy(PersistFixture):
+    """R2 must-fix 5 and 6 (Shield-Codex 3/4) and Probe must-fix 4: persist and private log."""
+
+    def setUp(self):
+        super().setUp()
+        self.site = os.path.join(self.box.root, "site")
+        os.makedirs(self.site)
+        with open(os.path.join(self.site, "sitecustomize.py"), "w") as f:
+            f.write(SITECUSTOMIZE)
+        self.envlog = os.path.join(self.box.root, "env-log")
+        self.ops_logs = None
+
+    def py_seen(self):
+        with open(self.envlog) as f:
+            rows = [l.split() for l in f.read().splitlines()]
+        os.remove(self.envlog)
+        return [r for r in rows if r[0] != "gh"]  # the gh stub gets the token on purpose (GH_TOKEN, one command)
+
+    def test_no_python_in_persist_ever_sees_the_data_token(self):
+        for job in STATE_JOBS:
+            with self.subTest(job=job):
+                self.box.git("fetch", "-q", "origin", cwd=self.state)
+                self.box.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                self.write(job, name="tok.json")
+                r, out = self.pack_and_persist(job, {"PYTHONPATH": self.site, "FAKE_ENV_LOG": self.envlog})
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), r.stdout + r.stderr)
+                rows = self.py_seen()
+                ran = {r[0] for r in rows}
+                self.assertTrue({"engine_state.py"} <= ran, rows)  # apply and list ran (not vacuous)
+                self.assertEqual([r for r in rows if r[1] != "clean"], [], rows)
+
+    def test_a_failed_list_or_add_fails_and_pushes_nothing(self):
+        for job in STATE_JOBS:
+            for fake in ({"FAKE_LIST_RC": "1"}, {"FAKE_LIST_EXTRA": f"data/{job}/missing.json"}):
+                with self.subTest(job=job, fake=fake):
+                    self.box.git("fetch", "-q", "origin", cwd=self.state)
+                    self.box.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                    name = f"list-{len(fake['FAKE_LIST_RC'] if 'FAKE_LIST_RC' in fake else 'xx')}.json"
+                    self.write(job, name=name)
+                    r, out = self.pack_and_persist(job, fake)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("persist: list or add failed", r.stdout)
+                    self.assertNotIn("pushed", out)
+                    self.assertFalse(self.origin_has(f"data/{job}/{name}"))
+
+    # ---- private log (all seven copies)
+    def privlog_env(self, key, **extra):
+        env = {"DATA_TOKEN": "tok-SENTINEL-5", "RUN_KEY": key, "DATA_REPO": OPS, "LOG_BRANCH": "lanes-logs"}
+        env.update(extra)
+        return env
+
+    def log_tree(self):
+        r = subprocess.run(["git", "--git-dir", self.bare, "ls-tree", "-r", "--name-only", "lanes-logs"],
+                           capture_output=True, text=True, env=self.box.env({}))
+        return r.stdout.splitlines() if r.returncode == 0 else None
+
+    def show(self, path):
+        return subprocess.run(["git", "--git-dir", self.bare, "show", f"lanes-logs:{path}"], capture_output=True,
+                              text=True, env=self.box.env({})).stdout
+
+    def privlog_steps(self):
+        for job in LOG_JOBS:
+            yield job, LANES_DOC
+        yield "tests", KEYLESS_DOC
+
+    def test_the_private_log_never_follows_a_symlink(self):
+        secret = os.path.join(self.box.root, "runner-file")
+        with open(secret, "w") as f:
+            f.write("RUNNER-SECRET\n::error title=PROOF author::RUNNER-SECRET-2\n")  # an allowlisted title too
+        for f in os.listdir(self.box.log):
+            os.remove(os.path.join(self.box.log, f))
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("kept\n")
+        os.symlink(secret, os.path.join(self.box.log, "evil.log"))
+        os.symlink(secret, os.path.join(self.box.log, "evil-noext"))
+        os.mkdir(os.path.join(self.box.log, "sub.log"))  # not a regular file: left out, never an error
+        os.mkfifo(os.path.join(self.box.log, "pipe.log"))
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.box.run_step(step(doc, job, "privlog"), self.privlog_env(f"8-{i}"))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertNotIn("PROOF author", r.stdout)  # a linked file's titles are not read either
+                tree = [p for p in self.log_tree() if f"/8-{i}/" in p]
+                self.assertEqual([p.rsplit("/", 1)[1] for p in tree], ["scan.log"], tree)
+                self.assertEqual(self.show(tree[0]), "kept\n")
+        all_text = "".join(self.show(p) for p in self.log_tree())
+        self.assertNotIn("RUNNER-SECRET", all_text)
+
+    def test_a_log_that_cannot_be_read_saves_nothing(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 file; CI runners are not root")
+        with open(os.path.join(self.box.log, "a.log"), "w") as f:
+            f.write("whole\n")
+        bad = os.path.join(self.box.log, "b.log")
+        with open(bad, "w") as f:
+            f.write("PRIVATE-TAIL\n")
+        os.chmod(bad, 0)
+        self.addCleanup(os.chmod, bad, 0o600)
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.box.run_step(step(doc, job, "privlog"), self.privlog_env(f"9-{i}"))
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("::error title=Private log::cannot copy this job's logs; nothing was saved", r.stdout)
+                self.assertIsNone(self.log_tree())  # no commit, no partial or empty tail, no branch
+                self.assertNotIn("PRIVATE", r.stdout + r.stderr)
+
+    def test_no_python_in_the_private_log_sees_the_data_token(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("x\n")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.box.run_step(step(doc, job, "privlog"),
+                                      self.privlog_env(f"6-{i}", PYTHONPATH=self.site, FAKE_ENV_LOG=self.envlog))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                rows = self.py_seen()
+                self.assertTrue(rows, "the copy ran under Python")
+                self.assertEqual([r for r in rows if r[1] != "clean"], [], rows)
+                self.assertIn("private log: saved", r.stdout)
+
+    def test_the_token_reaches_git_and_gh_only_through_a_one_command_env(self):
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                if st.get("id") not in ("persist", "privlog"):
+                    continue
+                run = st["run"]
+                first = run.index('data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN')
+                for m in re.finditer(r"python3|\$PY\b", run):
+                    self.assertGreater(m.start(), first, (name, st["id"]))
+                rest = "\n".join(l for l in run[first:].splitlines() if not l.lstrip().startswith("#"))
+                # after the unset, $DATA_TOKEN expands only inside the credential helper's own shell
+                self.assertEqual(rest.count("$DATA_TOKEN"), rest.count('echo "password=$DATA_TOKEN"'), (name, st["id"]))
+                self.assertIn('GH_TOKEN="$data_token" gh api', rest)
+                self.assertIn('{ DATA_TOKEN="$data_token" git -C ', rest)
+                self.assertEqual(rest.count("$data_token"), 2 + (1 if st["id"] == "privlog" else 0), (name, st["id"]))
 
 
 class ThisFile(unittest.TestCase):

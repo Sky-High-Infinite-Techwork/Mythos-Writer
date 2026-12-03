@@ -21,6 +21,8 @@ name: mythos-engine-lanes
 # not-busy from that check, so a tick that fails before it (Gate App key, publish, scan, or the check itself) also
 # keeps fix closed this run (fail-closed; Engine's fix used to run then). The gate is never in the tick, so a long
 # gate still never blocks a fix.
+# A one-PR run (dispatch input pr) touches only that PR: the flow step, gate, PROOF, arm and fix get --pr; publish
+# (no PR filter in Engine), plan (issues, not PRs) and chain (would queue an unscoped run) do not run (R2 must-fix 2).
 
 on:
   schedule:
@@ -82,6 +84,7 @@ jobs:
           CHAINED: ${{ github.event.inputs.chained }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
           DATA_REPO_VAR: ${{ vars.MYTHOS_DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
         run: |
           set -euo pipefail
           # ADMIT-BEGIN
@@ -143,6 +146,19 @@ jobs:
           esac
           if [ -n "${PR:-}" ] && [[ ! "$PR" =~ ^[1-9][0-9]{0,6}$ ]]; then
             echo "reject: pr" >&2
+            exit 1
+          fi
+          # R2 must-fix 3: the data repo is read back (full name, visibility, owner) with the data token before any job
+          # checks out, reads or posts from its state or notes. Only the approved private SkyyPlayz repo admits; a
+          # failed read, a public repo, another owner or another repo answering is red with nothing enabled.
+          if [ -z "${DATA_TOKEN:-}" ]; then
+            echo "::error title=Lanes admit::MYTHOS_DATA_TOKEN is not set on the lanes environment; nothing runs until it is"
+            exit 1
+          fi
+          if ! got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO_VAR" \
+                --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" \
+             || [ "${got,,}" != "${DATA_REPO_VAR,,} true skyyplayz" ]; then
+            echo "::error title=Lanes admit::the data repo (Writer variable MYTHOS_DATA_REPO) is not a private SkyyPlayz repo, or cannot be read with MYTHOS_DATA_TOKEN; nothing runs"
             exit 1
           fi
           {
@@ -307,9 +323,10 @@ jobs:
         if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
+          PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
-          rc=0; "$PY" -u code/scripts/nogrok_flow_step.py --live >>"$LANES_LOG/flow.log" 2>&1 || rc=$?
+          rc=0; "$PY" -u code/scripts/nogrok_flow_step.py --live ${PR:+--pr "$PR"} >>"$LANES_LOG/flow.log" 2>&1 || rc=$?
           echo "flow step: exit $rc"; exit "$rc"
 
       # Read only, no secret: does the `act` job (PROOF post + auto-merge arming, the only job that holds
@@ -319,10 +336,11 @@ jobs:
         if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
+          PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
           p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")"
-          "$PY" -u code/scripts/nogrok_engine_arm.py >>"$LANES_LOG/act-scan.log" 2>&1 || echo "act scan: arm dry run exit $?"
+          "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >>"$LANES_LOG/act-scan.log" 2>&1 || echo "act scan: arm dry run exit $?"
           a="$(grep -c ': ready to arm$' "$LANES_LOG/act-scan.log" || true)"
           case "$p" in ''|*[!0-9]*) p=0 ;; esac
           echo "act: $p PR(s) need a PROOF, $a ready to arm"
@@ -357,13 +375,15 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           FIX_ON: ${{ needs.admit.outputs.fix }}
+          PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
-          rc=0; n="$("$PY" code/scripts/nogrok_autofix.py --count 2>>"$LANES_LOG/fix-scan.log")" || rc=$?
+          rc=0; n="$("$PY" code/scripts/nogrok_autofix.py --count ${PR:+--pr "$PR"} 2>>"$LANES_LOG/fix-scan.log")" || rc=$?
           if [ "$rc" -ne 0 ]; then
             # Fixed text and the exit code only: a failing scan's stdout can hold private diagnostics. It goes to the private log.
             printf '%s\n' "$n" >>"$LANES_LOG/fix-scan.log"
             echo "::warning title=Fix scan::exit $rc; details are in the private log"
+            n=0  # a failed scan never opens the fix job, whatever count it printed first (R2 must-fix 4)
           fi
           case "$n" in ''|*[!0-9]*) n=0 ;; esac
           echo "fix: $n PR(s) due a fix round"
@@ -384,7 +404,7 @@ jobs:
           echo "MYTHOS_GATE_APP_DIR=$RUNNER_TEMP/gate-app" >> "$GITHUB_ENV"
 
       - name: Publish mythos/final-gate
-        if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true'
+        if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true' && steps.mode.outputs.pr == ''
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -400,7 +420,9 @@ jobs:
         run: |
           set -uo pipefail
           install -d -m 0700 "$MYTHOS_DATA_ROOT"
-          rc=0
+          # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
+          # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
+          set +e
           ( set -e
           "$PY" - <<'EOF'
           import gh_ro, nogrok_gate_publish as P
@@ -412,7 +434,9 @@ jobs:
           assert tok, why
           print("App 5736520: installation token minted (checks + statuses, Mythos-Writer only); not used")
           EOF
-          ) >>"$LANES_LOG/selftest.log" 2>&1 || rc=$?
+          ) >>"$LANES_LOG/selftest.log" 2>&1
+          rc=$?
+          set -e
           echo "selftest: exit $rc"; exit "$rc"
 
       - name: Scan
@@ -523,6 +547,9 @@ jobs:
         run: |
           set -uo pipefail
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           # Notes and state stay on the private data repo. Nothing is uploaded as a public artifact. The data token is
           # in this step's env only (every checkout keeps persist-credentials: false); git reads it through a
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
@@ -532,7 +559,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -540,7 +567,7 @@ jobs:
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { git -C state -c credential.helper= \
+          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           log="$LANES_LOG/persist.log"
           msg="engine: $PRODUCER state ($RUN_URL)"
@@ -603,12 +630,16 @@ jobs:
           # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
           # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
           # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
           # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
             grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
           done | sort -u | while IFS= read -r line; do
             title="${line#::*title=}"; title="${title%::}"
@@ -619,7 +650,7 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
-          if [ -z "${DATA_TOKEN:-}" ]; then
+          if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -627,7 +658,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -637,7 +668,7 @@ jobs:
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -656,10 +687,40 @@ jobs:
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
             mkdir -p "$repo/$dest"
-            for f in "$LANES_LOG"/*; do
-              [ -f "$f" ] && [ -s "$f" ] || continue
-              tail -c 5242880 "$f" > "$repo/$dest/$(basename "$f")"
-            done
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          try:
+              for name in sorted(os.listdir(src)):
+                  try:
+                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = os.path.join(dst, "." + name + ".part")
+                  with open(part, "xb") as out:
+                      out.write(data)
+                  os.replace(part, os.path.join(dst, name))
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
             git -C "$repo" add -- "$dest"
             if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
             git -C "$repo" -c user.name="github-actions[bot]" \
@@ -788,7 +849,9 @@ jobs:
         run: |
           set -uo pipefail
           install -d -m 0700 "$MYTHOS_DATA_ROOT"
-          rc=0
+          # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
+          # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
+          set +e
           ( set -e
           uname -r
           # The high-risk Probe's sandbox must pass here, or a live pass would BLOCK every high-risk Probe for a
@@ -817,7 +880,9 @@ jobs:
           assert ok, "Probe sandbox boundary: " + "; ".join(fails[:8])
           print("Probe sandbox boundary: OK")
           EOF
-          ) >>"$LANES_LOG/preflight.log" 2>&1 || rc=$?
+          ) >>"$LANES_LOG/preflight.log" 2>&1
+          rc=$?
+          set -e
           echo "preflight: exit $rc"; exit "$rc"
 
       # Every gate job (not only selftest): a stale login must never turn into BLOCK verdicts. One tiny reply per lane,
@@ -915,6 +980,9 @@ jobs:
         run: |
           set -uo pipefail
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           # Notes and state stay on the private data repo. Nothing is uploaded as a public artifact. The data token is
           # in this step's env only (every checkout keeps persist-credentials: false); git reads it through a
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
@@ -924,7 +992,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -932,7 +1000,7 @@ jobs:
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { git -C state -c credential.helper= \
+          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           log="$LANES_LOG/persist.log"
           msg="engine: $PRODUCER state ($RUN_URL)"
@@ -995,12 +1063,16 @@ jobs:
           # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
           # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
           # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
           # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
             grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
           done | sort -u | while IFS= read -r line; do
             title="${line#::*title=}"; title="${title%::}"
@@ -1011,7 +1083,7 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
-          if [ -z "${DATA_TOKEN:-}" ]; then
+          if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -1019,7 +1091,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -1029,7 +1101,7 @@ jobs:
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1048,10 +1120,40 @@ jobs:
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
             mkdir -p "$repo/$dest"
-            for f in "$LANES_LOG"/*; do
-              [ -f "$f" ] && [ -s "$f" ] || continue
-              tail -c 5242880 "$f" > "$repo/$dest/$(basename "$f")"
-            done
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          try:
+              for name in sorted(os.listdir(src)):
+                  try:
+                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = os.path.join(dst, "." + name + ".part")
+                  with open(part, "xb") as out:
+                      out.write(data)
+                  os.replace(part, os.path.join(dst, name))
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
             git -C "$repo" add -- "$dest"
             if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
             git -C "$repo" -c user.name="github-actions[bot]" \
@@ -1076,6 +1178,7 @@ jobs:
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.tick.result == 'success' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' && needs.tick.outputs.plan == 'true' &&
+      needs.tick.outputs.pr == '' &&
       needs.tick.outputs.plan_busy == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1254,6 +1357,9 @@ jobs:
         run: |
           set -uo pipefail
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           # Notes and state stay on the private data repo. Nothing is uploaded as a public artifact. The data token is
           # in this step's env only (every checkout keeps persist-credentials: false); git reads it through a
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
@@ -1263,7 +1369,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -1271,7 +1377,7 @@ jobs:
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { git -C state -c credential.helper= \
+          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           log="$LANES_LOG/persist.log"
           msg="engine: $PRODUCER state ($RUN_URL)"
@@ -1334,12 +1440,16 @@ jobs:
           # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
           # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
           # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
           # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
             grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
           done | sort -u | while IFS= read -r line; do
             title="${line#::*title=}"; title="${title%::}"
@@ -1350,7 +1460,7 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
-          if [ -z "${DATA_TOKEN:-}" ]; then
+          if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -1358,7 +1468,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -1368,7 +1478,7 @@ jobs:
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1387,10 +1497,40 @@ jobs:
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
             mkdir -p "$repo/$dest"
-            for f in "$LANES_LOG"/*; do
-              [ -f "$f" ] && [ -s "$f" ] || continue
-              tail -c 5242880 "$f" > "$repo/$dest/$(basename "$f")"
-            done
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          try:
+              for name in sorted(os.listdir(src)):
+                  try:
+                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = os.path.join(dst, "." + name + ".part")
+                  with open(part, "xb") as out:
+                      out.write(data)
+                  os.replace(part, os.path.join(dst, name))
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
             git -C "$repo" add -- "$dest"
             if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
             git -C "$repo" -c user.name="github-actions[bot]" \
@@ -1410,7 +1550,7 @@ jobs:
     needs: [admit, tick, gate]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true'
+      !cancelled() && needs.tick.outputs.pr == '' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: lanes
@@ -1510,12 +1650,16 @@ jobs:
           # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
           # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
           # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
           # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
             grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
           done | sort -u | while IFS= read -r line; do
             title="${line#::*title=}"; title="${title%::}"
@@ -1526,7 +1670,7 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
-          if [ -z "${DATA_TOKEN:-}" ]; then
+          if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -1534,7 +1678,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -1544,7 +1688,7 @@ jobs:
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1563,10 +1707,40 @@ jobs:
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
             mkdir -p "$repo/$dest"
-            for f in "$LANES_LOG"/*; do
-              [ -f "$f" ] && [ -s "$f" ] || continue
-              tail -c 5242880 "$f" > "$repo/$dest/$(basename "$f")"
-            done
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          try:
+              for name in sorted(os.listdir(src)):
+                  try:
+                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = os.path.join(dst, "." + name + ".part")
+                  with open(part, "xb") as out:
+                      out.write(data)
+                  os.replace(part, os.path.join(dst, name))
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
             git -C "$repo" add -- "$dest"
             if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
             git -C "$repo" -c user.name="github-actions[bot]" \
@@ -1656,9 +1830,10 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
+          PR: ${{ needs.tick.outputs.pr }}
         run: |
           set -uo pipefail
-          rc=0; "$PY" -u code/scripts/nogrok_engine_proof.py --post >>"$LANES_LOG/proof.log" 2>&1 || rc=$?
+          rc=0; "$PY" -u code/scripts/nogrok_engine_proof.py --post ${PR:+--pr "$PR"} >>"$LANES_LOG/proof.log" 2>&1 || rc=$?
           echo "proof: exit $rc"; exit "$rc"
 
       - name: Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)
@@ -1666,9 +1841,10 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
+          PR: ${{ needs.tick.outputs.pr }}
         run: |
           set -uo pipefail
-          rc=0; "$PY" -u code/scripts/nogrok_engine_arm.py --live >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
+          rc=0; "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
           echo "arm: exit $rc"; exit "$rc"
 
       - name: Private log (full output to the data repo; public shows only a summary)
@@ -1687,12 +1863,16 @@ jobs:
           # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
           # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
           # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
           # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
             grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
           done | sort -u | while IFS= read -r line; do
             title="${line#::*title=}"; title="${title%::}"
@@ -1703,7 +1883,7 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
-          if [ -z "${DATA_TOKEN:-}" ]; then
+          if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -1711,7 +1891,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -1721,7 +1901,7 @@ jobs:
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -1740,10 +1920,40 @@ jobs:
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
             mkdir -p "$repo/$dest"
-            for f in "$LANES_LOG"/*; do
-              [ -f "$f" ] && [ -s "$f" ] || continue
-              tail -c 5242880 "$f" > "$repo/$dest/$(basename "$f")"
-            done
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          try:
+              for name in sorted(os.listdir(src)):
+                  try:
+                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = os.path.join(dst, "." + name + ".part")
+                  with open(part, "xb") as out:
+                      out.write(data)
+                  os.replace(part, os.path.join(dst, name))
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
             git -C "$repo" add -- "$dest"
             if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
             git -C "$repo" -c user.name="github-actions[bot]" \
@@ -1872,7 +2082,9 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
-          rc=0
+          # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
+          # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
+          set +e
           ( set -e
           uname -r
           "$PY" - <<'EOF'
@@ -1880,7 +2092,9 @@ jobs:
           assert E.launch_ok(run=True), "nogrok_exec sandbox selftest failed; no fix round"
           print("sandbox selftest: pass")
           EOF
-          ) >>"$LANES_LOG/preflight.log" 2>&1 || rc=$?
+          ) >>"$LANES_LOG/preflight.log" 2>&1
+          rc=$?
+          set -e
           echo "preflight: exit $rc"; exit "$rc"
 
       - name: Login check (Claude)
@@ -1909,6 +2123,7 @@ jobs:
         if: steps.token.outputs.ok == 'true'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
+          PR: ${{ needs.tick.outputs.pr }}
         run: |
           set -uo pipefail
           echo "base=$(git -C state rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -1921,7 +2136,7 @@ jobs:
             echo "rc=0" >> "$GITHUB_OUTPUT"; exit 0
           fi
           rc=0
-          timeout -s TERM -k 120 "${left}m" "$PY" -u code/scripts/nogrok_autofix.py --live --stage "$RUNNER_TEMP/fix-stage" \
+          timeout -s TERM -k 120 "${left}m" "$PY" -u code/scripts/nogrok_autofix.py --live --stage "$RUNNER_TEMP/fix-stage" ${PR:+--pr "$PR"} \
             >>"$LANES_LOG/fix-round.log" 2>&1 || rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           echo "fix round: exit $rc"
@@ -1983,6 +2198,9 @@ jobs:
         run: |
           set -uo pipefail
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           # Notes and state stay on the private data repo. Nothing is uploaded as a public artifact. The data token is
           # in this step's env only (every checkout keeps persist-credentials: false); git reads it through a
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
@@ -1992,7 +2210,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -2000,7 +2218,7 @@ jobs:
             echo "::error title=Persist::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was pushed"; exit 1
           fi
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          sgit() { git -C state -c credential.helper= \
+          sgit() { DATA_TOKEN="$data_token" git -C state -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           log="$LANES_LOG/persist.log"
           msg="engine: $PRODUCER state ($RUN_URL)"
@@ -2063,12 +2281,16 @@ jobs:
           # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
           # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
           # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
           if [ -z "${LANES_LOG:-}" ] || [ -z "$(find "$LANES_LOG" -maxdepth 1 -type f -size +0 2>/dev/null | head -n 1)" ]; then
             echo "private log: nothing to save"; exit 0
           fi
           # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
           # title is a reviewed change here; every other title, and every body, stays in the private log.
           for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
             grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
           done | sort -u | while IFS= read -r line; do
             title="${line#::*title=}"; title="${title%::}"
@@ -2079,7 +2301,7 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
-          if [ -z "${DATA_TOKEN:-}" ]; then
+          if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
@@ -2087,7 +2309,7 @@ jobs:
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
             local got
-            got="$(GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO" \
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
               --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
             [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
           }
@@ -2097,7 +2319,7 @@ jobs:
           repo="$RUNNER_TEMP/lanes-log-repo"
           dest="runs/$(TZ=America/Denver date +%F)/$RUN_KEY/$JOB"
           # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
-          lgit() { git -C "$repo" -c credential.helper= \
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c credential.helper= \
             -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
           for try in 1 2 3 4 5; do
             if [ "$try" -gt 1 ]; then
@@ -2116,10 +2338,40 @@ jobs:
               echo "::error title=Private log::cannot read the data repo"; exit 1
             fi
             mkdir -p "$repo/$dest"
-            for f in "$LANES_LOG"/*; do
-              [ -f "$f" ] && [ -s "$f" ] || continue
-              tail -c 5242880 "$f" > "$repo/$dest/$(basename "$f")"
-            done
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo/$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          try:
+              for name in sorted(os.listdir(src)):
+                  try:
+                      fd = os.open(os.path.join(src, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = os.path.join(dst, "." + name + ".part")
+                  with open(part, "xb") as out:
+                      out.write(data)
+                  os.replace(part, os.path.join(dst, name))
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
             git -C "$repo" add -- "$dest"
             if git -C "$repo" diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
             git -C "$repo" -c user.name="github-actions[bot]" \
@@ -2141,6 +2393,7 @@ jobs:
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.admit.outputs.chain == 'on' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
+      needs.tick.outputs.pr == '' &&
       contains(fromJSON('["success","skipped"]'), needs.publish.result) &&
       contains(fromJSON('["success","skipped"]'), needs.act.result) &&
       ((needs.gate.result == 'success' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true') ||
