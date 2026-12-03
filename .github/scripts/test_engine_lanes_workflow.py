@@ -678,9 +678,17 @@ elif "/actions/workflows/" in url:
         out("FAKE_GH_NONE")
 elif "/jobs" in url:
     out("FAKE_GH_JOBS")
-elif url.count("/") == 2 and url.startswith("repos/"):  # repos/<owner>/<repo>: --jq '[full_name, private, owner] | join(" ")'
+elif url.count("/") == 2 and url.startswith("repos/"):  # repos/<owner>/<repo>
     if int(os.environ.get("FAKE_GH_REPO_RC", "0")):
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    body = os.environ.get("FAKE_GH_REPO_JSON")
+    if body is not None:  # Probe f3: run the step's own --jq against fixture JSON, not a canned string
+        jq = next((args[i+1] for i, a in enumerate(args) if a == "--jq" and i+1 < len(args)), "")
+        if not jq:
+            sys.stdout.write(body); sys.exit(0)
+        import subprocess
+        p = subprocess.run(["jq", "-r", jq], input=body, text=True, capture_output=True)
+        sys.stdout.write(p.stdout); sys.exit(p.returncode)
     sys.stdout.write(os.environ.get("FAKE_GH_REPO", url[len("repos/"):] + " true SkyyPlayz"))
 else:
     sys.exit(9)
@@ -948,6 +956,7 @@ class CheckoutsAndTokens(unittest.TestCase):
                         self.assertEqual((name, w.get("ref"), w.get("fetch-depth")), ("tick", "engine-state", 1000))
                     else:
                         self.assertEqual(path, "code", (name, st.get("name")))
+                        # S3: this checkout floats on ref: main (the live Engine tip). It is not sha-pinned.
                         self.assertEqual(w.get("ref"), "main")
                 elif repo == "${{ env.DATA_REPO }}":
                     self.assertIn(path, ("state", "notes"), (name, st.get("name")))
@@ -1071,7 +1080,7 @@ class CutoverGuard(unittest.TestCase):
             i = state_checkout_index(steps)
             if i is not None:
                 code = [k for k, s in enumerate(steps) if (s.get("with") or {}).get("path") == "code"]
-                self.assertTrue(code and code[0] < i, name)  # the same pinned Engine ref the script runs from
+                self.assertTrue(code and code[0] < i, name)  # Engine code floats on ref: main (the live tip), not a sha pin
 
     def run_step(self, job, key, rc):
         """The step's own script against a fake data_repo_cutover.py that prints a detail line and exits rc."""
@@ -1837,6 +1846,12 @@ class StaticPins(unittest.TestCase):
         self.assertEqual(env["DATA_REPO_VAR"], "${{ vars.MYTHOS_DATA_REPO }}")  # no fallback: unset means red
         self.assertEqual(LANES_DOC["env"]["DATA_REPO"], "${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}")
         self.assertEqual(LANES_DOC["env"]["MYTHOS_DATA_REPO"], LANES_DOC["env"]["DATA_REPO"])
+
+    def test_every_state_job_needs_admit(self):
+        # S2b / I10: dropping needs: admit from a job that consumes state (or from chain / keyless) must go red
+        for name in ("tick", "gate", "plan", "publish", "act", "fix", "chain"):
+            self.assertIn("admit", LANES_DOC["jobs"][name].get("needs") or [], name)
+        self.assertIn("admit", KEYLESS_DOC["jobs"]["tests"].get("needs") or [])
 
     def test_every_jobs_permissions_are_pinned(self):
         want = {"admit": {}, "tick": {"contents": "read", "actions": "read"}, "gate": {"contents": "read"},
@@ -2784,11 +2799,13 @@ class FailClosedBehaviour(Sandboxed):
                 self.assertEqual(r.returncode, rc, (r.stdout, r.stderr))
                 self.assertIn(f"preflight: exit {rc}", r.stdout)
                 self.assertNotIn("heredoc", r.stdout)  # output stays in the private log
-        for (job, key, mark) in (("fix", "Preflight", "launch_ok"), ("tick", "Selftest", "load_app")):
+        for (job, key, mark, word) in (("fix", "Preflight", "launch_ok", "preflight"),
+                                       ("tick", "Selftest", "load_app", "selftest")):
             for fake, rc in (({}, 0), ({"FAKE_HEREDOC_FAIL": mark, "FAKE_HEREDOC_RC": "4"}, 4)):
                 with self.subTest(job=job, fake=fake):
                     r = self.preflight(job, key, **fake)
                     self.assertEqual(r.returncode, rc, (r.stdout, r.stderr))
+                    self.assertIn(f"{word}: exit {rc}", r.stdout)  # S7: set +e must stay, or this echo never runs
 
     def test_no_set_e_subshell_is_tested_by_or_and(self):
         # bash ignores `set -e` inside a ( ) that is the left side of || / && or an if/while condition
@@ -2805,6 +2822,18 @@ class FailClosedBehaviour(Sandboxed):
                         self.assertNotRegex(close, r"\|\||&&", (name, st.get("name")))
         self.assertEqual(n, 3)
 
+    def test_preflight_and_selftest_heredocs_keep_their_asserts(self):
+        # The behaviour tests use a fake $PY that does not execute the heredoc body, so deleting an assert
+        # inside one stays green unless we pin the text. These are the fail-closed checks a live runner runs.
+        gate = step(LANES_DOC, "gate", "Preflight")["run"]
+        self.assertIn('assert ok or not cfg["parallel"]', gate)
+        self.assertIn('assert ok, "Probe sandbox boundary:', gate)
+        tick = step(LANES_DOC, "tick", "Selftest")["run"]
+        self.assertIn("assert isinstance(pulls, list)", tick)
+        self.assertIn("assert tok, why", tick)
+        fix = step(LANES_DOC, "fix", "Preflight")["run"]
+        self.assertIn("assert E.launch_ok(run=True)", fix)
+
     # ---- Probe must-fix 1: host check
     def test_another_engine_host_turns_a_pass_off(self):
         self.script("engine_host.py", 'import os\nprint(os.environ["FAKE_HOST"])\n')
@@ -2814,6 +2843,18 @@ class FailClosedBehaviour(Sandboxed):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.box.outputs().get("mode"), want)
                 self.assertEqual("Engine host is box" in r.stdout, want == "off")
+
+    def test_the_tick_mode_step_carries_the_pr(self):
+        # HARD-2 / f2-mode-step-pr-dropped: `echo "pr=$pr"` must write admit's PR, not an empty value
+        self.script("engine_host.py", 'print("actions")\n')
+        st = step(LANES_DOC, "tick", "mode")
+        self.assertEqual(st["env"]["IN_PR"], "${{ needs.admit.outputs.pr }}")
+        for pr in ("1958", ""):
+            with self.subTest(pr=pr):
+                r = self.run_named("tick", "mode", {"IN_MODE": "pass", "IN_PR": pr})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.box.outputs().get("pr"), pr)
+                self.assertEqual(self.box.outputs().get("mode"), "pass")
 
     # ---- Probe must-fix 2: exit codes pass up
     def test_engine_script_exit_codes_fail_the_step(self):
@@ -2854,6 +2895,8 @@ class FailClosedBehaviour(Sandboxed):
     PR_CALLS = (("tick", "Flow step", "nogrok_flow_step.py", ["--live"]),
                 ("tick", "act", "nogrok_engine_arm.py", []),
                 ("tick", "fix", "nogrok_autofix.py", ["--count"]),
+                ("tick", "scan", "nogrok_final_gate.py", ["scan"]),
+                ("gate", "pass", "nogrok_final_gate.py", ["--live"]),
                 ("act", "proof", "nogrok_engine_proof.py", ["--post"]),
                 ("act", "Arm auto-merge", "nogrok_engine_arm.py", ["--live"]),
                 ("fix", "round", "nogrok_autofix.py", ["--live", "--stage", "<stage>"]))
@@ -2895,6 +2938,16 @@ class FailClosedBehaviour(Sandboxed):
         for job in ("gate", "act", "fix"):  # these scope themselves (--pr) and still run
             self.assertNotIn("outputs.pr ==", cond(LANES_DOC["jobs"][job]), job)
 
+    def test_the_fix_job_needs_a_positive_scan(self):
+        # HARD-3 / f4: dropping needs.tick.outputs.fix == 'true' from the fix job `if` must go red
+        expr = str(LANES_DOC["jobs"]["fix"]["if"])
+        ctx = base_ctx()
+        self.assertTrue(job_runs(expr, ctx))
+        for v in ("false", "", "true "):
+            ctx["needs.tick.outputs.fix"] = v
+            self.assertFalse(job_runs(expr, ctx), v)
+        self.assertIn("needs.tick.outputs.fix == 'true'", cond(LANES_DOC["jobs"]["fix"]))
+
 
 class AdmitDataRepo(Sandboxed):
     """Shield-Codex must-fix 1 (R2 must-fix 3): admit reads the data repo back before any job consumes its state."""
@@ -2917,6 +2970,23 @@ class AdmitDataRepo(Sandboxed):
         r, out = self.admit(self.LIVE, FAKE_GH_REPO=f"{OPS.lower()} true skyyplayz")
         self.assertEqual((r.returncode, out.get("enabled")), (0, "true"), r.stdout + r.stderr)
         self.assertIn(f"api repos/{OPS} --jq", open(self.box.ghlog).read())
+
+    def test_admit_jq_reads_private_and_owner_from_the_repo_payload(self):
+        # Probe f3: the gh stub used to return a canned string, so deleting `.private` or `.owner.login` from
+        # the jq filter stayed green. This runs admit's own --jq against fixture JSON.
+        def payload(**kw):
+            body = {"full_name": OPS, "private": True, "owner": {"login": "SkyyPlayz"}}
+            body.update(kw)
+            return json.dumps(body)
+        r, out = self.admit(self.LIVE, FAKE_GH_REPO_JSON=payload())
+        self.assertEqual((r.returncode, out.get("enabled")), (0, "true"), r.stdout + r.stderr)
+        for body in (payload(private=False), payload(owner={"login": "SomeoneElse"}),
+                     payload(full_name="SkyyPlayz/Mythos-Other"),
+                     json.dumps({"full_name": OPS, "owner": {"login": "SkyyPlayz"}})):  # private missing
+            with self.subTest(body=body):
+                r, out = self.admit(self.LIVE, FAKE_GH_REPO_JSON=body)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertNotIn("enabled", out)
 
     def test_no_read_when_admit_exits_without_work(self):
         r, out = self.admit({"MYTHOS_LANES_HOST": "engine"}, FAKE_GH_REPO_RC="1")

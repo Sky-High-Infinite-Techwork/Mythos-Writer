@@ -339,6 +339,7 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # --count has no --pr: Engine's --count ignores it and reads the flow snapshot, which is already --pr scoped (S6)
           p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")"
           "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >>"$LANES_LOG/act-scan.log" 2>&1 || echo "act scan: arm dry run exit $?"
           a="$(grep -c ': ready to arm$' "$LANES_LOG/act-scan.log" || true)"
