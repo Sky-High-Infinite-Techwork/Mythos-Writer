@@ -32,8 +32,14 @@ name: mythos-engine-lanes
 # R6 (Codex Shield S1): the lanes secrets reach only main. The lanes environment's deployment-branch policy is one
 # custom branch rule, main; admit (and keyless) read it back every run and stop red on any other policy (ENVPOLICY),
 # so a loosened policy is loud. That policy, not this file, is what keeps a dispatch on another ref away from them.
-# R6 (Codex Shield S2): every git and gh that holds a token runs /usr/bin/git or /usr/bin/gh in a scrubbed env with
-# no system or global git config and a fresh HOME (CLEANTOOLS), so an earlier step's PATH, env or config is not used.
+# R6 (Codex Shield S2): every git and gh this file's own shell runs with a token is /usr/bin/git or /usr/bin/gh in a
+# scrubbed env with no system or global git config and a fresh HOME (CLEANTOOLS).
+# R7 (Critic HARD-1, Shield F1): Engine scripts look gh and git up on PATH while they hold a token. Every step that hands
+# a token to an Engine script (Gate App key, publish, plan pass, PROOF, arm, fix push) runs "$PY" in env -i with PATH
+# /usr/bin:/bin (the plan pass adds /usr/local/bin after them for node), a fresh HOME, no system or global git config,
+# a fixed list of non-secret settings and only that call's token (XPY). Every other step that runs Engine code holds no
+# token in its env when it does, and puts a dir of links to /usr/bin/git and /usr/bin/gh first on PATH (PATHPIN).
+# Either way an Engine script's gh and git are the system ones, never a tool in a dir an earlier step put on PATH.
 
 on:
   schedule:
@@ -301,6 +307,20 @@ jobs:
           IN_PR: ${{ needs.admit.outputs.pr }}
         run: |
           set -euo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           mode="$IN_MODE"
           pr="$IN_PR"
           host="$(/usr/bin/python3 code/scripts/engine_host.py 2>>"$LANES_LOG/mode.log")"
@@ -360,6 +380,20 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           due="$("$PY" - 2>>"$LANES_LOG/brother.log" <<'EOF'
           import os, sys
           sys.path.insert(0, "code/scripts")
@@ -386,6 +420,20 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           if "$PY" code/scripts/engine_host.py --ready >>"$LANES_LOG/ready.log" 2>&1; then echo "ok=true" >> "$GITHUB_OUTPUT"; else
             echo "::error title=Engine not ready::nothing gated or posted this tick (the reason is in the private log)"
             echo "ok=false" >> "$GITHUB_OUTPUT"
@@ -398,6 +446,20 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           rc=0; "$PY" -u code/scripts/nogrok_flow_step.py --live ${PR:+--pr "$PR"} >>"$LANES_LOG/flow.log" 2>&1 || rc=$?
           echo "flow step: exit $rc"; exit "$rc"
 
@@ -411,6 +473,20 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           # --count has no --pr: Engine's --count ignores it and reads the flow snapshot, which is already --pr scoped (S6)
           p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")"
           "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >>"$LANES_LOG/act-scan.log" 2>&1 || echo "act scan: arm dry run exit $?"
@@ -432,6 +508,20 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           # R6 (Codex Critic C4): the scan reads every ready-to-plan issue (repo-wide) and the plan job never runs for
           # one PR, so a one-PR run never scans (the if says the same): it cannot spend the tick's budget.
           if [ -n "${PR:-}" ]; then
@@ -459,6 +549,20 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           rc=0; n="$("$PY" code/scripts/nogrok_autofix.py --count ${PR:+--pr "$PR"} 2>>"$LANES_LOG/fix-scan.log")" || rc=$?
           if [ "$rc" -ne 0 ]; then
             # Fixed text and the exit code only: a failing scan's stdout can hold private diagnostics. It goes to the private log.
@@ -480,8 +584,56 @@ jobs:
           INSTALLATION_ID: ${{ vars.MYTHOS_GATE_APP_INSTALLATION_ID }}
         run: |
           set -euo pipefail
-          "$PY" code/scripts/actions_runtime.py gate-app --dir "$RUNNER_TEMP/gate-app" --app-id "$GATE_APP_ID" \
-            --installation-id "$INSTALLATION_ID" >>"$LANES_LOG/gate-app.log" 2>&1
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
+          xpy MYTHOS_GATE_APP_PRIVATE_KEY="${MYTHOS_GATE_APP_PRIVATE_KEY:-}" \
+            "$PY" code/scripts/actions_runtime.py gate-app --dir "$RUNNER_TEMP/gate-app" --app-id "$GATE_APP_ID" \
+              --installation-id "$INSTALLATION_ID" >>"$LANES_LOG/gate-app.log" 2>&1
           echo "MYTHOS_GATE_APP_DIR=$RUNNER_TEMP/gate-app" >> "$GITHUB_ENV"
 
       - name: Publish mythos/final-gate
@@ -506,6 +658,38 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
           # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
@@ -524,7 +708,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
+          rc=0; xpy "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
           echo "publish: exit $rc"; exit "$rc"
 
       - name: Selftest (reads, App token exchange; no write)
@@ -534,6 +718,20 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           install -d -m 0700 "$MYTHOS_DATA_ROOT"
           # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
           # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
@@ -563,6 +761,20 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           if [ "$MODE" = selftest ]; then echo "work=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           "$PY" code/scripts/nogrok_final_gate.py scan ${PR:+--pr "$PR"} >"$LANES_LOG/scan.log" 2>&1
           n="$(grep -c ': candidate$' "$LANES_LOG/scan.log" || true)"
@@ -918,7 +1130,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
@@ -1158,6 +1383,20 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           install -d -m 0700 "$MYTHOS_DATA_ROOT"
           # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
           # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
@@ -1203,6 +1442,20 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           "$PY" - <<'EOF'
           import os, subprocess, sys, tempfile
           import cc_ask, cx_ask
@@ -1240,6 +1493,20 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -1571,7 +1838,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
@@ -1798,6 +2078,20 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           "$PY" - <<'EOF'
           import os, subprocess, sys, tempfile
           import cc_ask, cx_ask
@@ -1851,6 +2145,38 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
           # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
@@ -1889,7 +2215,8 @@ jobs:
           notes=""
           [ "${PLAN_CLAUDE_LOGIN:-}" != failed ] || notes=--notes-only
           rc=0
-          timeout -s TERM -k 120 "${left}m" "$PY" -u code/scripts/nogrok_engine_plan.py run --live $notes \
+          xpy_model MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" \
+            timeout -s TERM -k 120 "${left}m" "$PY" -u code/scripts/nogrok_engine_plan.py run --live $notes \
             >>"$LANES_LOG/plan-pass.log" 2>&1 || rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           echo "plan pass: exit $rc"
@@ -2168,7 +2495,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
@@ -2356,8 +2696,56 @@ jobs:
           INSTALLATION_ID: ${{ vars.MYTHOS_GATE_APP_INSTALLATION_ID }}
         run: |
           set -euo pipefail
-          "$PY" code/scripts/actions_runtime.py gate-app --dir "$RUNNER_TEMP/gate-app" --app-id "$GATE_APP_ID" \
-            --installation-id "$INSTALLATION_ID" >>"$LANES_LOG/gate-app.log" 2>&1
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
+          xpy MYTHOS_GATE_APP_PRIVATE_KEY="${MYTHOS_GATE_APP_PRIVATE_KEY:-}" \
+            "$PY" code/scripts/actions_runtime.py gate-app --dir "$RUNNER_TEMP/gate-app" --app-id "$GATE_APP_ID" \
+              --installation-id "$INSTALLATION_ID" >>"$LANES_LOG/gate-app.log" 2>&1
           echo "MYTHOS_GATE_APP_DIR=$RUNNER_TEMP/gate-app" >> "$GITHUB_ENV"
 
       - name: Publish mythos/final-gate
@@ -2381,6 +2769,38 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
           # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
@@ -2399,7 +2819,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
+          rc=0; xpy "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
           echo "publish: exit $rc"; exit "$rc"
 
       - name: WAKE lines (annotations only; the next tick's publish persists its alert record)
@@ -2526,7 +2946,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
@@ -2742,6 +3175,38 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
           # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
@@ -2760,7 +3225,8 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; "$PY" -u code/scripts/nogrok_engine_proof.py --post ${PR:+--pr "$PR"} >>"$LANES_LOG/proof.log" 2>&1 || rc=$?
+          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_engine_proof.py --post ${PR:+--pr "$PR"} \
+            >>"$LANES_LOG/proof.log" 2>&1 || rc=$?
           echo "proof: exit $rc"; exit "$rc"
 
       - name: Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)
@@ -2787,6 +3253,38 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
           # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
@@ -2805,7 +3303,8 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
+          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} \
+            >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
           echo "arm: exit $rc"; exit "$rc"
 
       - name: Private log (full output to the data repo; public shows only a summary)
@@ -2921,7 +3420,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
@@ -3162,6 +3674,20 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
           # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
           set +e
@@ -3182,6 +3708,20 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           "$PY" - <<'EOF'
           import os, subprocess, sys, tempfile
           import cc_ask
@@ -3207,6 +3747,20 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
+          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
+          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
+          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
+          # token when it runs Engine code uses XPY instead.
+          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          done
+          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
+            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
+          fi
+          export PATH="$xpin:/usr/bin:/bin:$PATH"
+          # PATHPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -3296,6 +3850,38 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
           # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
@@ -3314,7 +3900,8 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; "$PY" -u code/scripts/nogrok_autofix.py --push "$RUNNER_TEMP/fix-stage" >>"$LANES_LOG/fix-push.log" 2>&1 || rc=$?
+          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_autofix.py --push "$RUNNER_TEMP/fix-stage" \
+            >>"$LANES_LOG/fix-push.log" 2>&1 || rc=$?
           echo "fix push: exit $rc"; exit "$rc"
 
       - name: WAKE lines (to logs/engine/wake.jsonl + annotations)
@@ -3599,7 +4186,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then

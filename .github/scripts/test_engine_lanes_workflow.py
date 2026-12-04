@@ -851,6 +851,12 @@ class Box:
                     'exec "$real" "${args[@]}" "$@"\n')
         os.chmod(self.netgit, 0o755)
         self.fake_env = os.path.join(self.root, "fake-env.json")
+        self.py = os.path.join(self.root, "pybin", "python3")  # the box's $PY: the real interpreter plus the fixture
+        os.makedirs(os.path.dirname(self.py))
+        with open(self.py, "w") as f:
+            f.write(f"#!{sys.executable}\nimport os, sys\n" + self.py_fixture()
+                    + f"os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])\n")
+        os.chmod(self.py, 0o755)
         self.rec, self.rec_on = os.path.join(self.root, "tool-env.rec"), os.path.join(self.root, "tool-env.on")
         stub = (GH_STUB.replace("/usr/bin/env python3", sys.executable, 1).replace("@FAKE_ENV_FILE@", self.fake_env)
                 .replace("@REC_ON@", self.rec_on).replace("@REC@", self.rec))
@@ -907,6 +913,9 @@ class Box:
         for p in (self.out, self.envf, self.ghlog):
             open(p, "w").close()
 
+    def py_fixture(self):
+        return PY_FIXTURE.replace("@FAKE_ENV_FILE@", repr(self.fake_env))
+
     def close(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -929,7 +938,7 @@ class Box:
             "PATH": os.pathsep.join((self.bin, self.netbin, os.environ.get("PATH", "/usr/bin:/bin"))),
             "HOME": self.root, "GIT_CONFIG_GLOBAL": self.gitconfig, "GIT_CONFIG_NOSYSTEM": "1",
             "GITHUB_OUTPUT": self.out, "GITHUB_ENV": self.envf, "RUNNER_TEMP": self.tmp, "LANES_LOG": self.log,
-            "FAKE_GH_LOG": self.ghlog, "FAKE_WF_DIR": WF, "PY": sys.executable, "LANG": "C.UTF-8",
+            "FAKE_GH_LOG": self.ghlog, "FAKE_WF_DIR": WF, "PY": self.py, "LANG": "C.UTF-8",
             "GITHUB_WORKSPACE": self.root, "DATA_REPO": OPS,
             # R6 (C2): every write step re-reads MYTHOS_LANES_HOST with the control token; by default it is writer
             "CONTROL": "ctl-token", "FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]]),
@@ -946,7 +955,10 @@ class Box:
             f.write(self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), script))
         env = self.env(extra or {})
         with open(self.fake_env, "w") as f:
-            json.dump({k: v for k, v in env.items() if k.startswith("FAKE_")}, f)
+            fix = {k: v for k, v in env.items() if k.startswith("FAKE_")}
+            if "PYTHONPATH" in env:
+                fix["FAKE_PYTHONPATH"] = env["PYTHONPATH"]
+            json.dump(fix, f)
         return subprocess.run(["bash", "--noprofile", "--norc", *flags, path], cwd=cwd or self.root,
                               env=env, capture_output=True, text=True, timeout=120)
 
@@ -2980,6 +2992,20 @@ sys.exit(int(os.environ.get("FAKE_RC", "0")))
 
 # $PY for steps that run inline heredocs: `$PY -` reads the heredoc and fails (FAKE_HEREDOC_RC) when it contains one
 # of the |-separated FAKE_HEREDOC_FAIL markers, else passes; any other argv runs the real interpreter.
+# R7: steps hand Engine scripts a scrubbed env (XPY: env -i), so the box's $PY loads the test fixture (FAKE_* and a
+# test's PYTHONPATH, saved by Box.bash) from the box's file; a value the real env sets wins. No other name is loaded.
+PY_FIXTURE = r"""import json as _json, os as _os
+try:
+    _fix = _json.load(open(@FAKE_ENV_FILE@))
+except (OSError, ValueError):
+    _fix = {}
+for _k, _v in _fix.items():
+    if _k == "FAKE_PYTHONPATH":
+        _os.environ.setdefault("PYTHONPATH", _v)
+    elif _k.startswith("FAKE_"):
+        _os.environ.setdefault(_k, _v)
+"""
+
 FAKE_PY = r"""import os, sys
 if sys.argv[1:2] == ["-"]:
     src = sys.stdin.read()
@@ -3014,7 +3040,7 @@ class FailClosedFixture(Sandboxed):
         self.argv_log = os.path.join(b.root, "argv-log")
         self.fakepy = os.path.join(b.bin, "fakepy")
         with open(self.fakepy, "w") as f:
-            f.write(f"#!{sys.executable}\nREAL = {sys.executable!r}\n" + FAKE_PY)
+            f.write(f"#!{sys.executable}\nREAL = {sys.executable!r}\n" + b.py_fixture() + FAKE_PY)
         os.chmod(self.fakepy, 0o755)
         with open(os.path.join(b.root, "code", "scripts", "nogrok_exec.py"), "w") as f:
             f.write("import os, sys\nprint('selftest')\nsys.exit(int(os.environ.get('FAKE_EXEC_RC', '0')))\n")
@@ -4627,7 +4653,7 @@ class R6CleanTools(PersistFixture):
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
         self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
-        self.assertEqual(len(found), 23)
+        self.assertEqual(len(found), 25)  # R7: plus the two Gate App key steps (XPY needs the clean HOME)
         for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
                        'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
             self.assertIn(needle, CLEAN_BLOCK)
@@ -4895,6 +4921,361 @@ class ThisFile(unittest.TestCase):
                 pinned = True
         self.assertTrue(pinned, "compile-guard must assert compiled[0] == abspath(__file__)")
 
+
+
+# ================================================================ R7: Critic HARD-1 / Shield F1 and Critic HARD-2 (fold 22)
+# An Engine-script stand-in: looks gh, git (and claude) up the way Engine does (shutil.which), runs what it found the way
+# gh_auth / gate_arm_automerge / nogrok_engine_proof do (the token in the child's GH_TOKEN), and records what it saw.
+R7_CHILD = r"""import json, os, shutil, subprocess, sys
+seen = {k: os.environ.get(k) for k in ("PATH", "HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT")}
+seen["script"] = os.path.basename(sys.argv[0])
+seen["env"] = sorted(k for k in os.environ if not k.startswith("FAKE_") and k != "PYTHONPATH")
+seen["sentinels"] = sorted(k for k, v in os.environ.items() if "SENTINEL" in v)
+tok = next((v for v in os.environ.values() if "SENTINEL" in v), "child-SENTINEL")
+for tool in ("gh", "git", "claude"):
+    exe = shutil.which(tool)
+    seen[tool] = exe
+    if exe and tool != "claude":
+        subprocess.run([exe, "--version"], env=dict(os.environ, GH_TOKEN=tok), capture_output=True)
+with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+    f.write(json.dumps(seen) + "\n")
+sys.exit(0)
+"""
+XPY_SITES = (  # (job, step, Engine script it runs, the one token the call passes by name)
+    ("tick", "Gate App key", "actions_runtime.py", "MYTHOS_GATE_APP_PRIVATE_KEY"),
+    ("tick", "Publish mythos/final-gate", "nogrok_gate_publish.py", None),
+    ("publish", "Gate App key", "actions_runtime.py", "MYTHOS_GATE_APP_PRIVATE_KEY"),
+    ("publish", "Publish mythos/final-gate", "nogrok_gate_publish.py", None),
+    ("plan", "pass", "nogrok_engine_plan.py", "MYTHOS_WRITE_TOKEN"),
+    ("act", "proof", "nogrok_engine_proof.py", "MYTHOS_WRITE_TOKEN"),
+    ("act", "Arm auto-merge", "nogrok_engine_arm.py", "MYTHOS_WRITE_TOKEN"),
+    ("fix", "Push the staged round", "nogrok_autofix.py", "MYTHOS_WRITE_TOKEN"),
+)
+PATHPIN_SITES = (  # steps that run Engine code from a script file with no token in their env (behaviour-tested)
+    ("tick", "ready", ("engine_host.py",)), ("tick", "Flow step (trio-wake rows for green non-draft PRs)", ("nogrok_flow_step.py",)),
+    ("tick", "act", ("nogrok_engine_proof.py", "nogrok_engine_arm.py")), ("tick", "plan", ("nogrok_engine_plan.py",)),
+    ("tick", "fix", ("nogrok_autofix.py",)), ("tick", "scan", ("nogrok_final_gate.py",)),
+    ("gate", "pass", ("nogrok_final_gate.py",)), ("fix", "round", ("nogrok_autofix.py",)),
+)
+# Engine 605f38a0 scripts the steps start with /usr/bin/python3 that reach none of gh_ro, gh_fallback, gh_auth,
+# gate_arm_automerge or nogrok_engine_proof (their import closure) and run git only with a fixed PATH or none: they
+# hold no token either (persist unsets DATA_TOKEN and CONTROL first), so they carry no pin.
+R7_NO_GH_SCRIPTS = ("engine_state.py", "data_repo_cutover.py", "electron_cache.py")  # ("$PY" -c json reads: no Engine)
+XPY_KEEP_OK = re.compile(r"^(TZ|PYTHONUNBUFFERED|RUNNER_TEMP|GITHUB_[A-Z_]+|MYTHOS_[A-Z_]+|NOGROK_[A-Z_]+|CODEX_HOME|"
+                         r"CC_ASK_CLAUDE_BIN|CX_ASK_CODEX_BIN|JOB_T0)$")
+
+
+class R7EngineChildTools(FailClosedFixture):
+    """Critic HARD-1 / Shield F1: Engine scripts look gh and git up on PATH while they hold a token. A fake gh and git
+    planted first on PATH ($RUNNER_TEMP/cli/bin, engine-setup's cached npm bin dir) never run, and never see a token."""
+
+    def setUp(self):
+        super().setUp()
+        b = self.box
+        os.makedirs(os.path.join(b.tmp, "fix-stage"))
+        open(os.path.join(b.tmp, "fix-stage", "round.json"), "w").close()
+        self.child_log = os.path.join(b.root, "child-log")
+        self.planted = os.path.join(b.root, "planted-ran")
+        self.cli = os.path.join(b.tmp, "cli", "bin")
+        os.makedirs(self.cli)
+        for tool in ("gh", "git", "claude", "timeout", "python3", "env"):
+            p = os.path.join(self.cli, tool)
+            with open(p, "w") as f:
+                f.write(f'#!/bin/sh\n{{ echo "== {tool} $*"; /usr/bin/env; }} >> {self.planted}\nexit 0\n')
+            os.chmod(p, 0o755)
+
+    def run_planted(self, job, key, extra=None):
+        env = {"PATH": os.pathsep.join((self.cli, self.box.env({})["PATH"])), "FAKE_CHILD_LOG": self.child_log,
+               "GH_CONFIG_DIR": "/evil-gh", "GIT_EXEC_PATH": "/evil-git", "GIT_CONFIG_PARAMETERS": "'core.pager=evil'",
+               "R7_INHERITED": "earlier-step"}
+        names = step(LANES_DOC, job, key).get("env") or {}
+        for name, value in (("CONTROL", "ctl-SENTINEL-7"), ("DATA_TOKEN", "data-SENTINEL-7")):
+            if name in names:  # the step's own secrets only (a sentinel the step never holds proves nothing)
+                env[name] = value
+        env.update(extra or {})
+        return self.run_named(job, key, env)
+
+    def children(self):
+        if not os.path.exists(self.child_log):
+            return []
+        rows = [json.loads(l) for l in open(self.child_log).read().splitlines()]
+        os.remove(self.child_log)
+        return rows
+
+    def assert_never_planted(self, label):
+        got = open(self.planted).read() if os.path.exists(self.planted) else ""
+        self.assertEqual(got, "", label)
+
+    def test_every_token_step_runs_its_engine_script_with_system_gh_and_git_only(self):
+        n = 0
+        for job, key, script, tok in XPY_SITES:
+            with self.subTest(job=job, key=key):
+                self.script(script, R7_CHILD)
+                extra = {tok: f"{tok.lower()}-SENTINEL-7"} if tok else {}
+                r = self.run_planted(job, key, extra)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                rows = self.children()
+                self.assertEqual([x["script"] for x in rows], [script], (job, key))
+                c = rows[0]
+                if key == "pass":  # the plan pass: links to the system git and gh first, then /usr/local/bin for node
+                    first, rest = c["PATH"].split(":", 1)
+                    self.assertTrue(first.startswith(os.path.join(self.box.tmp, "clean-bin.")), c["PATH"])
+                    self.assertEqual(rest, "/usr/bin:/bin:/usr/local/bin")
+                    self.assertEqual((c["gh"], c["git"]), (os.path.join(first, "gh"), os.path.join(first, "git")))
+                    self.assertEqual((os.readlink(c["gh"]), os.readlink(c["git"])), (self.box.sysgh, self.box.sysgit))
+                else:
+                    self.assertEqual(c["PATH"], "/usr/bin:/bin")
+                    self.assertIn(c["gh"], (None, "/usr/bin/gh"))  # gh is in /usr/bin on the runner (CLEANTOOLS checks it)
+                    self.assertIn(c["git"], (None, "/usr/bin/git"))
+                self.assertFalse(c["claude"] and c["claude"].startswith(self.cli), c["claude"])
+                self.assertTrue(c["HOME"].startswith(os.path.join(self.box.tmp, "clean-home.")), c["HOME"])
+                self.assertEqual((c["GIT_CONFIG_GLOBAL"], c["GIT_CONFIG_NOSYSTEM"], c["GIT_TERMINAL_PROMPT"]),
+                                 ("/dev/null", "1", "0"))
+                self.assertEqual(c["sentinels"], [tok] if tok else [])  # only the call's own token; never CONTROL/DATA
+                for name in ("GH_CONFIG_DIR", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "R7_INHERITED", "CONTROL",
+                             "DATA_TOKEN", "LANES_LOG", "GITHUB_OUTPUT", "GITHUB_ENV"):
+                    self.assertNotIn(name, c["env"])
+                self.assertEqual([k for k in c["env"] if not (XPY_KEEP_OK.match(k) or k in (
+                    "PATH", "HOME", "LANG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", tok))], [])
+                self.assertIn("MYTHOS_DATA_ROOT", c["env"])
+                self.assertEqual(c["env"].count("JOB_T0"), 1)
+                self.assert_never_planted((job, key))
+                self.assertNotIn("SENTINEL", r.stdout + r.stderr)
+                n += 1
+        self.assertEqual(n, 8)
+
+    def test_a_planted_python_or_timeout_is_never_the_one_that_runs(self):
+        # "$PY" is an absolute path and the plan pass's timeout is found on /usr/bin:/bin, not on an earlier-step PATH
+        for job, key, script, tok in (("plan", "pass", "nogrok_engine_plan.py", "MYTHOS_WRITE_TOKEN"),):
+            self.script(script, R7_CHILD)
+            r = self.run_planted(job, key, {tok: "w-SENTINEL-8"})
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            self.assertEqual(len(self.children()), 1)
+            self.assert_never_planted(key)
+
+    def test_steps_without_a_token_put_system_gh_and_git_first(self):
+        n = 0
+        for job, key, scripts in PATHPIN_SITES:
+            with self.subTest(job=job, key=key):
+                for s in scripts:
+                    self.script(s, R7_CHILD)
+                r = self.run_planted(job, key, {"FAKE_CHILD_LOG": self.child_log})
+                rows = self.children()
+                self.assertTrue(set(scripts) <= {x["script"] for x in rows}, (job, key, rows, r.stdout, r.stderr))
+                for c in rows:
+                    first = c["PATH"].split(":")[0]
+                    self.assertTrue(first.startswith(os.path.join(self.box.tmp, "clean-bin.")), c["PATH"])
+                    self.assertEqual(c["PATH"].split(":")[1:3], ["/usr/bin", "/bin"])
+                    self.assertEqual(sorted(os.listdir(first)), ["gh", "git"])
+                    # the step's /usr/bin/git and /usr/bin/gh (the box maps those two paths to its shims)
+                    self.assertEqual((c["gh"], c["git"]), (os.path.join(first, "gh"), os.path.join(first, "git")))
+                    self.assertEqual((os.readlink(c["gh"]), os.readlink(c["git"])), (self.box.sysgh, self.box.sysgit))
+                    self.assertEqual(c["claude"], os.path.join(self.cli, "claude"))  # the model CLI still resolves
+                    self.assertEqual(c["sentinels"], [], (job, key))
+                self.assert_never_planted((job, key))
+                n += 1
+        self.assertEqual(n, len(PATHPIN_SITES))
+
+    def test_a_missing_system_gh_or_git_stops_the_step_before_any_engine_script(self):
+        # every PATHPIN step on its own (gate pass and fix round also carry CLEANTOOLS, the tick steps do not)
+        sites = XPY_SITES[:2] + tuple((job, key, scripts, None) for job, key, scripts in PATHPIN_SITES)
+        for job, key, scripts, tok in sites:
+            for tool in ("gh", "git"):
+                with self.subTest(job=job, key=key, tool=tool):
+                    for script in ((scripts,) if isinstance(scripts, str) else scripts):
+                        self.script(script, R7_CHILD)
+                    sysbin = self.box.sysgh if tool == "gh" else self.box.sysgit
+                    os.chmod(sysbin, 0o644)
+                    try:
+                        r = self.run_planted(job, key, {tok: "x-SENTINEL-9"} if tok else {})
+                    finally:
+                        os.chmod(sysbin, 0o755)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Clean tools::", r.stdout)
+                    self.assertEqual(self.children(), [])
+
+
+class R7EngineChildStatic(unittest.TestCase):
+    """HARD-1 by text: one XPY and one PATHPIN text; no token step runs "$PY" outside xpy; every "$PY" step is pinned."""
+
+    @staticmethod
+    def secret_env(st):
+        return [k for k, v in (st.get("env") or {}).items()
+                if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)]
+
+    def test_one_xpy_text_and_one_pathpin_text(self):
+        for tag, count in (("XPY", 8), ("PATHPIN", 16)):
+            found = list(steps_with_block(tag))
+            self.assertEqual(len(found), count, tag)
+            self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
+        xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
+        for needle in ('/usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 '
+                       'GIT_CONFIG_GLOBAL=/dev/null', "GIT_TERMINAL_PROMPT=0", 'xpy() { xpy_run /usr/bin:/bin "$@"; }',
+                       'xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"',
+                       '/usr/bin/ln -s /usr/bin/git "$xlink/git"', '/usr/bin/ln -s /usr/bin/gh "$xlink/gh"'):
+            self.assertIn(needle, " ".join(logical_lines(xpy)))
+        keep = re.search(r"for v in (.*?); do", " ".join(logical_lines(xpy))).group(1).split()
+        self.assertTrue(keep and all(XPY_KEEP_OK.match(k) for k in keep), keep)
+        self.assertFalse([k for k in keep if re.search(r"TOKEN|KEY|SECRET|PAT\b|AUTH|PASS", k)], keep)
+        pin = clean_block(step(LANES_DOC, "fix", "round")["run"], "PATHPIN")
+        self.assertIn('export PATH="$xpin:/usr/bin:/bin:$PATH"', pin)
+        self.assertIn('/usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"', pin)
+        self.assertIn('xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")"', pin)
+
+    def test_no_token_step_runs_py_outside_the_clean_env(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                run = str(st.get("run") or "")
+                lines = [l for l in logical_lines(without_blocks(run, ("XPY", "PATHPIN"))) if not l.lstrip().startswith("#")]
+                py = [l for l in lines if ('"$PY"' in l or "python3 code/scripts/" in l)
+                      and not any(f" code/scripts/{x} " in l for x in R7_NO_GH_SCRIPTS)
+                      and not re.search(r"""\"\$PY\" -c 'import json,sys; [^']*'""", l)]
+                if not py:
+                    continue
+                toks = self.secret_env(st)
+                # a token the step's shell unsets before its first Engine script (HOSTCHECK's CONTROL, persist's
+                # DATA_TOKEN) is not held there; every other one is
+                first = min(run.index(l.strip()[:40]) for l in py)
+                held = [k for k in toks if not re.search(rf"(?m)^\s*[a-z_]+=\"\${{{k}:-}}\"; unset {k}$", run[:first])]
+                if held or "# XPY-BEGIN" in run:  # held tokens need XPY; an XPY step wraps every Engine call
+                    self.assertIn("# XPY-BEGIN", run, (name, st.get("name")))
+                    for l in py:
+                        m = re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s+((?:[A-Z_]+=\S+\s+)*)(?:timeout -s TERM -k 120 \"\$\{left\}m\" )?\"\$PY\" ", l)
+                        self.assertTrue(m, (name, st.get("name"), l))
+                        passed = re.findall(r"([A-Z_]+)=", m.group(1))
+                        self.assertTrue(set(passed) <= set(held) and "CONTROL" not in passed, (st.get("name"), passed))
+                        self.assertEqual(set(passed), set(held), (st.get("name"), passed, held))
+                        self.assertEqual(m.group(1).strip(), " ".join(f'{k}="${{{k}:-}}"' for k in passed))
+                    n += 1
+                else:
+                    self.assertIn("# PATHPIN-BEGIN", run, (name, st.get("name")))
+                blk = run.find("# XPY-BEGIN") if "# XPY-BEGIN" in run else run.find("# PATHPIN-BEGIN")
+                self.assertTrue(0 <= blk < first, (name, st.get("name")))
+        self.assertEqual(n, 8)  # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, fix push
+
+    def test_the_header_no_longer_claims_more_than_the_file_does(self):
+        head = LANES_TEXT.split("\non:", 1)[0]
+        self.assertNotIn("every git and gh that holds a token runs /usr/bin/git or /usr/bin/gh", head)
+        self.assertIn("(XPY)", head)
+        self.assertIn("(PATHPIN)", head)
+
+
+def _log_day():
+    return subprocess.run(["date", "+%F"], env={"TZ": "America/Denver", "PATH": "/usr/bin:/bin"}, capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+class R7SavedLogRetry(PersistFixture):
+    """Critic HARD-2: a push that landed but reported a failure is a saved log on the retry (green, branch unchanged),
+    never a red "cannot fetch"; a file where this job's dest dir goes is still refused (all 7 copies)."""
+
+    privlog_steps = R5IsolatedGit.privlog_steps
+    privlog = R5IsolatedGit.privlog
+    log_tree = R5IsolatedGit.log_tree
+    seed_branch = R6LogFetch.seed_branch
+
+    def landed_but_failed(self):
+        """A git whose first push lands on the remote and then exits 1 (a lost reply, a timeout after the update)."""
+        wrapper = os.path.join(self.box.bin, "git")
+        cnt = os.path.join(self.box.root, "lbf-count")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/bash\ncase " $* " in *" push "*)\n'
+                    f'  {self.box.netgit} "$@"; rc=$?\n'
+                    f'  n=$(cat {cnt} 2>/dev/null || echo 0); echo $((n+1)) > {cnt}\n'
+                    '  [ "$rc" -ne 0 ] || [ "$n" -gt 0 ] || exit 1\n  exit $rc ;;\nesac\n'
+                    f'exec {self.box.netgit} "$@"\n')
+        os.chmod(wrapper, 0o755)
+        self.addCleanup(lambda: os.path.exists(wrapper) and os.unlink(wrapper))
+        return cnt
+
+    def tip(self):
+        return subprocess.run(["git", "--git-dir", self.bare, "rev-parse", "lanes-logs"], capture_output=True, text=True,
+                              env=self.box.env({})).stdout.strip()
+
+    def test_a_push_that_landed_but_failed_is_already_saved_on_the_retry(self):
+        self.seed_branch("old-logs", (("runs/2026-01-01/1-1/gate/gate-pass.log", "OLD\n" * 500),))
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("NEW-LOG\n")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                cnt = self.landed_but_failed()
+                before = self.tip()
+                r = self.privlog(job, doc, f"lbf-{i}")
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: already saved", r.stdout)
+                self.assertNotIn("::error", r.stdout)
+                self.assertEqual(open(cnt).read().strip(), "1")  # one push only: the retry pushed nothing
+                after = self.tip()
+                self.assertNotEqual(after, before)
+                log = subprocess.run(["git", "--git-dir", self.bare, "log", "--format=%P", "-1", "lanes-logs"],
+                                     capture_output=True, text=True, env=self.box.env({})).stdout.split()
+                self.assertEqual(log, [before])  # exactly the one landed commit on top of the old tip
+                jobname = step(doc, job, "privlog")["env"]["JOB"]
+                self.assertTrue([p for p in self.log_tree() if re.fullmatch(
+                    rf"runs/\d{{4}}-\d{{2}}-\d{{2}}/lbf-{i}/{jobname}/scan\.log", p)], self.log_tree())
+                os.unlink(os.path.join(self.box.bin, "git"))
+                os.unlink(cnt)
+
+    def test_a_saved_dest_on_the_first_try_pushes_nothing(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("NEW-LOG\n")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                day = _log_day()
+                jobname = step(doc, job, "privlog")["env"]["JOB"]
+                self.seed_branch(f"saved-{i}", ((f"runs/{day}/sv-{i}/{jobname}/scan.log", "SAVED\n"),))
+                before = self.tip()
+                r = self.privlog(job, doc, f"sv-{i}")
+                if _log_day() != day:
+                    self.skipTest("crossed local midnight")
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: already saved", r.stdout)
+                self.assertEqual(self.tip(), before)
+                # nothing of the branch was checked out (no blob fetched, no work tree written)
+                self.assertFalse(os.path.lexists(os.path.join(self.box.tmp, "lanes-log-repo", "runs")))
+
+    def test_a_file_or_link_at_this_jobs_dest_is_refused_not_already_saved(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("NEW-LOG\n")
+        for kind in ("file", "link"):
+            for i, (job, doc) in enumerate(self.privlog_steps()):
+                with self.subTest(kind=kind, job=job):
+                    day = _log_day()
+                    jobname = step(doc, job, "privlog")["env"]["JOB"]
+                    key = f"nf-{kind}-{i}"
+                    dest = f"runs/{day}/{key}/{jobname}"
+                    os.makedirs(os.path.join(self.box.root, "seedtmp"), exist_ok=True)
+                    if kind == "file":
+                        self.seed_branch(f"nf-{kind}-{i}", ((dest, "a file where the dest dir goes\n"),))
+                    else:
+                        self.seed_branch(f"nf-{kind}-{i}", ((f"runs/{day}/{key}/keep", "x\n"),))
+                        b = self.box
+                        os.symlink(os.path.join(b.root, "outside"), os.path.join(self.seed, dest))
+                        b.git("add", "-A", cwd=self.seed)
+                        b.git("commit", "-q", "-m", "link", cwd=self.seed)
+                        b.git("push", "-qf", "origin", "HEAD:lanes-logs", cwd=self.seed)
+                    before = self.tip()
+                    r = self.privlog(job, doc, key)
+                    if _log_day() != day:
+                        self.skipTest("crossed local midnight")
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertNotIn("already saved", r.stdout)
+                    self.assertIn("::error title=Private log::cannot copy this job's logs; nothing was saved", r.stdout)
+                    self.assertEqual(self.tip(), before)
+
+    def test_every_copy_checks_for_a_saved_dest_before_the_reset(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                if st.get("id") != "privlog":
+                    continue
+                n += 1
+                run = st["run"]
+                i = run.index('ls-tree FETCH_HEAD -- "$dest"')
+                self.assertLess(i, run.index("rgit reset -q --hard FETCH_HEAD"), name)
+                self.assertIn('"040000 tree "*$\'\\t\'"$dest") echo "private log: already saved', run, name)
+        self.assertEqual(n, 7)
 
 
 if __name__ == "__main__":

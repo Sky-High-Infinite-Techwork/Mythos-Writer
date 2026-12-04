@@ -277,7 +277,20 @@ jobs:
             fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
