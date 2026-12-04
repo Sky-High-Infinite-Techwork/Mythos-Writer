@@ -5554,5 +5554,139 @@ class R8SelftestUnderXpy(FailClosedFixture):
         self.assertRegex(run, r"(?m)^xpy \"\$PY\" - <<'EOF'$")
 
 
+# ================================================================ R9 (Probe HARD-1, Critic soft 1, fold 24)
+# The XPY keep list is the only way the model-auth and Engine settings reach an Engine child (env -i drops the rest). The
+# R7/R8 tests cap the list (XPY_KEEP_OK) and prove a few names survive; none proved that NOGROK_HOME (Claude's HOME),
+# CODEX_HOME, NOGROK_CODEX_LANE or RUNNER_TEMP reach the child, so a dropped or renamed name passed with exit 0.
+XPY_KEEP_REQUIRED = (
+    "TZ", "PYTHONUNBUFFERED", "RUNNER_TEMP", "GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "MYTHOS_ENGINE_HERE",
+    "MYTHOS_DATA_REPO", "MYTHOS_DATA_ROOT", "MYTHOS_NOTES_ROOT", "MYTHOS_GATE_APP_DIR", "NOGROK_HOME", "CODEX_HOME",
+    "NOGROK_CODEX_LANE", "CC_ASK_CLAUDE_BIN", "CX_ASK_CODEX_BIN", "NOGROK_SKILL_STORE", "NOGROK_SESSION_TIMEOUT_S", "JOB_T0",
+)
+# Engine-child stand-ins that record the value of every variable they see (the names the step kept, with their values).
+R9_CHILD = r"""import json, os, sys
+with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+    f.write(json.dumps({"script": os.path.basename(sys.argv[0]),
+                        "env": {k: v for k, v in os.environ.items() if not k.startswith("FAKE_") and k != "PYTHONPATH"}}) + "\n")
+sys.exit(0)
+"""
+R9_GH_RO = r"""import json, os
+LAST_ERROR = [""]
+def get(path, paginate=False):
+    with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+        f.write(json.dumps({"script": "gh_ro.get", "env": {k: v for k, v in os.environ.items()
+                                                         if not k.startswith("FAKE_") and k != "PYTHONPATH"}}) + "\n")
+    return []
+"""
+R9_PUBLISH = r"""import json, os
+REPO = "Sky-High-Infinite-Techwork/Mythos-Writer"
+def load_app():
+    return "5736520", "2", "k"
+def mint(app_id, inst, key):
+    with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+        f.write(json.dumps({"script": "P.mint", "env": {k: v for k, v in os.environ.items()
+                                                       if not k.startswith("FAKE_") and k != "PYTHONPATH"}}) + "\n")
+    return "t", ""
+"""
+R9_SITES = XPY_SITES + (("tick", "Selftest", None, None),)  # the Selftest runs its read and mint under xpy too
+
+
+def xpy_keep_list(run):
+    """The names in the `for v in ...; do` keep loop of the step's XPY block."""
+    return re.search(r"for v in (.*?); do", " ".join(logical_lines(clean_block(run, "XPY")))).group(1).split()
+
+
+class R9XpyKeepList(FailClosedFixture):
+    """Probe HARD-1: every variable the XPY keep list names, when the step has it set, reaches the Engine child, at every
+    one of the 9 xpy sites (8 token sites and the tick Selftest)."""
+
+    def setUp(self):
+        super().setUp()
+        b = self.box
+        os.makedirs(os.path.join(b.tmp, "fix-stage"))
+        open(os.path.join(b.tmp, "fix-stage", "round.json"), "w").close()
+        self.child_log = os.path.join(b.root, "child-log")
+
+    def kept_values(self, names):
+        """A distinct value per name; the few the step itself reads get a value it can use."""
+        b = self.box
+        safe = {"RUNNER_TEMP": b.tmp, "GITHUB_WORKSPACE": b.root, "MYTHOS_DATA_ROOT": os.path.join(b.root, "state"),
+                "JOB_T0": str(int(time.time())), "NOGROK_SESSION_TIMEOUT_S": "1234", "TZ": "UTC", "PYTHONUNBUFFERED": "1",
+                "GITHUB_REPOSITORY": "Sky-High-Infinite-Techwork/Mythos-Writer", "GITHUB_RUN_ID": "4242"}
+        return {n: safe.get(n, f"R9-{n}-value") for n in names}
+
+    def run_site(self, job, key, script, tok):
+        """Run one xpy step with every keep-list name set; (result, the env dicts its Engine children saw)."""
+        keep = xpy_keep_list(step(LANES_DOC, job, key)["run"])
+        want = self.kept_values(sorted(set(keep) | set(XPY_KEEP_REQUIRED)))
+        if key == "Selftest":
+            self.script("gh_ro.py", R9_GH_RO)
+            self.script("nogrok_gate_publish.py", R9_PUBLISH)
+        else:
+            self.script(script, R9_CHILD)
+        env = dict(want, FAKE_CHILD_LOG=self.child_log)
+        if tok:
+            env[tok] = f"{tok.lower()}-SENTINEL-9"
+        r = self.run_named(job, key, env)
+        rows = [json.loads(l) for l in open(self.child_log).read().splitlines()] if os.path.exists(self.child_log) else []
+        if os.path.exists(self.child_log):
+            os.remove(self.child_log)
+        return r, rows, want
+
+    def test_the_keep_list_names_every_required_variable_at_every_xpy_site(self):
+        n = 0
+        for doc, job, st in steps_with_block("XPY"):
+            with self.subTest(job=job, step=st.get("name")):
+                keep = xpy_keep_list(st["run"])
+                self.assertEqual([k for k in XPY_KEEP_REQUIRED if k not in keep], [], keep)
+                self.assertEqual(len(keep), len(set(keep)), keep)
+                n += 1
+        self.assertEqual(n, 9)
+
+    def test_xpy_sites_here_are_exactly_the_xpy_steps_in_the_workflows(self):
+        found = sorted((job, st.get("name")) for _, job, st in steps_with_block("XPY"))
+        ours = sorted((job, step(LANES_DOC, job, key).get("name")) for job, key, _, _ in R9_SITES)
+        self.assertEqual(found, ours)
+
+    def test_every_variable_the_step_has_set_reaches_the_engine_child(self):
+        n = 0
+        for job, key, script, tok in R9_SITES:
+            with self.subTest(job=job, key=key):
+                r, rows, want = self.run_site(job, key, script, tok)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual([x["script"] for x in rows],
+                                 ["gh_ro.get", "P.mint"] if key == "Selftest" else [script], (job, key))
+                for row in rows:
+                    got = {k: row["env"].get(k) for k in want}
+                    self.assertEqual(got, want, (job, key, row["script"],
+                                                 sorted(k for k in want if row["env"].get(k) != want[k])))
+                    # nothing outside the keep list rode along because the test set it
+                    self.assertEqual([k for k in row["env"] if k.startswith("R9-")], [])
+                self.assertNotIn("SENTINEL", r.stdout + r.stderr)
+                n += 1
+        self.assertEqual(n, 9)
+
+    def test_the_plan_pass_child_runs_claude_and_codex_on_their_own_homes(self):
+        # Critic soft 1: xpy_model starts the model CLIs; Claude runs with HOME=NOGROK_HOME and Codex reads CODEX_HOME
+        self.script("nogrok_engine_plan.py", R9_CHILD)
+        homes = {"NOGROK_HOME": os.path.join(self.box.tmp, "nogrok-home"), "CODEX_HOME": os.path.join(self.box.tmp, "codex-home"),
+                 "NOGROK_CODEX_LANE": "on", "CC_ASK_CLAUDE_BIN": "/opt/claude/bin/claude", "CX_ASK_CODEX_BIN": "/opt/codex/bin/codex"}
+        r = self.run_named("plan", "pass", dict(homes, FAKE_CHILD_LOG=self.child_log, MYTHOS_WRITE_TOKEN="w-SENTINEL-9"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = [json.loads(l) for l in open(self.child_log).read().splitlines()]
+        self.assertEqual([x["script"] for x in rows], ["nogrok_engine_plan.py"])
+        env = rows[0]["env"]
+        self.assertEqual({k: env.get(k) for k in homes}, homes)
+        self.assertNotEqual(env["HOME"], homes["NOGROK_HOME"])  # the child's own HOME stays the clean one
+
+    def test_a_variable_the_step_does_not_set_is_not_invented(self):
+        self.script("nogrok_engine_proof.py", R9_CHILD)
+        r = self.run_named("act", "proof", dict(FAKE_CHILD_LOG=self.child_log, MYTHOS_WRITE_TOKEN="w-SENTINEL-9"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        env = json.loads(open(self.child_log).read().splitlines()[0])["env"]
+        for name in ("NOGROK_HOME", "CODEX_HOME", "NOGROK_CODEX_LANE"):
+            self.assertNotIn(name, env)
+
+
 if __name__ == "__main__":
     unittest.main()
