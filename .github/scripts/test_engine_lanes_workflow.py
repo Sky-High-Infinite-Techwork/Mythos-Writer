@@ -3432,6 +3432,127 @@ class R5NoMaskedSubstitution(PersistFixture):
                     self.assertIsNone(bad.search(line), (name, st.get("name"), line))
 
 
+class R5KeepOut(unittest.TestCase):
+    """The pass keep-out budget: left is (JOB_T0 + N*60 - now)/60 from the checked now, and a too-small left skips."""
+
+    # (job, step key, N minutes to the TERM deadline, skip if left < thresh, cap or None)
+    CASES = (("gate", "pass", 335, 20, 330), ("plan", "pass", 55, 10, None), ("fix", "round", 125, 30, 120))
+
+    def block(self, job, key, n, thresh):
+        """The keep-out shell around the left= line, taken from the step as written in lanes.yml."""
+        run = step(LANES_DOC, job, key)["run"]
+        formula = f"left=$(( (JOB_T0 + {n} * 60 - now) / 60 ))"
+        start = run.index('if ! now="$(date +%s)"')
+        i = run.index(f'if [ "$left" -lt {thresh} ]; then', start)
+        end = run.index("\nfi\n", i) + len("\nfi\n")
+        block = run[start:end]
+        self.assertIn(formula, block, (job, block))
+        self.assertEqual(block.count("left=$"), 1, (job, block))
+        return block
+
+    def run_block(self, block, job_t0, now):
+        d = tempfile.mkdtemp(prefix="keepout-")
+        try:
+            date = os.path.join(d, "date")
+            with open(date, "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = '+%s' ] || exit 1\nprintf '%s\\n' \"$FAKE_NOW\"\n")
+            os.chmod(date, 0o755)
+            out = os.path.join(d, "gh-output")
+            open(out, "w").close()
+            script = os.path.join(d, "keepout.sh")
+            with open(script, "w") as f:
+                f.write("set -euo pipefail\n")
+                f.write(block)
+                f.write('echo "F20_DECISION=start"\necho "F20_LEFT=$left"\n')
+            env = dict(os.environ)
+            env.update({"PATH": d + os.pathsep + env.get("PATH", "/usr/bin:/bin"),
+                        "JOB_T0": str(job_t0), "FAKE_NOW": str(now), "GITHUB_OUTPUT": out, "LANG": "C.UTF-8"})
+            r = subprocess.run(["bash", "--noprofile", "--norc", script], env=env, capture_output=True, text=True,
+                               timeout=10)
+            got = {}
+            for line in open(out).read().splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    got[k] = v
+            return r, got
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_left_and_the_keep_out_decision_use_the_checked_now(self):
+        t0 = 1_700_000_000
+        for job, key, n, thresh, cap in self.CASES:
+            with self.subTest(job=job):
+                block = self.block(job, key, n, thresh)
+                # job start: left is N, then capped (gate/fix) so the timeout stays under the job cap
+                start_left = cap if cap is not None else n
+                cases = (
+                    ("at-threshold", n - thresh, thresh, True),
+                    ("just-inside", n - (thresh - 1), thresh - 1, False),
+                    ("no-time-left", n, 0, False),
+                    ("job-start", 0, start_left, True),
+                )
+                for label, elapsed, want_left, starts in cases:
+                    with self.subTest(job=job, case=label):
+                        r, out = self.run_block(block, t0, t0 + elapsed * 60)
+                        self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                        if starts:
+                            self.assertIn("F20_DECISION=start", r.stdout, (label, r.stdout))
+                            self.assertIn(f"F20_LEFT={want_left}", r.stdout)
+                            self.assertNotIn("rc", out)
+                            self.assertNotIn("::warning", r.stdout)
+                        else:
+                            self.assertNotIn("F20_DECISION=start", r.stdout, (label, r.stdout))
+                            self.assertIn(f"only {want_left} min of job time left", r.stdout)
+                            self.assertIn("::warning title=No ", r.stdout)
+                            self.assertEqual(out.get("rc"), "0")
+
+    def test_no_date_substitution_inside_arithmetic_expansion(self):
+        # the class-2 clock fix: now is read and checked on its own line. A $(date) or `date` inside $(( ))
+        # undoes that (the echo-only pin does not see it).
+        bad = re.compile(r"\$\(\s*date\b|`\s*date\b")
+        for label, text in (("lanes", LANES_TEXT), ("keyless", KEYLESS_TEXT)):
+            for span in arith_expansions(text):
+                self.assertIsNone(bad.search(span), (label, span))
+
+
+def arith_expansions(text):
+    """Each $(( ... )) span in text, including an inner $(...) or backtick."""
+    i, n = 0, len(text)
+    while True:
+        j = text.find("$((", i)
+        if j < 0:
+            return
+        k, depth = j + 3, 0
+        while k < n:
+            if text.startswith("$(", k):
+                k += 2
+                d = 1
+                while k < n and d:
+                    if text[k] == "(":
+                        d += 1
+                    elif text[k] == ")":
+                        d -= 1
+                    k += 1
+                continue
+            if text[k] == "`":
+                k += 1
+                while k < n and text[k] != "`":
+                    k += 1
+                k = min(k + 1, n)
+                continue
+            if text.startswith("))", k) and depth == 0:
+                yield text[j:k + 2]
+                i = k + 2
+                break
+            if text[k] == "(":
+                depth += 1
+            elif text[k] == ")":
+                depth -= 1
+            k += 1
+        else:
+            i = j + 3
+
+
 class R5EnginePin(unittest.TestCase):
     """Codex Shield 1: secret-bearing jobs run Engine code from one reviewed immutable commit."""
 
