@@ -15,6 +15,9 @@ name: mythos-engine-lanes
 # chained run is queued only when MYTHOS_ENGINE_CHAIN is "on" (Engine #184 switches, exact "on", default off).
 # A missing control token or an unreadable Engine variable fails admit (red), never a green no-op.
 # Rollback: set MYTHOS_LANES_HOST to engine. Engine jobs then run again; this workflow's admit exits green.
+# R6 (Codex Critic C2): a run admitted before the switch drains without writing. Every pass, engine-state push,
+# publish, PROOF, arm and fix push reads MYTHOS_LANES_HOST again right before it starts (HOSTCHECK) and writes
+# nothing unless it is still exactly writer (a switched host is a green skip; a failed read is red).
 # Runs may overlap: there is no workflow-level concurrency group (a 350-min gate must never queue the next tick
 # or a fix). Per-job groups (tick, gate, plan, act, fix) keep each stage one at a time, and the tick's in-flight
 # check (this file's own runs) skips a stage another run still holds. gate, plan and fix start only on a positive
@@ -22,7 +25,15 @@ name: mythos-engine-lanes
 # keeps fix closed this run (fail-closed; Engine's fix used to run then). The gate is never in the tick, so a long
 # gate still never blocks a fix.
 # A one-PR run (dispatch input pr) touches only that PR: the flow step, gate, PROOF, arm and fix get --pr; publish
-# (no PR filter in Engine), plan (issues, not PRs) and chain (would queue an unscoped run) do not run (R2 must-fix 2).
+# (no PR filter in Engine), plan (issues, not PRs) and chain (would queue an unscoped run) do not run (R2 must-fix 2),
+# and neither does the tick's repo-wide plan scan (R6, Codex Critic C4).
+# A dry run writes and posts nothing anywhere: no engine-state, no check run, and no private log push either (its
+# full output stays on the runner; R6, Codex Shield S3).
+# R6 (Codex Shield S1): the lanes secrets reach only main. The lanes environment's deployment-branch policy is one
+# custom branch rule, main; admit (and keyless) read it back every run and stop red on any other policy (ENVPOLICY),
+# so a loosened policy is loud. That policy, not this file, is what keeps a dispatch on another ref away from them.
+# R6 (Codex Shield S2): every git and gh that holds a token runs /usr/bin/git or /usr/bin/gh in a scrubbed env with
+# no system or global git config and a fresh HOME (CLEANTOOLS), so an earlier step's PATH, env or config is not used.
 
 on:
   schedule:
@@ -31,7 +42,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "pass | dry-run (scan + risk, nothing written or posted) | selftest (prove the runner, no gate)"
+        description: "pass | dry-run (scan + risk, nothing written or posted, private logs included) | selftest (prove the runner, no gate)"
         type: choice
         options: [pass, dry-run, selftest]
         default: dry-run
@@ -108,6 +119,43 @@ jobs:
           esac
           if [ -z "${CONTROL:-}" ]; then
             echo "::error title=Lanes admit::MYTHOS_CONTROL_READ_TOKEN is not set on the lanes environment; nothing runs until it is"
+            exit 1
+          fi
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # ENVPOLICY-BEGIN (R6, Codex Shield S1: the same text in lanes admit and keyless tests). GitHub hands the lanes
+          # secrets only to a job whose ref passes the lanes environment's deployment-branch policy. It must be exactly one
+          # custom branch rule, main (not protected-branches mode, no pattern, no tag rule): then a dispatch on any other ref,
+          # whose own copy of this file could drop every check, never gets a lanes secret. Read back on every run (a public
+          # read; the token only lifts the rate limit); any other policy, or a failed read, is red.
+          lanes_env_main_only() {
+            local got
+            [ -n "${1:-}" ] || return 1  # no token: refused, never an anonymous read
+            got="$(GH_TOKEN="$1" gh api "repos/Sky-High-Infinite-Techwork/Mythos-Writer/environments/lanes" \
+              --jq '[.name, (.deployment_branch_policy.protected_branches | tostring), (.deployment_branch_policy.custom_branch_policies | tostring)] | join(" ")' \
+              2>/dev/null)" || return 1
+            [ "$got" = "lanes false true" ] || return 1
+            got="$(GH_TOKEN="$1" gh api "repos/Sky-High-Infinite-Techwork/Mythos-Writer/environments/lanes/deployment-branch-policies?per_page=100" \
+              --jq '[(.total_count | tostring), (.branch_policies | length | tostring), (.branch_policies[] | "\(.type):\(.name)")] | join(" ")' \
+              2>/dev/null)" || return 1
+            [ "$got" = "1 1 branch:main" ]
+          }
+          # ENVPOLICY-END
+          if ! lanes_env_main_only "$CONTROL"; then
+            echo "::error title=Lanes admit::the lanes environment is not limited to main (one custom branch rule, main), or cannot be read; nothing runs"
             exit 1
           fi
           # One read of Engine's Actions variables (names and values; these are not secrets). A failed read (expired
@@ -375,12 +423,20 @@ jobs:
       # that need a plan step or a packet note (scripts/nogrok_engine_plan.py scan). No work, or no token = no plan job.
       - name: Plan scan (ready-to-plan issues; read only)
         id: plan
-        if: (steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true') || steps.mode.outputs.mode == 'dry-run'
+        if: >-
+          ((steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true') || steps.mode.outputs.mode == 'dry-run') &&
+          steps.mode.outputs.pr == ''
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           HAS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN != '' }}
+          PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # R6 (Codex Critic C4): the scan reads every ready-to-plan issue (repo-wide) and the plan job never runs for
+          # one PR, so a one-PR run never scans (the if says the same): it cannot spend the tick's budget.
+          if [ -n "${PR:-}" ]; then
+            echo "plan scan: one-PR run, not scanned"; echo "plan=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           rc=0
           "$PY" code/scripts/nogrok_engine_plan.py scan >"$LANES_LOG/plan-scan.log" 2>&1 || rc=$?
           k="$(sed -n 's/^work=\([0-9][0-9]*\)$/\1/p' "$LANES_LOG/plan-scan.log" | tail -n 1)"
@@ -432,8 +488,42 @@ jobs:
         if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true' && steps.mode.outputs.pr == ''
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          still_writer || exit 0
           rc=0; "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
           echo "publish: exit $rc"; exit "$rc"
 
@@ -499,6 +589,21 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           if [ "$MODE" != pass ]; then
             echo "in flight elsewhere: not checked (mode $MODE writes no state)"
             { echo "gate=false"; echo "plan=false"; echo "fix=false"; } >> "$GITHUB_OUTPUT"
@@ -571,6 +676,7 @@ jobs:
           PRODUCER: tick
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
@@ -583,6 +689,38 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -640,6 +778,9 @@ jobs:
             pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: the lanes host switched; nothing pushed"; exit 0
+            fi
             if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
@@ -669,6 +810,7 @@ jobs:
         if: always()
         env:
           JOB: tick
+          LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -709,10 +851,30 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
           if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -746,15 +908,45 @@ jobs:
                || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
               echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
             fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
               rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
             fi
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
@@ -821,6 +1013,21 @@ jobs:
             fi
             rgit add -- "$dest"
             if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
@@ -1030,8 +1237,42 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ needs.tick.outputs.pr }}
           MODE: ${{ needs.tick.outputs.mode }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          if ! still_writer; then echo "rc=0" >> "$GITHUB_OUTPUT"; exit 0; fi
           # R5 (Codex Critic 2): the state base is read on its own line and checked (never inside echo, where a failed
           # rev-parse is masked and an empty base silently skips WAKE and pack). No base = nothing runs this pass.
           if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
@@ -1088,6 +1329,7 @@ jobs:
           PRODUCER: gate
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
@@ -1100,6 +1342,38 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -1157,6 +1431,9 @@ jobs:
             pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: the lanes host switched; nothing pushed"; exit 0
+            fi
             if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
@@ -1186,6 +1463,7 @@ jobs:
         if: always()
         env:
           JOB: gate
+          LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -1226,10 +1504,30 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
           if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -1263,15 +1561,45 @@ jobs:
                || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
               echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
             fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
               rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
             fi
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
@@ -1338,6 +1666,21 @@ jobs:
             fi
             rgit add -- "$dest"
             if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
@@ -1490,8 +1833,42 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          if ! still_writer; then echo "rc=0" >> "$GITHUB_OUTPUT"; exit 0; fi
           # R5 (Codex Critic 2): the state base is read on its own line and checked (never inside echo, where a failed
           # rev-parse is masked and an empty base silently skips WAKE and pack). No base = nothing runs this pass.
           if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
@@ -1549,6 +1926,7 @@ jobs:
           PRODUCER: plan
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
@@ -1561,6 +1939,38 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -1618,6 +2028,9 @@ jobs:
             pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: the lanes host switched; nothing pushed"; exit 0
+            fi
             if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
@@ -1647,6 +2060,7 @@ jobs:
         if: always()
         env:
           JOB: plan
+          LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -1687,10 +2101,30 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
           if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -1724,15 +2158,45 @@ jobs:
                || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
               echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
             fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
               rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
             fi
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
@@ -1799,6 +2263,21 @@ jobs:
             fi
             rgit add -- "$dest"
             if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
@@ -1884,8 +2363,42 @@ jobs:
       - name: Publish mythos/final-gate
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          still_writer || exit 0
           rc=0; "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
           echo "publish: exit $rc"; exit "$rc"
 
@@ -1905,6 +2418,7 @@ jobs:
         if: always()
         env:
           JOB: publish
+          LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -1945,10 +2459,30 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
           if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -1982,15 +2516,45 @@ jobs:
                || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
               echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
             fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
               rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
             fi
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
@@ -2057,6 +2621,21 @@ jobs:
             fi
             rgit add -- "$dest"
             if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
@@ -2145,8 +2724,42 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
           PR: ${{ needs.tick.outputs.pr }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          still_writer || exit 0
           rc=0; "$PY" -u code/scripts/nogrok_engine_proof.py --post ${PR:+--pr "$PR"} >>"$LANES_LOG/proof.log" 2>&1 || rc=$?
           echo "proof: exit $rc"; exit "$rc"
 
@@ -2156,8 +2769,42 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
           PR: ${{ needs.tick.outputs.pr }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          still_writer || exit 0
           rc=0; "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
           echo "arm: exit $rc"; exit "$rc"
 
@@ -2166,6 +2813,7 @@ jobs:
         if: always()
         env:
           JOB: act
+          LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -2206,10 +2854,30 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
           if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -2243,15 +2911,45 @@ jobs:
                || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
               echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
             fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
               rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
             fi
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
@@ -2318,6 +3016,21 @@ jobs:
             fi
             rgit add -- "$dest"
             if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
@@ -2491,8 +3204,42 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ needs.tick.outputs.pr }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          if ! still_writer; then echo "rc=0" >> "$GITHUB_OUTPUT"; exit 0; fi
           # R5 (Codex Critic 2): the state base is read on its own line and checked (never inside echo, where a failed
           # rev-parse is masked and an empty base silently skips WAKE and pack). No base = nothing runs this pass.
           if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
@@ -2519,14 +3266,54 @@ jobs:
 
       - name: Push the staged round (no model; scripts/nogrok_autofix.py --push)
         id: push
-        if: steps.round.outcome == 'success'
+        if: steps.round.outcome == 'success' && steps.round.outputs.rc == '0'
         timeout-minutes: 15
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
+          ROUND_RC: ${{ steps.round.outputs.rc }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # R6 (Codex Critic C1): only a round that exited 0 is pushed. A failed or timed-out round can still leave a
+          # round.json behind; that stage is never pushed live (Round result then fails the job). The if says the same.
+          if [ "${ROUND_RC:-}" != 0 ]; then
+            echo "::error title=Fix push::the fix round exited ${ROUND_RC:-with no code}; its staged round was not pushed"; exit 1
+          fi
           if [ ! -f "$RUNNER_TEMP/fix-stage/round.json" ]; then echo "no staged round: nothing to push"; exit 0; fi
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          still_writer || exit 0
           rc=0; "$PY" -u code/scripts/nogrok_autofix.py --push "$RUNNER_TEMP/fix-stage" >>"$LANES_LOG/fix-push.log" 2>&1 || rc=$?
           echo "fix push: exit $rc"; exit "$rc"
 
@@ -2570,6 +3357,7 @@ jobs:
           PRODUCER: fix
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
@@ -2582,6 +3370,38 @@ jobs:
           # one-command credential helper, never from disk, a remote URL or argv. Re-applied onto the newest
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -2639,6 +3459,9 @@ jobs:
             pgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "$msg" >>"$log" 2>&1 || { echo "persist: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "pushed=false" >> "$GITHUB_OUTPUT"; echo "persist: the lanes host switched; nothing pushed"; exit 0
+            fi
             if sgit push -q data "HEAD:refs/heads/$STATE_BRANCH" >>"$log" 2>&1; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
             fi
@@ -2668,6 +3491,7 @@ jobs:
         if: always()
         env:
           JOB: fix
+          LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -2708,10 +3532,30 @@ jobs:
                 echo "${line}details are in the private log" ;;
             esac
           done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
           if [ -z "$data_token" ]; then
             echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
           fi
           export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -2745,15 +3589,45 @@ jobs:
                || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
               echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
             fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
             r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
             if [ "$r" -eq 0 ]; then
-              if ! { lgit fetch -q --depth 1 origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
+              if ! { lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" && rgit reset -q --hard FETCH_HEAD; } >/dev/null 2>&1; then
                 echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
               fi
             elif [ "$r" -eq 2 ]; then
               rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
             else
               echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
             fi
             # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
             # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
@@ -2820,6 +3694,21 @@ jobs:
             fi
             rgit add -- "$dest"
             if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
@@ -2867,7 +3756,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: gh workflow run mythos-engine-lanes.yml --repo "$REPO" --ref main -f mode=pass -f chained=true
+        run: |
+          set -euo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          gh workflow run mythos-engine-lanes.yml --repo "$REPO" --ref main -f mode=pass -f chained=true
 
       - name: Public result (pass/fail only)
         if: always()

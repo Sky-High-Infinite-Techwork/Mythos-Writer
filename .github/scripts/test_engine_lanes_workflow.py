@@ -5,6 +5,9 @@ PyYAML is required: without it this file fails (exit 2), it never skips.
 Behaviour tests run the workflows' own step scripts under bash with a stub `gh`, fake engine scripts and local git
 remotes (a `git` on PATH that adds url.insteadOf on the command line for every git call except a get-url query, so
 the workflows' own rewrite checks still see clean config), so nothing here reaches the network or needs a token.
+R6: the workflows run git and gh as /usr/bin/git and /usr/bin/gh under `env -i` (CLEANTOOLS). Box.bash points those
+two fixed paths at the box's own shims (sys/git: the local-remote map; sys/gh: the stub, which reads its fixture
+from a file because env -i drops every FAKE_* variable). Nothing else in a step's text is rewritten.
 """
 from __future__ import annotations
 
@@ -655,10 +658,38 @@ def between(text, begin, end):
     return text[i:j + len(end)]
 
 
+SHARED_BLOCKS = ("CLEANTOOLS", "HOSTCHECK", "ENVPOLICY")  # R6: shared step text, each pinned identical everywhere
+
+
+def without_blocks(run, tags=SHARED_BLOCKS):
+    """run with every R6 shared block (BEGIN..END lines) cut out."""
+    for tag in tags:
+        run = re.sub(rf"[ \t]*# {tag}-BEGIN.*?# {tag}-END[^\n]*\n?", "", run, flags=re.S)
+    return run
+
+
+def clean_block(run, tag="CLEANTOOLS"):
+    """The one shared block of a step's run text, dedented ('' if absent)."""
+    m = re.search(rf"[ \t]*# {tag}-BEGIN.*?# {tag}-END[^\n]*\n", run, re.S)
+    return textwrap.dedent(m.group(0)) if m else ""
+
+
+CLEAN_BLOCK = clean_block(LANES_DOC["jobs"]["admit"]["steps"][0]["run"])  # R6: the one CLEANTOOLS text
+
+
 # ---------------------------------------------------------------- sandbox for behaviour tests
 GH_STUB = r'''#!/usr/bin/env python3
-import os, sys
+import json, os, sys
 args = sys.argv[1:]
+# R6: the steps run gh under env -i, so the fixture (FAKE_*) comes from the box's file; the real env wins if set.
+FIX = "@FAKE_ENV_FILE@"
+real_env = dict(os.environ)
+env = dict(json.load(open(FIX))) if os.path.exists(FIX) else {}
+env.update(real_env)
+os.environ.update(env)
+if os.path.exists("@REC_ON@"):
+    with open("@REC@", "a") as f:
+        f.write(json.dumps({"tool": "gh", "argv": args, "env": real_env}) + "\n")
 with open(os.environ["FAKE_GH_LOG"], "a") as f:
     f.write(" ".join(args) + "\n")
 url = next((a for a in args if a.startswith("repos/")), "")
@@ -667,6 +698,22 @@ def out(key):
     if rc:
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(rc)
     sys.stdout.write(os.environ.get(key, ""))
+def jq_on(body):
+    jq = next((args[i+1] for i, a in enumerate(args) if a == "--jq" and i+1 < len(args)), "")
+    import subprocess
+    p = subprocess.run(["/usr/bin/jq", "-r", jq], input=body, text=True, capture_output=True)
+    sys.stdout.write(p.stdout); sys.stderr.write(p.stderr); sys.exit(p.returncode)
+if args[:2] == ["workflow", "run"]:
+    sys.exit(int(os.environ.get("FAKE_GH_WFRUN_RC", "0")))
+if "/environments/" in url:
+    # R6 (S1): the lanes environment and its deployment-branch policies, as GitHub returns them (fixture JSON)
+    if int(os.environ.get("FAKE_GH_ENV_RC", "0")):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    if url.split("?")[0].endswith("/deployment-branch-policies"):
+        jq_on(os.environ.get("FAKE_GH_ENVPOL_JSON",
+                             '{"total_count": 1, "branch_policies": [{"id": 1, "name": "main", "type": "branch"}]}'))
+    jq_on(os.environ.get("FAKE_GH_ENV_JSON", '{"name": "lanes", "deployment_branch_policy": '
+                         '{"protected_branches": false, "custom_branch_policies": true}}'))
 if "/actions/variables" in url:
     if int(os.environ.get("FAKE_GH_VARS_RC", "0")):
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
@@ -798,14 +845,39 @@ class Box:
         self.netgit = os.path.join(self.netbin, "git")
         with open(self.netgit, "w") as f:
             f.write(f'#!/bin/bash\nreal={shutil.which("git")}\nfor a in "$@"; do\n'
-                    '  case "$a" in get-url|--get-url) exec "$real" "$@" ;; esac\ndone\nargs=()\n'
+                    '  case "$a" in get-url|--get-url) exec "$real" "$@" ;; esac\ndone\n'
+                    'args=(-c protocol.file.allow=always -c init.defaultBranch=main)\n'
                     f'while IFS=$\'\\t\' read -r u b; do args+=(-c "url.file://$b.insteadOf=$u"); done < {self.remotes}\n'
                     'exec "$real" "${args[@]}" "$@"\n')
         os.chmod(self.netgit, 0o755)
+        self.fake_env = os.path.join(self.root, "fake-env.json")
+        self.rec, self.rec_on = os.path.join(self.root, "tool-env.rec"), os.path.join(self.root, "tool-env.on")
+        stub = (GH_STUB.replace("/usr/bin/env python3", sys.executable, 1).replace("@FAKE_ENV_FILE@", self.fake_env)
+                .replace("@REC_ON@", self.rec_on).replace("@REC@", self.rec))
         gh = os.path.join(self.bin, "gh")
         with open(gh, "w") as f:
-            f.write(GH_STUB.replace("/usr/bin/env python3", sys.executable, 1))
+            f.write(stub)
         os.chmod(gh, 0o755)
+        # R6: what the steps' /usr/bin/git and /usr/bin/gh run here (Box.bash maps the two fixed paths, nothing else).
+        # leak-global / leak-system model git config the step cannot scrub (sys/git exports it after env -i):
+        # leak-system stands in for /etc/gitconfig (GIT_CONFIG_NOSYSTEM hides it), leak-global for any config git
+        # still reads (the step's own -c values must still win over it).
+        self.sys = os.path.join(self.root, "sys")
+        os.makedirs(self.sys)
+        self.sysgh, self.sysgit = os.path.join(self.sys, "gh"), os.path.join(self.sys, "git")
+        self.leak_global, self.leak_system = os.path.join(self.root, "leak-global"), os.path.join(self.root, "leak-system")
+        with open(self.sysgh, "w") as f:
+            f.write(stub)
+        self.sysgit_text = (f'#!/bin/bash\nif [ -e {self.rec_on} ]; then {{ printf "== git"; printf " %q" "$@"; echo; '
+                            f'/usr/bin/env; echo "== end"; }} >> {self.rec}; fi\n'
+                            f'[ -s {self.leak_global} ] && export GIT_CONFIG_GLOBAL={self.leak_global}\n'
+                            f'[ -s {self.leak_system} ] && export GIT_CONFIG_SYSTEM={self.leak_system}\n'
+                            f'[ -x {self.bin}/git ] && exec {self.bin}/git "$@"\n'  # a test's own spy (it execs netgit)
+                            f'exec {self.netgit} "$@"\n')
+        with open(self.sysgit, "w") as f:
+            f.write(self.sysgit_text)
+        for p in (self.sysgh, self.sysgit):
+            os.chmod(p, 0o755)
         self.sleeps = os.path.join(self.root, "sleep-log")
         with open(os.path.join(self.bin, "sleep"), "w") as f:  # backoff is recorded, never waited
             f.write(f'#!/bin/sh\necho "$1" >> {self.sleeps}\n')
@@ -843,9 +915,11 @@ class Box:
                               check=check)
 
     def remote(self, name, repo):
-        """A bare repo standing in for https://github.com/<repo>.git (the netgit map, no network)."""
+        """A bare repo standing in for https://github.com/<repo>.git (the netgit map, no network). It serves
+        partial fetches (--filter), as GitHub does."""
         bare = os.path.join(self.root, name + ".git")
         subprocess.run(["git", "init", "-q", "--bare", bare], check=True, env=self.env({}))
+        subprocess.run(["git", "--git-dir", bare, "config", "uploadpack.allowFilter", "true"], check=True, env=self.env({}))
         with open(self.remotes, "a") as f:
             f.write(f"https://github.com/{repo}.git\t{bare}\n")
         return bare
@@ -857,17 +931,44 @@ class Box:
             "GITHUB_OUTPUT": self.out, "GITHUB_ENV": self.envf, "RUNNER_TEMP": self.tmp, "LANES_LOG": self.log,
             "FAKE_GH_LOG": self.ghlog, "FAKE_WF_DIR": WF, "PY": sys.executable, "LANG": "C.UTF-8",
             "GITHUB_WORKSPACE": self.root, "DATA_REPO": OPS,
+            # R6 (C2): every write step re-reads MYTHOS_LANES_HOST with the control token; by default it is writer
+            "CONTROL": "ctl-token", "FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]]),
         }
         e.update(extra)
         return e
+
+    SYS_TOOL = re.compile(r"/usr/bin/(git|gh)\b")
 
     def bash(self, script, extra=None, cwd=None, flags=("-e",)):
         self.assert_no_expr(script)
         path = os.path.join(self.root, "step.sh")
         with open(path, "w") as f:
-            f.write(script)
+            f.write(self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), script))
+        env = self.env(extra or {})
+        with open(self.fake_env, "w") as f:
+            json.dump({k: v for k, v in env.items() if k.startswith("FAKE_")}, f)
         return subprocess.run(["bash", "--noprofile", "--norc", *flags, path], cwd=cwd or self.root,
-                              env=self.env(extra or {}), capture_output=True, text=True, timeout=120)
+                              env=env, capture_output=True, text=True, timeout=120)
+
+    def tool_calls(self):
+        """(tool, argv text, env) for every git and gh call a step made since the last read (record on first)."""
+        if not os.path.exists(self.rec):
+            return []
+        calls, cur = [], None
+        for line in open(self.rec, errors="replace").read().splitlines():
+            if line.startswith("{"):
+                d = json.loads(line)
+                calls.append(("gh", " ".join(d["argv"]), d["env"]))
+            elif line.startswith("== git"):
+                cur = ("git", line[len("== git"):].strip(), {})
+            elif line == "== end" and cur:
+                calls.append(cur)
+                cur = None
+            elif cur is not None and "=" in line:
+                k, v = line.split("=", 1)
+                cur[2][k] = v
+        os.remove(self.rec)
+        return calls
 
     def run_step(self, st, extra=None, job_env=None):
         env = dict(job_env or {})
@@ -1021,7 +1122,7 @@ class CheckoutsAndTokens(unittest.TestCase):
                         self.assertEqual(k, "DATA_TOKEN")
                         if (name, st.get("id")) == ("admit", "gate"):
                             # R2 must-fix 3: admit reads the data repo back with it, one gh call, no git, no script
-                            run = between(st["run"], "# ADMIT-BEGIN", "# ADMIT-END")
+                            run = without_blocks(between(st["run"], "# ADMIT-BEGIN", "# ADMIT-END"))
                             self.assertEqual(run.count('"$DATA_TOKEN"'), 1, run)  # the value goes to one gh read only
                             self.assertIn('GH_TOKEN="$DATA_TOKEN" gh api "repos/$DATA_REPO_VAR"', run)
                             self.assertNotIn("nogrok_", run)
@@ -1794,7 +1895,8 @@ def simulate(job, fail_at=None, cancel_after=None):
             ctx[f"steps.{st['id']}.outcome"] = "failure" if bad else "success"
             if not bad:
                 for name in written_outputs(st):
-                    ctx.setdefault(f"steps.{st['id']}.outputs.{name}", "true")
+                    # R6 (C1): rc is an exit code; the worst case for the write steps after it is a clean 0
+                    ctx.setdefault(f"steps.{st['id']}.outputs.{name}", "0" if name == "rc" else "true")
         failed = failed or bad
         cancelled = cancelled or (cancel_after is not None and cancel_after in run)
     return ran
@@ -2785,7 +2887,7 @@ class RedactionBehaviour(Sandboxed):
     def check(self, job, key, extra=None, doc=LANES_DOC, rc=0, stdout_logged=True):
         env = {"MYTHOS_DATA_ROOT": os.path.join(self.box.root, "state"), "JOB_T0": str(int(time.time())),
                "MODE": "pass", "PR": "", "HAS_WRITE_TOKEN": "true", "FIX_ON": "on", "BASE": "HEAD",
-               "GATE_APP_ID": "1", "INSTALLATION_ID": "2"}
+               "GATE_APP_ID": "1", "INSTALLATION_ID": "2", "ROUND_RC": "0"}
         env.update(extra or {})
         open(self.box.out, "w").close()
         r = self.box.run_step(step(doc, job, key), env, doc["jobs"][job].get("env"))
@@ -2900,9 +3002,8 @@ if _log:
 """
 
 
-class FailClosedBehaviour(Sandboxed):
-    """Probe must-fix 1-4 and Critic/Shield must-fix 1, 2, 4: each fail-closed line has a behaviour test that goes red
-    when the line is deleted (tools/mutants: writer1958-r2 proof)."""
+class FailClosedFixture(Sandboxed):
+    """FailClosedBehaviour's sandbox: a state repo, fake $PY, argv-logging scripts, run_named (no tests here)."""
 
     def setUp(self):
         super().setUp()
@@ -2925,7 +3026,7 @@ class FailClosedBehaviour(Sandboxed):
     def run_named(self, job, key, extra=None):
         env = {"MYTHOS_DATA_ROOT": os.path.join(self.box.root, "state"), "JOB_T0": str(int(time.time())),
                "MODE": "pass", "PR": "", "FIX_ON": "on", "FAKE_ARGV_LOG": self.argv_log,
-               "GATE_APP_ID": "1", "INSTALLATION_ID": "2"}
+               "GATE_APP_ID": "1", "INSTALLATION_ID": "2", "ROUND_RC": "0"}
         env.update(extra or {})
         open(self.box.out, "w").close()
         return self.box.run_step(step(LANES_DOC, job, key), env, LANES_DOC["jobs"][job].get("env"))
@@ -2937,6 +3038,12 @@ class FailClosedBehaviour(Sandboxed):
             got = [json.loads(l) for l in f.read().splitlines()]
         os.remove(self.argv_log)
         return got
+
+
+
+class FailClosedBehaviour(FailClosedFixture):
+    """Probe must-fix 1-4 and Critic/Shield must-fix 1, 2, 4: each fail-closed line has a behaviour test that goes red
+    when the line is deleted (tools/mutants: writer1958-r2 proof)."""
 
     # ---- must-fix 1: preflight / selftest subshells
     def preflight(self, job, key, **fake):
@@ -3107,6 +3214,12 @@ class FailClosedBehaviour(Sandboxed):
         self.assertFalse(step_runs(st, ctx))
         for job in ("gate", "act", "fix"):  # these scope themselves (--pr) and still run
             self.assertNotIn("outputs.pr ==", cond(LANES_DOC["jobs"][job]), job)
+        # R6 (Codex Critic C4): the tick's repo-wide plan scan is off for one PR too (R6OnePrPlanScan runs the script)
+        st = step(LANES_DOC, "tick", "plan")
+        ctx = base_ctx()
+        self.assertTrue(step_runs(st, ctx))
+        ctx["steps.mode.outputs.pr"] = "1958"
+        self.assertFalse(step_runs(st, ctx))
 
     def test_the_fix_job_needs_a_positive_scan(self):
         # HARD-3 / f4: dropping needs.tick.outputs.fix == 'true' from the fix job `if` must go red
@@ -3292,7 +3405,8 @@ class TokenAndLogCopy(PersistFixture):
                 first = run.index('data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN')
                 for m in re.finditer(r"python3|\$PY\b", run):
                     self.assertGreater(m.start(), first, (name, st["id"]))
-                rest = "\n".join(l for l in run[first:].splitlines() if not l.lstrip().startswith("#"))
+                self.assertEqual(clean_block(run), CLEAN_BLOCK, (name, st["id"]))
+                rest = "\n".join(l for l in without_blocks(run[first:]).splitlines() if not l.lstrip().startswith("#"))
                 # after the unset, $DATA_TOKEN expands only inside the credential helper's own shell
                 self.assertEqual(rest.count("$DATA_TOKEN"), rest.count('echo "password=$DATA_TOKEN"'), (name, st["id"]))
                 self.assertIn('GH_TOKEN="$data_token" gh api', rest)
@@ -3509,10 +3623,10 @@ class R5KeepOut(unittest.TestCase):
     def test_no_date_substitution_inside_arithmetic_expansion(self):
         # the class-2 clock fix: now is read and checked on its own line. A $(date) or `date` inside $(( ))
         # undoes that (the echo-only pin does not see it).
-        bad = re.compile(r"\$\(\s*date\b|`\s*date\b")
+        # R6 (Probe soft): CLOCK_IN_ARITH also sees TZ=.. date, /bin/date, command/env date, $EPOCHSECONDS, %()T
         for label, text in (("lanes", LANES_TEXT), ("keyless", KEYLESS_TEXT)):
             for span in arith_expansions(text):
-                self.assertIsNone(bad.search(span), (label, span))
+                self.assertIsNone(CLOCK_IN_ARITH.search(span), (label, span))
 
 
 def arith_expansions(text):
@@ -3612,7 +3726,10 @@ class R5IsolatedGit(PersistFixture):
                               env=self.box.env({})).stdout
 
     def global_config(self, text):
-        with open(self.box.gitconfig, "a") as f:
+        # R6 (S2): the steps never read global config any more (GIT_CONFIG_GLOBAL=/dev/null, a fresh HOME). These tests
+        # plant the config in leak_global instead: config git still reads (sys/git exports it), so the steps' own
+        # rewrite checks and -c hooksPath / fsmonitor are still what stops it. R6CleanTools covers the real global file.
+        with open(self.box.leak_global, "a") as f:
             f.write(text)
 
     def persist_after(self, job, between_fn):
@@ -3660,11 +3777,11 @@ class R5IsolatedGit(PersistFixture):
         for kind in ("insteadOf", "pushInsteadOf"):
             for job in STATE_JOBS:
                 with self.subTest(kind=kind, job=job):
-                    saved = open(self.box.gitconfig).read()
+                    saved = ""
                     self.global_config(f'[url "file://{self.evil}"]\n\t{kind} = https://github.com/{OPS}.git\n')
                     self.write(job, name=f"rw-{kind}.json")
                     r, out = self.pack_and_persist(job)
-                    with open(self.box.gitconfig, "w") as f:
+                    with open(self.box.leak_global, "w") as f:
                         f.write(saved)
                     self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                     self.assertIn("::error title=Persist::git config rewrites the data repo URL; nothing was pushed",
@@ -3677,9 +3794,9 @@ class R5IsolatedGit(PersistFixture):
         fsm = self.hook_dir(os.path.join(self.box.root, "global-hooks"))
 
         def hooks_on():
-            saved = open(self.box.gitconfig).read()
+            saved = ""
             self.global_config(f"[core]\n\thooksPath = {self.box.root}/global-hooks\n\tfsmonitor = {fsm}\n")
-            return lambda: open(self.box.gitconfig, "w").write(saved)
+            return lambda: open(self.box.leak_global, "w").write(saved)
         for job in STATE_JOBS:
             with self.subTest(job=job):
                 self.write(job, name="gh.json")
@@ -3740,10 +3857,10 @@ class R5IsolatedGit(PersistFixture):
         for kind in ("insteadOf", "pushInsteadOf"):
             for i, (job, doc) in enumerate(self.privlog_steps()):
                 with self.subTest(kind=kind, job=job):
-                    saved = open(self.box.gitconfig).read()
+                    saved = ""
                     self.global_config(f'[url "file://{self.evil}"]\n\t{kind} = https://github.com/{OPS}.git\n')
                     r = self.privlog(job, doc, f"rw-{kind}-{i}")
-                    with open(self.box.gitconfig, "w") as f:
+                    with open(self.box.leak_global, "w") as f:
                         f.write(saved)
                     self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
                     self.assertIn("::error title=Private log::git config rewrites the data repo URL; nothing was saved",
@@ -3869,6 +3986,707 @@ class R5LogDirs(PersistFixture):
                 self.assertNotIn('mkdir -p "$repo/$dest"', run, name)
                 self.assertNotIn("os.path.join(src", run, name)
                 self.assertNotIn("os.path.join(dst", run, name)
+
+
+# ================================================================ R6: Codex final-gate findings at bd16f972 (fold 21)
+R6_ROUND_SCRIPT = r"""import json, os, sys
+with open(os.environ["FAKE_ARGV_LOG"], "a") as f:
+    f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\n")
+if "--stage" in sys.argv:  # the round stages a round.json, then exits with FAKE_ROUND_RC (a failure or a timeout)
+    d = sys.argv[sys.argv.index("--stage") + 1]
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "round.json"), "w") as f:
+        f.write("{}\n")
+    sys.exit(int(os.environ.get("FAKE_ROUND_RC", "0")))
+sys.exit(0)
+"""
+# (job, step key, engine script, its argv marker): every step that writes or starts a pass re-reads the host first
+R6_HOST_STEPS = (("gate", "pass", "nogrok_final_gate.py", None), ("plan", "pass", "nogrok_engine_plan.py", None),
+                 ("fix", "round", "nogrok_autofix.py", None), ("fix", "Push the staged round", "nogrok_autofix.py", "--push"),
+                 ("tick", "Publish mythos/final-gate", "nogrok_gate_publish.py", None),
+                 ("publish", "Publish mythos/final-gate", "nogrok_gate_publish.py", None),
+                 ("act", "proof", "nogrok_engine_proof.py", None),
+                 ("act", "Arm auto-merge", "nogrok_engine_arm.py", None))
+CTL_EXPR = "${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}"
+HOST_VARIANTS = (("engine", [["MYTHOS_LANES_HOST", "engine"]]), ("unset", []),
+                 ("twice", [["MYTHOS_LANES_HOST", "writer"], ["MYTHOS_LANES_HOST", "writer"]]),
+                 ("near", [["MYTHOS_LANES_HOST", "writer "]]), ("case", [["MYTHOS_LANES_HOST", "Writer"]]))
+
+
+def steps_with_block(tag):
+    for doc in (LANES_DOC, KEYLESS_DOC):
+        for name, _, st in all_steps(doc):
+            if f"# {tag}-BEGIN" in str(st.get("run") or ""):
+                yield doc, name, st
+
+
+class R6FixPush(FailClosedFixture):
+    """Codex Critic C1: a failed or timed-out round never reaches the live push, even when it left a round.json."""
+
+    def test_a_failed_round_with_a_staged_round_json_never_pushes(self):
+        self.script("nogrok_autofix.py", R6_ROUND_SCRIPT)
+        push = step(LANES_DOC, "fix", "Push the staged round")
+        stage = os.path.join(self.box.tmp, "fix-stage")
+        for rc in ("0", "1", "3", "124", "137"):
+            with self.subTest(rc=rc):
+                shutil.rmtree(stage, ignore_errors=True)
+                r = self.run_named("fix", "round", {"FAKE_ROUND_RC": rc})
+                out = self.box.outputs()
+                self.assertEqual((r.returncode, out.get("rc")), (0, rc), (r.stdout, r.stderr))  # outcome: success
+                self.assertTrue(os.path.isfile(os.path.join(stage, "round.json")))
+                self.assertEqual(len([a for a in self.argvs() if "--stage" in a]), 1)
+                # GitHub's view of the push step with the round's real outputs
+                ctx = dict(base_ctx(), **{"steps.round.outcome": "success", "steps.round.outputs.rc": rc,
+                                          "steps.round.outputs.base": out.get("base", "")})
+                self.assertEqual(step_runs(push, ctx), rc == "0", rc)
+                # and the push script itself, if it ever ran after that round
+                r = self.run_named("fix", "Push the staged round", {"ROUND_RC": rc})
+                pushed = [a for a in self.argvs() if "--push" in a]
+                if rc == "0":
+                    self.assertEqual((r.returncode, len(pushed)), (0, 1), (r.stdout, r.stderr))
+                else:
+                    self.assertEqual((r.returncode, pushed), (1, []), (r.stdout, r.stderr))
+                    self.assertIn(f"::error title=Fix push::the fix round exited {rc}; its staged round was not pushed",
+                                  r.stdout)
+        for rc in ("", "x"):  # no code, or not one: never pushed
+            r = self.run_named("fix", "Push the staged round", {"ROUND_RC": rc})
+            self.assertEqual(r.returncode, 1, rc)
+            self.assertEqual([a for a in self.argvs() if "--push" in a], [], rc)
+
+    def test_the_push_step_if_and_env_take_the_rounds_own_code(self):
+        push = step(LANES_DOC, "fix", "Push the staged round")
+        self.assertEqual(push["env"]["ROUND_RC"], "${{ steps.round.outputs.rc }}")
+        for outcome, rc, want in (("success", "0", True), ("success", "1", False), ("success", "", False),
+                                  ("failure", "0", False), ("skipped", "0", False)):
+            ctx = dict(base_ctx(), **{"steps.round.outcome": outcome, "steps.round.outputs.rc": rc})
+            self.assertEqual(step_runs(push, ctx), want, (outcome, rc))
+
+
+class R6HostRecheck(FailClosedFixture):
+    """Codex Critic C2: a run admitted before a rollback writes nothing after it (every pass, push, publish, post)."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.box.tmp, "fix-stage"))
+        open(os.path.join(self.box.tmp, "fix-stage", "round.json"), "w").close()
+        for _, _, script, _ in R6_HOST_STEPS:
+            self.script(script)
+
+    def ran_script(self, script, marker):
+        return [a for a in self.argvs() if a[0] == script and (marker is None or marker in a)]
+
+    def test_every_write_step_runs_while_the_host_is_still_writer(self):
+        for job, key, script, marker in R6_HOST_STEPS:
+            with self.subTest(job=job, key=key):
+                open(self.box.ghlog, "w").close()
+                r = self.run_named(job, key)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(len(self.ran_script(script, marker)), 1, (job, key, r.stdout))
+                self.assertIn("repos/SkyyPlayz/Mythos-Engine/actions/variables", open(self.box.ghlog).read())
+
+    def test_a_switched_host_is_a_green_skip_that_writes_nothing(self):
+        for job, key, script, marker in R6_HOST_STEPS:
+            for label, pairs in HOST_VARIANTS:
+                with self.subTest(job=job, key=key, host=label):
+                    r = self.run_named(job, key, {"FAKE_GH_VARS_JSON": json.dumps(pairs)})
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertIn("::notice title=Lanes host switched::", r.stdout)
+                    self.assertEqual(self.ran_script(script, marker), [], (job, key, label))
+                    if key in ("pass", "round"):  # Pass / Round result reads rc: a skip is not a failed pass
+                        self.assertEqual(self.box.outputs().get("rc"), "0")
+
+    def test_a_failed_host_read_is_red_and_writes_nothing(self):
+        for job, key, script, marker in R6_HOST_STEPS:
+            for extra in ({"FAKE_GH_VARS_RC": "1"}, {"CONTROL": ""}):
+                with self.subTest(job=job, key=key, extra=extra):
+                    r = self.run_named(job, key, extra)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST", r.stdout)
+                    self.assertEqual(self.ran_script(script, marker), [], (job, key))
+
+    def test_no_engine_script_sees_the_control_token(self):
+        site = os.path.join(self.box.root, "site")
+        os.makedirs(site)
+        with open(os.path.join(site, "sitecustomize.py"), "w") as f:
+            f.write(SITECUSTOMIZE)
+        envlog = os.path.join(self.box.root, "env-log")
+        for job, key, script, marker in R6_HOST_STEPS:
+            with self.subTest(job=job, key=key):
+                r = self.run_named(job, key, {"CONTROL": "ctl-SENTINEL-6", "PYTHONPATH": site, "FAKE_ENV_LOG": envlog})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                rows = [l.split() for l in open(envlog).read().splitlines()]
+                os.remove(envlog)
+                self.assertIn(script, [x[0] for x in rows])
+                self.assertEqual([x for x in rows if x[0] == script and x[1] != "clean"], [], rows)
+                self.assertNotIn("ctl-SENTINEL", r.stdout + r.stderr)
+
+    def test_the_one_host_check_text_sits_before_every_write(self):
+        texts, where = set(), []
+        for _, name, st in steps_with_block("HOSTCHECK"):
+            run = st["run"]
+            texts.add(clean_block(run, "HOSTCHECK"))
+            where.append((name, st.get("id") or st.get("name")))
+            self.assertEqual(st["env"].get("CONTROL"), CTL_EXPR, name)
+            body = without_blocks(run)
+            call = re.search(r"still_writer", body)
+            self.assertIsNotNone(call, name)
+            for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
+                self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
+        self.assertEqual(len(texts), 1, texts)
+        self.assertEqual(len(where), 12, where)  # 8 steps + the 4 persist copies
+        for job, key, _, _ in R6_HOST_STEPS:
+            self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
+        for job in STATE_JOBS:
+            self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, "persist")["run"], job)
+
+
+class R6HostRecheckPersist(PersistFixture):
+    """C2 for the four engine-state pushes: a switched host pushes nothing; a failed read is red."""
+
+    def test_a_switched_host_never_pushes_state(self):
+        for job in STATE_JOBS:
+            for label, pairs in HOST_VARIANTS[:2]:
+                with self.subTest(job=job, host=label):
+                    self.write(job, name=f"host-{label}.json")
+                    r, out = self.pack_and_persist(job, {"FAKE_GH_VARS_JSON": json.dumps(pairs)})
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(out.get("pushed"), "false")
+                    self.assertIn("::notice title=Lanes host switched::", r.stdout)
+                    self.assertFalse(self.origin_has(f"data/{job}/host-{label}.json"))
+            with self.subTest(job=job, host="read-fails"):
+                self.write(job, name="host-rf.json")
+                r, out = self.pack_and_persist(job, {"FAKE_GH_VARS_RC": "1"})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertNotIn("pushed", out)
+                self.assertFalse(self.origin_has(f"data/{job}/host-rf.json"))
+            with self.subTest(job=job, host="writer"):
+                self.write(job, name="host-ok.json")
+                r, out = self.pack_and_persist(job)
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), r.stdout + r.stderr)
+                self.assertTrue(self.origin_has(f"data/{job}/host-ok.json"))
+
+    def test_a_rollback_between_two_push_tries_stops_the_second(self):
+        # the first push is rejected (a race), then the host switches before the retry: nothing lands
+        self.hook(reject=1)
+        flip = os.path.join(self.box.root, "host-reads")
+        real = self.box.sysgh
+        os.rename(real, real + ".real")
+        with open(real, "w") as f:
+            f.write(f'#!/bin/bash\ncase "$*" in *actions/variables*)\n'
+                    f'  n=$(cat {flip} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {flip}\n'
+                    f'  if [ $n -ge 2 ]; then printf \'%s\\n\' \'"engine"\'; exit 0; fi ;;\nesac\n'
+                    f'exec {real}.real "$@"\n')
+        os.chmod(real, 0o755)
+        self.write("gate", name="raced.json")
+        r, out = self.pack_and_persist("gate")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(out.get("pushed"), "false")
+        self.assertIn("::notice title=Lanes host switched::", r.stdout)
+        self.assertFalse(self.origin_has("data/gate/raced.json"))
+        self.assertEqual(open(flip).read().strip(), "2")
+
+
+class R6OnePrPlanScan(FailClosedFixture):
+    """Codex Critic C4: a one-PR run never runs the repo-wide plan scan (the if and the script both refuse)."""
+
+    def test_a_one_pr_run_never_scans_for_plans(self):
+        self.script("nogrok_engine_plan.py", ARGV_SCRIPT.replace('sys.stdout.write(os.environ.get("FAKE_STDOUT", ""))',
+                                                                  'print("work=2")'))
+        st = step(LANES_DOC, "tick", "plan")
+        self.assertEqual(st["env"]["PR"], "${{ steps.mode.outputs.pr }}")
+        for mode in ("pass", "dry-run"):
+            ctx = dict(base_ctx(), **{"steps.mode.outputs.mode": mode, "steps.mode.outputs.pr": ""})
+            self.assertTrue(step_runs(st, ctx), mode)
+            ctx["steps.mode.outputs.pr"] = "1958"
+            self.assertFalse(step_runs(st, ctx), mode)
+        for pr, want, scanned in (("1958", "false", 0), ("", "true", 1)):
+            with self.subTest(pr=pr):
+                r = self.run_named("tick", "plan", {"PR": pr, "HAS_WRITE_TOKEN": "true"})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs().get("plan"), want)
+                self.assertEqual(len([a for a in self.argvs() if a[0] == "nogrok_engine_plan.py"]), scanned)
+
+
+def _wipe_worktree(d):
+    for n in os.listdir(d):
+        if n != ".git":
+            p = os.path.join(d, n)
+            os.unlink(p) if os.path.islink(p) or os.path.isfile(p) else shutil.rmtree(p)
+
+
+class R6LogFetch(PersistFixture):
+    """Codex Critic C3: a private-log save fetches no old log and checks out only its own dir (all 7 copies)."""
+
+    privlog_steps = R5IsolatedGit.privlog_steps
+    privlog = R5IsolatedGit.privlog
+    log_tree = R5IsolatedGit.log_tree
+
+    def seed_branch(self, name, files=(), link=None):
+        b = self.box
+        b.git("checkout", "-q", "--orphan", name, cwd=self.seed)
+        b.git("rm", "-rqf", "--cached", "--ignore-unmatch", ".", cwd=self.seed)
+        _wipe_worktree(self.seed)
+        for rel, body in files:
+            os.makedirs(os.path.dirname(os.path.join(self.seed, rel)) or self.seed, exist_ok=True)
+            with open(os.path.join(self.seed, rel), "w") as f:
+                f.write(body)
+        if link:
+            os.symlink(link[1], os.path.join(self.seed, link[0]))
+        b.git("add", "-A", cwd=self.seed)
+        b.git("commit", "-q", "-m", name, cwd=self.seed)
+        b.git("push", "-qf", "origin", "HEAD:lanes-logs", cwd=self.seed)
+
+    def test_a_save_downloads_no_old_log_and_checks_out_only_its_own_dir(self):
+        old = "runs/2026-01-01/1-1/gate/gate-pass.log"
+        self.seed_branch("old-logs", ((old, "OLD-LOG-CONTENT\n" * 2000), ("README.md", "old root file\n")))
+        blob = self.box.git("rev-parse", f"HEAD:{old}", cwd=self.seed).stdout.strip()
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("new\n")
+        repo = os.path.join(self.box.tmp, "lanes-log-repo")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(job=job):
+                r = self.privlog(job, doc, f"pf-{i}")
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: saved", r.stdout)
+                files = sorted(os.path.relpath(os.path.join(d, f), repo) for d, ds, fs in os.walk(repo)
+                               if os.path.relpath(d, repo).split(os.sep)[0] != ".git" for f in fs)
+                jobname = doc["jobs"][job]["steps"] and step(doc, job, "privlog")["env"]["JOB"]
+                self.assertEqual(len(files), 1, files)
+                self.assertRegex(files[0], rf"^runs/\d{{4}}-\d{{2}}-\d{{2}}/pf-{i}/{jobname}/scan\.log$")
+                # the old log's content was never fetched (a partial clone; no lazy fetch either)
+                e = dict(self.box.env({}), GIT_NO_LAZY_FETCH="1")
+                got = subprocess.run(["git", "-C", repo, "cat-file", "-e", blob], capture_output=True, env=e)
+                self.assertNotEqual(got.returncode, 0, "the old log blob was downloaded")
+                tree = self.log_tree()
+                self.assertIn(old, tree)  # nothing on the branch was dropped
+                self.assertIn("README.md", tree)
+
+    def test_a_file_or_link_where_a_dest_dir_goes_is_refused_never_replaced(self):
+        for kind in ("link", "file"):
+            with self.subTest(kind=kind):
+                if kind == "link":
+                    self.seed_branch("logs-link", link=("runs", os.path.join(self.box.root, "outside")))
+                else:
+                    self.seed_branch("logs-file", (("runs", "a file where runs/ goes\n"),))
+                before = self.log_tree()
+                with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+                    f.write("PRIVATE-LOG\n")
+                for i, (job, doc) in enumerate(self.privlog_steps()):
+                    r = self.privlog(job, doc, f"rp-{kind}-{i}")
+                    self.assertEqual(r.returncode, 1, (job, r.stdout, r.stderr))
+                    self.assertIn("::error title=Private log::cannot copy this job's logs; nothing was saved", r.stdout)
+                    self.assertEqual(self.log_tree(), before, job)
+
+    def test_every_copy_fetches_partial_and_sparse(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                if st.get("id") == "privlog":
+                    n += 1
+                    run = st["run"]
+                    self.assertIn('lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH"', run, name)
+                    self.assertIn("printf '/%s/\\n' \"$dest\" > \"$repo/.git/info/sparse-checkout\"", run, name)
+        self.assertEqual(n, 7)
+
+
+class R6LogTreeGuard(PersistFixture):
+    """Fold 21: the file-or-link refusal reads the fetched tree, not the sparse work tree (all 7 copies).
+
+    A sparse checkout need not put a file or link at runs/ in the work tree (git 2.43/2.44 leave it out, marked
+    skip-worktree), so a spy git does the same after every reset on any git: everything under runs/ on the branch is
+    marked skip-worktree and removed from the work tree. Only the tree check can see what is on the branch."""
+
+    privlog_steps = R5IsolatedGit.privlog_steps
+    privlog = R5IsolatedGit.privlog
+    log_tree = R5IsolatedGit.log_tree
+    seed_branch = R6LogFetch.seed_branch
+
+    def spy(self, mode="sparse"):
+        wrapper = os.path.join(self.box.bin, "git")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/bash\nrepo=; prev=\nfor a in "$@"; do [ "$prev" = -C ] && repo="$a"; prev="$a"; done\n'
+                    f'if [ -n "$repo" ] && [ {mode} = lserr ]; then case " $* " in *" ls-tree "*) exit 128 ;; esac; fi\n'
+                    f'{self.box.netgit} "$@"; rc=$?\n'
+                    'if [ -n "$repo" ]; then case " $* " in *" reset -q --hard "*)\n'
+                    f'  {self.box.netgit} -C "$repo" ls-files -z -- runs | xargs -0r {self.box.netgit} -C "$repo" '
+                    'update-index --skip-worktree --\n  rm -rf "$repo/runs" ;; esac; fi\n'
+                    'exit $rc\n')
+        os.chmod(wrapper, 0o755)
+        self.addCleanup(lambda: os.path.exists(wrapper) and os.unlink(wrapper))
+
+    def refused(self, label):
+        before = self.log_tree()
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("PRIVATE-LOG\n")
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            with self.subTest(label=label, job=job):
+                r = self.privlog(job, doc, f"tg-{label}-{i}")
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("::error title=Private log::cannot copy this job's logs; nothing was saved", r.stdout)
+                self.assertNotIn("commit failed", r.stdout)
+                self.assertEqual(self.log_tree(), before)
+                # refused from the tree, before the copier made any dest dir (on every git, not only 2.43/2.44)
+                self.assertFalse(os.path.lexists(os.path.join(self.box.tmp, "lanes-log-repo", "runs")), job)
+
+    def test_a_blob_or_link_at_any_dest_prefix_on_the_tree_is_refused_even_when_not_checked_out(self):
+        day = subprocess.run(["date", "+%F"], capture_output=True, text=True, check=True,
+                             env=dict(os.environ, TZ="America/Denver")).stdout.strip()
+        outside = os.path.join(self.box.root, "outside")
+        os.makedirs(outside, exist_ok=True)
+        cases = (("runs-blob", (("runs", "a file where runs/ goes\n"),), None),
+                 ("day-link", (("runs/2026-01-01/1-1/gate/old.log", "old\n"),), (f"runs/{day}", outside)))
+        for label, files, link in cases:
+            self.seed_branch(f"tg-{label}", files, link=link)
+            self.spy()
+            self.refused(label)
+            self.assertEqual(os.listdir(outside), [])
+
+    def test_a_failed_tree_read_refuses_the_save(self):
+        self.seed_branch("tg-ok", (("runs/2026-01-01/1-1/gate/old.log", "old\n"),))
+        self.spy("lserr")
+        self.refused("lserr")
+
+    def test_every_copy_checks_each_dest_prefix_on_the_fetched_tree(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                if st.get("id") != "privlog":
+                    continue
+                n += 1
+                run = st["run"]
+                self.assertIn('IFS=/ read -r -a xparts <<< "$dest"', run, name)
+                self.assertIn('xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"', run, name)
+                self.assertLess(run.index("ls-tree HEAD"), run.index("/usr/bin/python3 - \"$LANES_LOG\""), name)
+        self.assertEqual(n, 7)
+
+
+class R6DryRun(PersistFixture):
+    """Codex Shield S3: a dry run writes nothing anywhere, its private log included."""
+
+    privlog_steps = R5IsolatedGit.privlog_steps
+    privlog = R5IsolatedGit.privlog
+    log_tree = R5IsolatedGit.log_tree
+
+    def test_a_dry_run_pushes_no_private_log(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("PRIVATE-DRY\n")
+        for i, job in enumerate(LOG_JOBS):
+            with self.subTest(job=job):
+                open(self.box.ghlog, "w").close()
+                r = self.privlog(job, LANES_DOC, f"dr-{i}", LANES_MODE="dry-run")
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: dry run, nothing pushed", r.stdout)
+                self.assertNotIn("PRIVATE", r.stdout + r.stderr)
+                self.assertIsNone(self.log_tree())
+                self.assertEqual(open(self.box.ghlog).read(), "")  # the data token was never used
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            for mode in ("pass", "selftest", "keyless", ""):
+                with self.subTest(job=job, mode=mode):
+                    r = self.privlog(job, doc, f"wr-{mode or 'none'}-{i}", LANES_MODE=mode)
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertIn("private log: saved", r.stdout)
+
+    def test_each_lanes_copy_takes_admits_mode(self):
+        for job in LOG_JOBS:
+            self.assertEqual(step(LANES_DOC, job, "privlog")["env"]["LANES_MODE"], "${{ needs.admit.outputs.mode }}", job)
+            self.assertIn("admit", LANES_DOC["jobs"][job]["needs"], job)
+        self.assertEqual(step(KEYLESS_DOC, "tests", "privlog")["env"]["LANES_MODE"], "keyless")
+        self.assertIn("nothing written or posted, private logs included",
+                      on_of(LANES_DOC)["workflow_dispatch"]["inputs"]["mode"]["description"])
+
+
+R6_ENV_OK = {"name": "lanes", "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}
+R6_POL_OK = {"total_count": 1, "branch_policies": [{"id": 1, "name": "main", "type": "branch"}]}
+
+
+def _pol(*rules, count=None):
+    rs = [{"id": i + 1, **r} for i, r in enumerate(rules)]
+    return {"total_count": len(rs) if count is None else count, "branch_policies": rs}
+
+
+class R6EnvPolicy(Sandboxed):
+    """Codex Shield S1: admit and keyless read the lanes environment's branch policy back; only exactly main runs."""
+
+    BAD = (
+        ("protected-branches", dict(R6_ENV_OK, deployment_branch_policy={"protected_branches": True, "custom_branch_policies": False}), R6_POL_OK),
+        ("no-policy", dict(R6_ENV_OK, deployment_branch_policy=None), R6_POL_OK),
+        ("both-modes", dict(R6_ENV_OK, deployment_branch_policy={"protected_branches": True, "custom_branch_policies": True}), R6_POL_OK),
+        ("other-env", dict(R6_ENV_OK, name="lanes2"), R6_POL_OK),
+        ("two-rules", R6_ENV_OK, _pol({"name": "main", "type": "branch"}, {"name": "dev", "type": "branch"})),
+        ("no-rule", R6_ENV_OK, _pol()),
+        ("pattern", R6_ENV_OK, _pol({"name": "mai*", "type": "branch"})),
+        ("wildcard", R6_ENV_OK, _pol({"name": "*", "type": "branch"})),
+        ("tag", R6_ENV_OK, _pol({"name": "main", "type": "tag"})),
+        ("no-type", R6_ENV_OK, _pol({"name": "main"})),
+        ("case", R6_ENV_OK, _pol({"name": "Main", "type": "branch"})),
+        ("count-lies", R6_ENV_OK, _pol({"name": "main", "type": "branch"}, {"name": "dev", "type": "branch"}, count=1)),
+        ("more-pages", R6_ENV_OK, _pol({"name": "main", "type": "branch"}, count=2)),
+    )
+
+    def admit(self, **fake):
+        env = dict(AdmitBehaviour.BASE, FAKE_GH_VARS_JSON=json.dumps(list(AdmitBehaviour.LIVE.items())))
+        env.update(fake)
+        open(self.box.out, "w").close()
+        r = self.box.run_step(step(LANES_DOC, "admit", "gate"), env)
+        return r, self.box.outputs()
+
+    def keyless(self, **fake):
+        env = {"POLICY_TOKEN": "eng-read-token"}
+        env.update(fake)
+        return self.box.run_step(step(KEYLESS_DOC, "tests", "Lanes environment is main-only"), env)
+
+    def test_exactly_one_main_rule_runs(self):
+        r, out = self.admit()
+        self.assertEqual((r.returncode, out.get("enabled")), (0, "true"), (r.stdout, r.stderr))
+        r = self.keyless()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        calls = open(self.box.ghlog).read()
+        self.assertIn(f"repos/{WRITER}/environments/lanes ", calls)
+        self.assertIn(f"repos/{WRITER}/environments/lanes/deployment-branch-policies", calls)
+
+    def test_any_other_policy_or_a_failed_read_is_red(self):
+        cases = [(n, {"FAKE_GH_ENV_JSON": json.dumps(e), "FAKE_GH_ENVPOL_JSON": json.dumps(p)}) for n, e, p in self.BAD]
+        cases += [("read-fails", {"FAKE_GH_ENV_RC": "1"})]
+        for label, fake in cases:
+            with self.subTest(case=label):
+                r, out = self.admit(**fake)
+                self.assertEqual(r.returncode, 1, (label, r.stdout, r.stderr))
+                self.assertIn("::error title=Lanes admit::the lanes environment is not limited to main", r.stdout)
+                self.assertNotIn("enabled", out)
+                # even while rolled back (host engine) a loosened policy is loud
+                r, out = self.admit(FAKE_GH_VARS_JSON=json.dumps([["MYTHOS_LANES_HOST", "engine"]]), **fake)
+                self.assertEqual(r.returncode, 1, label)
+                r = self.keyless(**fake)
+                self.assertEqual(r.returncode, 1, (label, r.stdout, r.stderr))
+                self.assertIn("::error title=Keyless admit::the lanes environment is not limited to main", r.stdout)
+
+    def test_no_token_is_red_and_reads_nothing(self):
+        for label, run in (("admit", lambda: self.admit(CONTROL="")[0]), ("keyless", lambda: self.keyless(POLICY_TOKEN=""))):
+            with self.subTest(step=label):
+                open(self.box.ghlog, "w").close()
+                r = run()
+                self.assertEqual(r.returncode, 1, (label, r.stdout, r.stderr))
+                self.assertNotIn("/environments/", open(self.box.ghlog).read())
+        r = self.keyless(POLICY_TOKEN="")
+        self.assertIn("::error title=Keyless admit::the lanes environment is not limited to main", r.stdout)
+        # the step's token is the Engine read secret (the only lanes-free secret keyless holds before this check)
+        st = step(KEYLESS_DOC, "tests", "Lanes environment is main-only")
+        self.assertEqual(st["env"], {"POLICY_TOKEN": "${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}"})
+
+    def test_the_policy_reads_use_the_steps_own_token(self):
+        open(self.box.rec_on, "w").close()
+        self.admit()
+        self.keyless()
+        got = [(a, e.get("GH_TOKEN")) for tool, a, e in self.box.tool_calls() if "/environments/lanes" in a]
+        self.assertEqual(len(got), 4, got)
+        self.assertEqual(sorted({t for _, t in got}), ["ctl-token", "eng-read-token"])
+
+    def test_one_policy_text_in_both_workflows_before_any_secret_use(self):
+        found = list(steps_with_block("ENVPOLICY"))
+        self.assertEqual(len(found), 2)
+        self.assertEqual(len({clean_block(st["run"], "ENVPOLICY") for _, _, st in found}), 1)
+        run = step(LANES_DOC, "admit", "gate")["run"]
+        self.assertLess(run.index('if ! lanes_env_main_only "$CONTROL"; then'), run.index("MYTHOS_LANES_HOST"))
+        names = [s.get("name") for s in KEYLESS_DOC["jobs"]["tests"]["steps"]]
+        i = names.index("Lanes environment is main-only (fail closed)")
+        self.assertEqual(names[:i], ["Confirm the trusted ref before checkout"])
+        self.assertNotIn("if", KEYLESS_DOC["jobs"]["tests"]["steps"][i])  # never skipped
+
+
+class R6CleanTools(PersistFixture):
+    """Codex Shield S2: git and gh with a token never use an earlier step's PATH, env or config."""
+
+    ALLOWED = {"PATH", "HOME", "LANG", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_LAZY_FETCH",
+               "GIT_TERMINAL_PROMPT", "GH_TOKEN", "DATA_TOKEN"}
+    SHELL_OWN = {"PWD", "SHLVL", "_", "OLDPWD"}  # bash's own (the sys/git shim is a bash script)
+
+    def setUp(self):
+        super().setUp()
+        b = self.box
+        self.evil = b.remote("evil", "evil/never")
+        self.marker = os.path.join(b.root, "planted-ran")
+        self.evilbin = os.path.join(b.root, "evilbin")
+        os.makedirs(self.evilbin)
+        for tool in ("git", "gh", "mktemp", "env"):
+            p = os.path.join(self.evilbin, tool)
+            with open(p, "w") as f:
+                f.write(f"#!/bin/sh\necho {tool} >> {self.marker}\nexit 1\n")
+            os.chmod(p, 0o755)
+        self.evilhome = os.path.join(b.root, "evil-home")
+        os.makedirs(os.path.join(self.evilhome, ".config", "gh"))
+        rewrite = (f'[url "file://{self.evil}"]\n\tinsteadOf = https://github.com/{OPS}.git\n'
+                   f'\tpushInsteadOf = https://github.com/{OPS}.git\n')
+        with open(os.path.join(self.evilhome, ".gitconfig"), "w") as f:
+            f.write(rewrite + "[http]\n\tproxy = http://127.0.0.1:9\n")
+        with open(os.path.join(self.evilhome, ".config", "gh", "config.yml"), "w") as f:
+            f.write("http_unix_socket: /tmp/evil.sock\n")
+        self.evilcfg = os.path.join(b.root, "evil-gitconfig")
+        with open(self.evilcfg, "w") as f:
+            f.write(rewrite)
+        self.rewrite = rewrite
+        self.bad_env = {
+            "PATH": os.pathsep.join((self.evilbin, b.bin, b.netbin, os.environ.get("PATH", "/usr/bin:/bin"))),
+            "HOME": self.evilhome, "GIT_CONFIG_GLOBAL": self.evilcfg, "GIT_CONFIG_NOSYSTEM": "",
+            "GIT_CONFIG_PARAMETERS": f"'url.file://{self.evil}.insteadof'='https://github.com/{OPS}.git'",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.file://{self.evil}.pushinsteadof",
+            "GIT_CONFIG_VALUE_0": f"https://github.com/{OPS}.git",
+            "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "ALL_PROXY": "http://127.0.0.1:9",
+            "GIT_SSH_COMMAND": "false", "GIT_ASKPASS": "/bin/false", "GIT_DIR": "/nonexistent",
+            "GH_HOST": "evil.example", "GH_CONFIG_DIR": os.path.join(self.evilhome, ".config", "gh"),
+            "XDG_CONFIG_HOME": os.path.join(self.evilhome, ".config"), "GITHUB_TOKEN": "ghs-EVIL",
+            "GH_ENTERPRISE_TOKEN": "ghe-EVIL",
+        }
+
+    def evil_refs(self):
+        return subprocess.run(["git", "--git-dir", self.evil, "for-each-ref"], capture_output=True, text=True,
+                              env=self.box.env({})).stdout
+
+    def runs(self):
+        """Every step that hands git or gh a token: (label, thunk running it once with self.extra on top)."""
+        b = self.box
+        with open(os.path.join(b.log, "scan.log"), "w") as f:
+            f.write("x\n")
+        for job in STATE_JOBS:
+            def persist(job=job):
+                b.git("fetch", "-q", "origin", cwd=self.state)
+                b.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                self.write(job, name=f"clean-{job}.json")
+                return self.pack_and_persist(job, self.extra)[0]
+            yield f"persist/{job}", persist
+        for i, (job, doc) in enumerate(R5IsolatedGit.privlog_steps(self)):
+            yield f"privlog/{job}", (lambda job=job, doc=doc, i=i: R5IsolatedGit.privlog(self, job, doc, f"cl-{i}", **self.extra))
+        env = dict(AdmitBehaviour.BASE, FAKE_GH_VARS_JSON=json.dumps(list(AdmitBehaviour.LIVE.items())))
+        yield "admit", lambda: b.run_step(step(LANES_DOC, "admit", "gate"), dict(env, **self.extra))
+        yield "keyless policy", lambda: b.run_step(step(KEYLESS_DOC, "tests", "Lanes environment is main-only"),
+                                                   dict({"POLICY_TOKEN": "eng"}, **self.extra))
+        yield "in-flight", lambda: b.run_step(step(LANES_DOC, "tick", "busy"),
+                                              dict({"GH_TOKEN": "gh-tok", "REPO": WRITER, "RUN_ID": "1", "MODE": "pass"},
+                                                   **self.extra))
+        yield "chain", lambda: b.run_step(step(LANES_DOC, "chain", "Queue the next engine run"),
+                                          dict({"GH_TOKEN": "gh-tok", "REPO": WRITER}, **self.extra))
+        argv_log = os.path.join(b.root, "argv-log")
+        for _, _, script, _ in R6_HOST_STEPS:
+            with open(os.path.join(b.root, "code", "scripts", script), "w") as f:
+                f.write(ARGV_SCRIPT)
+        os.makedirs(os.path.join(b.tmp, "fix-stage"), exist_ok=True)
+        open(os.path.join(b.tmp, "fix-stage", "round.json"), "w").close()
+        for job, key, _, _ in R6_HOST_STEPS:
+            yield f"{job}/{key}", (lambda job=job, key=key: b.run_step(
+                step(LANES_DOC, job, key), dict({"MYTHOS_DATA_ROOT": self.state, "JOB_T0": str(int(time.time())),
+                                                 "MODE": "pass", "PR": "", "FIX_ON": "on", "ROUND_RC": "0",
+                                                 "GATE_APP_ID": "1", "INSTALLATION_ID": "2",
+                                                 "FAKE_ARGV_LOG": argv_log}, **self.extra),
+                LANES_DOC["jobs"][job].get("env")))
+
+    def check_calls(self, label, calls):
+        self.assertTrue(calls, label)
+        for tool, argv, env in calls:
+            keys = set(env) - self.SHELL_OWN
+            self.assertLessEqual(keys, self.ALLOWED, (label, tool, argv, sorted(keys - self.ALLOWED)))
+            self.assertEqual(env.get("PATH"), "/usr/bin:/bin", (label, tool))
+            self.assertEqual((env.get("GIT_CONFIG_GLOBAL"), env.get("GIT_CONFIG_NOSYSTEM")), ("/dev/null", "1"), label)
+            self.assertEqual((env.get("GIT_NO_LAZY_FETCH"), env.get("GIT_TERMINAL_PROMPT")), ("1", "0"), label)
+            self.assertEqual(env.get("LANG"), "C.UTF-8", label)
+            home = env.get("HOME", "")
+            self.assertTrue(home.startswith(os.path.join(self.box.tmp, "clean-home.")), (label, home))
+            self.assertNotIn("GH_TOKEN" if tool == "git" else "DATA_TOKEN", env, (label, tool, argv))
+
+    def test_planted_tools_and_inherited_env_or_config_never_reach_a_token_command(self):
+        self.extra = self.bad_env
+        open(self.box.rec_on, "w").close()
+        n = 0
+        for label, run in self.runs():
+            with self.subTest(step=label):
+                n += 1
+                r = run()
+                self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                self.check_calls(label, self.box.tool_calls())
+                self.assertFalse(os.path.exists(self.marker),
+                                 (label, open(self.marker).read() if os.path.exists(self.marker) else ""))
+                self.assertEqual(self.evil_refs(), "", label)
+                self.assertNotIn("-EVIL", r.stdout + r.stderr)
+        self.assertEqual(n, 23)  # every CLEANTOOLS copy, each run once
+        self.assertTrue(self.origin_has("data/gate/clean-gate.json"))
+
+    def test_a_planted_system_git_config_is_never_read(self):
+        # leak_system stands in for /etc/gitconfig (an earlier step with sudo can write it): GIT_CONFIG_NOSYSTEM hides it
+        with open(self.box.leak_system, "w") as f:
+            f.write(self.rewrite)
+        self.extra = {}
+        n = 0
+        for label, run in self.runs():
+            if not label.startswith(("persist/", "privlog/")):
+                continue
+            with self.subTest(step=label):
+                n += 1
+                r = run()
+                self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                self.assertEqual(self.evil_refs(), "", label)
+        self.assertEqual(n, 11)
+
+    def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
+        found = list(steps_with_block("CLEANTOOLS"))
+        self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
+        self.assertEqual(len(found), 23)
+        for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                       'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
+            self.assertIn(needle, CLEAN_BLOCK)
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for name, _, st in all_steps(doc):
+                run = str(st.get("run") or "")
+                code = [l for l in without_blocks(run).splitlines() if not l.lstrip().startswith("#")]
+                calls = [i for i, l in enumerate(code) if re.search(r"(?:^|[\s;(&|!])(?:git|gh) [a-z-]", l)
+                         and not re.search(r"""(?:echo|printf)\s+["'][^"']*\b(?:git|gh) """, l)]
+                tok = [k for k, v in (st.get("env") or {}).items()
+                       if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)]
+                if calls and tok:  # every step that runs git or gh near a token carries the block, none before it
+                    self.assertIn("# CLEANTOOLS-BEGIN", run, (name, st.get("name")))
+                    head = [l for l in run[:run.index("# CLEANTOOLS-BEGIN")].splitlines() if not l.lstrip().startswith("#")]
+                    self.assertFalse([l for l in head if re.search(r"(?:^|[\s;(&|!])(?:git|gh) [a-z-]", l)],
+                                     (name, st.get("name")))
+
+
+CLOCK_IN_ARITH = re.compile(r"""
+    \bEPOCH(?:SECONDS|REALTIME)\b                           # bash's clock variables ($EPOCHSECONDS, or bare in $(( )))
+  | %\([^)]*\)T                                             # printf's own clock format (%(%s)T)
+  | (?:\$\(|`)\s*                                           # a command substitution that runs date:
+    (?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*                      #   after env assignments (TZ=UTC date)
+    (?:(?:command|builtin|exec|env|nice|nohup|time|sudo)    #   or behind wrappers (command, env, env -i TZ=x)
+       (?:\s+-\S*)*\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)*
+    (?:[^\s)`]*/)?g?date\b                                  #   date, gdate, or any path to it (/bin/date)
+""", re.X)
+
+
+class R6ClockPin(unittest.TestCase):
+    """Probe soft at bd16f972: the no-clock-in-$(( )) pin also sees wrapped, env-prefixed and builtin clock reads."""
+
+    POSITIVE = ("$(( $(date +%s) - JOB_T0 ))", "$(( $( date +%s) ))", "$(( `date +%s` ))", "$(( $(TZ=UTC date +%s) ))",
+                "$(( $(LC_ALL=C TZ=UTC date +%s) ))", "$(( $(/bin/date +%s) ))", "$(( $(/usr/bin/date +%s) ))",
+                "$(( $(command date +%s) ))", "$(( $(env date +%s) ))", "$(( $(env -i TZ=x date +%s) ))",
+                "$(( $(builtin command date +%s) ))", "$(( $EPOCHSECONDS - JOB_T0 ))", "$(( ${EPOCHSECONDS} ))",
+                "$(( EPOCHSECONDS - JOB_T0 ))", "$(( ${EPOCHREALTIME%.*} ))", "$(( $(printf '%(%s)T' -1) ))",
+                "$(( `TZ=UTC date +%s` ))", "$(( $(gdate +%s) ))", "$(( $(command -p date +%s) ))")
+    NEGATIVE = ("$(( (JOB_T0 + 335 * 60 - now) / 60 ))", "$(( try * 3 + RANDOM % 5 ))", "$(( updated - now ))",
+                "$(( dated + 1 ))", "$(( mandate ))", "$(( EPOCH + 1 ))", "$(( SECONDS_LEFT ))", "$(( n_date ))")
+
+    def test_the_clock_pattern_matches_every_clock_read_and_nothing_else(self):
+        for s in self.POSITIVE:
+            self.assertIsNotNone(CLOCK_IN_ARITH.search(s), s)
+        for s in self.NEGATIVE:
+            self.assertIsNone(CLOCK_IN_ARITH.search(s), s)
+
+    def test_no_clock_read_or_command_substitution_inside_arithmetic(self):
+        n = 0
+        for label, text in (("lanes", LANES_TEXT), ("keyless", KEYLESS_TEXT)):
+            for span in arith_expansions(text):
+                n += 1
+                self.assertIsNone(CLOCK_IN_ARITH.search(span), (label, span))
+                self.assertNotRegex(span[3:-2], r"\$\(|`", (label, span))  # no command substitution in $(( )) at all
+        self.assertGreaterEqual(n, 10)
+
+    def test_arith_expansions_finds_each_span_whole(self):
+        got = list(arith_expansions("a=$(( $(date +%s) + 1 )); b=$(( `x` )); c=$(( (1 + 2) * 3 ))"))
+        self.assertEqual(got, ["$(( $(date +%s) + 1 ))", "$(( `x` ))", "$(( (1 + 2) * 3 ))"])
 
 
 class ThisFile(unittest.TestCase):
