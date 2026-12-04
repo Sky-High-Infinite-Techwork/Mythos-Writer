@@ -4653,7 +4653,7 @@ class R6CleanTools(PersistFixture):
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
         self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
-        self.assertEqual(len(found), 25)  # R7: plus the two Gate App key steps (XPY needs the clean HOME)
+        self.assertEqual(len(found), 26)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
         for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
                        'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
             self.assertIn(needle, CLEAN_BLOCK)
@@ -4987,7 +4987,7 @@ class R7EngineChildTools(FailClosedFixture):
     def run_planted(self, job, key, extra=None):
         env = {"PATH": os.pathsep.join((self.cli, self.box.env({})["PATH"])), "FAKE_CHILD_LOG": self.child_log,
                "GH_CONFIG_DIR": "/evil-gh", "GIT_EXEC_PATH": "/evil-git", "GIT_CONFIG_PARAMETERS": "'core.pager=evil'",
-               "R7_INHERITED": "earlier-step"}
+               "R7_INHERITED": "earlier-step", "GITHUB_STEP_SUMMARY": os.path.join(self.box.root, "runner-summary.md")}
         names = step(LANES_DOC, job, key).get("env") or {}
         for name, value in (("CONTROL", "ctl-SENTINEL-7"), ("DATA_TOKEN", "data-SENTINEL-7")):
             if name in names:  # the step's own secrets only (a sentinel the step never holds proves nothing)
@@ -5033,7 +5033,7 @@ class R7EngineChildTools(FailClosedFixture):
                                  ("/dev/null", "1", "0"))
                 self.assertEqual(c["sentinels"], [tok] if tok else [])  # only the call's own token; never CONTROL/DATA
                 for name in ("GH_CONFIG_DIR", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "R7_INHERITED", "CONTROL",
-                             "DATA_TOKEN", "LANES_LOG", "GITHUB_OUTPUT", "GITHUB_ENV"):
+                             "DATA_TOKEN", "LANES_LOG", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY"):
                     self.assertNotIn(name, c["env"])
                 self.assertEqual([k for k in c["env"] if not (XPY_KEEP_OK.match(k) or k in (
                     "PATH", "HOME", "LANG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", tok))], [])
@@ -5104,7 +5104,7 @@ class R7EngineChildStatic(unittest.TestCase):
                 if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)]
 
     def test_one_xpy_text_and_one_pathpin_text(self):
-        for tag, count in (("XPY", 8), ("PATHPIN", 16)):
+        for tag, count in (("XPY", 9), ("PATHPIN", 15)):  # R8: the tick Selftest moved from PATHPIN to XPY
             found = list(steps_with_block(tag))
             self.assertEqual(len(found), count, tag)
             self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
@@ -5152,7 +5152,8 @@ class R7EngineChildStatic(unittest.TestCase):
                     self.assertIn("# PATHPIN-BEGIN", run, (name, st.get("name")))
                 blk = run.find("# XPY-BEGIN") if "# XPY-BEGIN" in run else run.find("# PATHPIN-BEGIN")
                 self.assertTrue(0 <= blk < first, (name, st.get("name")))
-        self.assertEqual(n, 8)  # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, fix push
+        # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, fix push; R8: the tick Selftest
+        self.assertEqual(n, 9)
 
     def test_the_header_no_longer_claims_more_than_the_file_does(self):
         head = LANES_TEXT.split("\non:", 1)[0]
@@ -5276,6 +5277,281 @@ class R7SavedLogRetry(PersistFixture):
                 self.assertLess(i, run.index("rgit reset -q --hard FETCH_HEAD"), name)
                 self.assertIn('"040000 tree "*$\'\\t\'"$dest") echo "private log: already saved', run, name)
         self.assertEqual(n, 7)
+
+
+
+# ================================================================ R8: the engine gate's Critic and Shield must-fixes on c96ee297
+# Shield (medium): Writer is public, so its job summaries are public. Every step that runs Engine code or a model CLI
+# outside XPY points GITHUB_STEP_SUMMARY at a file in its private log dir first (SUMMARYPIN); XPY drops the variable.
+# Critic: no test or selftest ran the real XPY env; the tick Selftest now runs its gh_ro read and App mint under xpy.
+
+# Imported by every Python a step starts (PYTHONPATH): appends one line to $GITHUB_STEP_SUMMARY, as an Engine script or a
+# model CLI that writes a job summary would.
+R8_SUMMARY_SITE = r"""import os, sys
+_s = os.environ.get("GITHUB_STEP_SUMMARY")
+if _s and os.environ.get("FAKE_R8_SUMMARY") == "on":
+    with open(_s, "a") as f:
+        f.write("R8-SUMMARY " + (os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "-") + "\n")
+"""
+# An Engine-script stand-in for the XPY steps: writes a summary line when it has the variable and records whether it did.
+R8_XPY_CHILD = r"""import json, os, sys
+s = os.environ.get("GITHUB_STEP_SUMMARY")
+if s:
+    with open(s, "a") as f:
+        f.write("R8-SUMMARY " + os.path.basename(sys.argv[0]) + "\n")
+with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+    f.write(json.dumps({"script": os.path.basename(sys.argv[0]), "summary": s}) + "\n")
+sys.exit(0)
+"""
+# A line that starts Engine code or a model CLI: an Engine script file, a "$PY" heredoc (they import Engine modules; the
+# Private log step's own /usr/bin/python3 heredoc is this file's copier, no Engine import) or a model CLI.
+R8_ENGINE_LINE = re.compile(r'(?:"\$PY"|\$PY|/usr/bin/python3|python3)\s+(?:-u\s+)?(?:code/scripts/\S+\.py|scripts/tests/\S+\.py)'
+                            r'|"\$PY"\s+(?:-u\s+)?-\s|CC_ASK_CLAUDE_BIN|CX_ASK_CODEX_BIN|(?:^|[\s;(&|])(?:claude|codex)\s')
+R8_SUMMARY_PERSIST = ("tick", "gate", "plan", "fix")  # persist runs on PersistFixture (a data repo to push to)
+
+
+def summarypin_steps():
+    for doc in (LANES_DOC, KEYLESS_DOC):
+        for job, _, st in all_steps(doc):
+            if "# SUMMARYPIN-BEGIN" in str(st.get("run") or ""):
+                yield doc, job, st
+
+
+class R8SummaryStatic(unittest.TestCase):
+    def engine_lines(self, run):
+        code = without_blocks(run, ("XPY", "PATHPIN", "CLEANTOOLS", "SUMMARYPIN"))
+        return [l for l in logical_lines(code) if not l.lstrip().startswith("#") and R8_ENGINE_LINE.search(l)]
+
+    def test_one_summarypin_text_that_points_into_the_private_log(self):
+        found = list(summarypin_steps())
+        self.assertEqual(len(found), 34)  # 33 in lanes (15 PATHPIN steps + 18 plain), 1 in keyless
+        texts = {clean_block(st["run"], "SUMMARYPIN") for _, _, st in found}
+        self.assertEqual(len(texts), 1)
+        blk = texts.pop()
+        self.assertIn('export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"', blk)
+        # the Private log step saves every non-empty $LANES_LOG file (not only *.log)
+        self.assertIn("for name in sorted(os.listdir(sfd)):", step(LANES_DOC, "tick", "privlog")["run"])
+
+    def test_every_engine_or_model_step_outside_xpy_pins_the_summary_first(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for job, _, st in all_steps(doc):
+                run = str(st.get("run") or "")
+                lines = self.engine_lines(run)
+                if not lines:
+                    continue
+                with self.subTest(job=job, step=st.get("name")):
+                    if "# XPY-BEGIN" in run:  # every Engine call of an XPY step goes through xpy (R7 static test)
+                        self.assertTrue(all(re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s", l) for l in lines), lines)
+                        self.assertNotIn("# SUMMARYPIN-BEGIN", run)
+                        continue
+                    n += 1
+                    self.assertIn("# SUMMARYPIN-BEGIN", run)
+                    # right after the step's `set` line: nothing runs before it
+                    self.assertRegex(run, r"\Aset -[euo]+ pipefail\n# SUMMARYPIN-BEGIN")
+                    self.assertLess(run.index("# SUMMARYPIN-END"), run.index(lines[0].strip()[:40]))
+                    # nothing else in the step names the variable (no re-export to the runner's file)
+                    self.assertNotIn("GITHUB_STEP_SUMMARY", without_blocks(run, ("SUMMARYPIN",)))
+        self.assertEqual(n, 34)
+
+    def test_xpy_keeps_no_summary_variable(self):
+        xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
+        keep = re.search(r"for v in (.*?); do", " ".join(logical_lines(xpy))).group(1).split()
+        self.assertNotIn("GITHUB_STEP_SUMMARY", keep)
+        self.assertFalse([k for k in keep if k.startswith("GITHUB_") and k not in (
+            "GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")], keep)
+
+
+class R8SummaryBehaviour(FailClosedFixture):
+    """Every SUMMARYPIN step, run whole: an Engine stand-in that writes $GITHUB_STEP_SUMMARY leaves the runner's file
+    empty and lands its text in $LANES_LOG/step-summary.md (the private log)."""
+
+    def setUp(self):
+        super().setUp()
+        b = self.box
+        self.site = os.path.join(b.root, "r8site")
+        os.makedirs(self.site)
+        with open(os.path.join(self.site, "sitecustomize.py"), "w") as f:
+            f.write(R8_SUMMARY_SITE)
+        self.runner = os.path.join(b.root, "runner-summary.md")
+        self.priv = os.path.join(b.log, "step-summary.md")
+        self.child_log = os.path.join(b.root, "child-log")
+        os.makedirs(os.path.join(b.tmp, "fix-stage"))
+        open(os.path.join(b.tmp, "fix-stage", "round.json"), "w").close()
+
+    def reset(self):
+        open(self.runner, "w").close()
+        if os.path.exists(self.priv):
+            os.remove(self.priv)
+
+    def run_whole(self, doc, job, st, strip=False):
+        b = self.box
+        base = b.git("rev-parse", "HEAD", cwd=os.path.join(b.root, "state")).stdout.strip()
+        env = {"PYTHONPATH": self.site, "FAKE_R8_SUMMARY": "on", "GITHUB_STEP_SUMMARY": self.runner,
+               "MYTHOS_DATA_ROOT": os.path.join(b.root, "state"), "JOB_T0": str(int(time.time())), "MODE": "pass",
+               "PR": "", "IN_MODE": "pass", "IN_PR": "", "FIX_ON": "on", "BASE": base, "FAKE_ARGV_LOG": self.argv_log,
+               "GATE_APP_ID": "1", "INSTALLATION_ID": "2", "ROUND_RC": "0", "NOGROK_HOME": b.root}
+        if strip:
+            st = dict(st, run=without_blocks(st["run"], ("SUMMARYPIN",)))
+        open(b.out, "w").close()
+        return b.run_step(st, env, doc["jobs"][job].get("env"))
+
+    def lines(self, path):
+        return open(path).read().split("\n") if os.path.exists(path) else []
+
+    def test_every_step_keeps_an_engine_summary_out_of_the_public_summary(self):
+        n = 0
+        for doc, job, st in summarypin_steps():
+            if st.get("id") == "persist":
+                continue  # R8SummaryPersist
+            with self.subTest(job=job, step=st.get("name")):
+                self.reset()
+                r = self.run_whole(doc, job, st)
+                self.assertEqual(open(self.runner).read(), "", (r.stdout, r.stderr))
+                got = [l for l in self.lines(self.priv) if l.startswith("R8-SUMMARY ")]
+                # an Engine script (or a heredoc / -c Python the step starts after the block) wrote it, privately
+                self.assertTrue(got, (r.returncode, r.stdout, r.stderr))
+                self.assertNotIn("R8-SUMMARY", r.stdout + r.stderr)
+                n += 1
+        self.assertEqual(n, 30)
+
+    def test_without_the_block_the_text_reaches_the_public_summary(self):
+        # the control: the stand-in is not vacuous (an unpinned step publishes it)
+        for job, key in (("tick", "scan"), ("gate", "pass"), ("fix", "round"), ("tick", "WAKE lines")):
+            with self.subTest(job=job, key=key):
+                self.reset()
+                self.run_whole(LANES_DOC, job, step(LANES_DOC, job, key), strip=True)
+                self.assertIn("R8-SUMMARY ", open(self.runner).read())
+        self.reset()
+        self.run_whole(KEYLESS_DOC, "tests", step(KEYLESS_DOC, "tests", "Run the engine test suite"), strip=True)
+        self.assertIn("R8-SUMMARY run_suite_clean.py", open(self.runner).read())
+
+    def test_xpy_steps_never_hand_the_summary_to_an_engine_script(self):
+        n = 0
+        for job, key, script, tok in XPY_SITES:
+            with self.subTest(job=job, key=key):
+                self.script(script, R8_XPY_CHILD)
+                self.reset()
+                env = {"GITHUB_STEP_SUMMARY": self.runner, "FAKE_CHILD_LOG": self.child_log}
+                if tok:
+                    env[tok] = "x"
+                r = self.run_named(job, key, env)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                rows = [json.loads(l) for l in self.lines(self.child_log) if l]
+                os.remove(self.child_log)
+                self.assertEqual([(x["script"], x["summary"]) for x in rows], [(script, None)])
+                self.assertEqual(open(self.runner).read(), "")
+                n += 1
+        self.assertEqual(n, 8)
+
+
+class R8SummaryPersist(PersistFixture):
+    def test_pack_and_persist_keep_an_engine_summary_private(self):
+        b = self.box
+        site = os.path.join(b.root, "r8site")
+        os.makedirs(site)
+        with open(os.path.join(site, "sitecustomize.py"), "w") as f:
+            f.write(R8_SUMMARY_SITE)
+        runner, priv = os.path.join(b.root, "runner-summary.md"), os.path.join(b.log, "step-summary.md")
+        for job in R8_SUMMARY_PERSIST:
+            with self.subTest(job=job):
+                b.git("fetch", "-q", "origin", cwd=self.state)
+                b.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                open(runner, "w").close()
+                if os.path.exists(priv):
+                    os.remove(priv)
+                self.write(job, name="r8.json")
+                r, out = self.pack_and_persist(job, {"PYTHONPATH": site, "FAKE_R8_SUMMARY": "on",
+                                                     "GITHUB_STEP_SUMMARY": runner})
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), r.stdout + r.stderr)
+                self.assertEqual(open(runner).read(), "")
+                self.assertIn("R8-SUMMARY engine_state.py", open(priv).read())
+
+
+R8_GH_RO = r"""import json, os, shutil
+LAST_ERROR = [""]
+def get(path, paginate=False):
+    with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+        f.write(json.dumps({"call": "gh_ro.get", "PATH": os.environ.get("PATH"), "HOME": os.environ.get("HOME"),
+                            "gh": shutil.which("gh"), "env": sorted(k for k in os.environ if not k.startswith("FAKE_")
+                                                                   and k != "PYTHONPATH")}) + "\n")
+    if os.environ.get("FAKE_GH_RO_FAIL"):
+        LAST_ERROR[0] = "no login"
+        return None
+    return []
+"""
+R8_PUBLISH = r"""import json, os
+REPO = "Sky-High-Infinite-Techwork/Mythos-Writer"
+def load_app():
+    return "5736520", "2", "k"
+def mint(app_id, inst, key):
+    with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
+        f.write(json.dumps({"call": "P.mint", "app_dir": os.environ.get("MYTHOS_GATE_APP_DIR"),
+                            "HOME": os.environ.get("HOME")}) + "\n")
+    return "t", ""
+"""
+
+
+class R8SelftestUnderXpy(FailClosedFixture):
+    """Critic: mode=selftest runs its gh_ro read and App mint in the env live publish, PROOF and arm use (xpy)."""
+
+    def setUp(self):
+        super().setUp()
+        b = self.box
+        self.script("gh_ro.py", R8_GH_RO)
+        self.script("nogrok_gate_publish.py", R8_PUBLISH)
+        self.child_log = os.path.join(b.root, "child-log")
+        self.cli = os.path.join(b.tmp, "cli", "bin")
+        self.planted = os.path.join(b.root, "planted-ran")
+        os.makedirs(self.cli)
+        for tool in ("gh", "git", "python3", "env"):
+            with open(os.path.join(self.cli, tool), "w") as f:
+                f.write(f'#!/bin/sh\necho "== {tool} $*" >> {self.planted}\nexit 0\n')
+            os.chmod(os.path.join(self.cli, tool), 0o755)
+
+    def selftest(self, **extra):
+        env = {"PATH": os.pathsep.join((self.cli, self.box.env({})["PATH"])), "FAKE_CHILD_LOG": self.child_log,
+               "GH_CONFIG_DIR": "/evil-gh", "GH_TOKEN": "inherited-SENTINEL", "R8_INHERITED": "x",
+               "GITHUB_STEP_SUMMARY": os.path.join(self.box.root, "runner-summary.md"),
+               "MYTHOS_GATE_APP_DIR": os.path.join(self.box.tmp, "gate-app")}
+        env.update(extra)
+        r = self.run_named("tick", "Selftest", env)
+        rows = [json.loads(l) for l in open(self.child_log).read().splitlines()] if os.path.exists(self.child_log) else []
+        if os.path.exists(self.child_log):
+            os.remove(self.child_log)
+        return r, rows
+
+    def test_the_read_and_the_mint_run_in_the_xpy_env(self):
+        r, rows = self.selftest()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("selftest: exit 0", r.stdout)
+        self.assertEqual([x["call"] for x in rows], ["gh_ro.get", "P.mint"])
+        read, mint = rows
+        self.assertEqual(read["PATH"], "/usr/bin:/bin")
+        self.assertIn(read["gh"], (None, "/usr/bin/gh"))
+        self.assertTrue(read["HOME"].startswith(os.path.join(self.box.tmp, "clean-home.")), read["HOME"])
+        for name in ("GH_CONFIG_DIR", "GH_TOKEN", "R8_INHERITED", "GITHUB_STEP_SUMMARY", "LANES_LOG", "GITHUB_ENV"):
+            self.assertNotIn(name, read["env"])
+        self.assertEqual([k for k in read["env"] if not (XPY_KEEP_OK.match(k) or k in (
+            "PATH", "HOME", "LANG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"))], [])
+        self.assertEqual(mint["app_dir"], os.path.join(self.box.tmp, "gate-app"))  # the App key dir survives env -i
+        self.assertEqual(mint["HOME"], read["HOME"])
+        self.assertFalse(os.path.exists(self.planted), open(self.planted).read() if os.path.exists(self.planted) else "")
+        self.assertNotIn("SENTINEL", r.stdout + r.stderr)
+
+    def test_a_read_that_needs_what_xpy_drops_fails_the_selftest(self):
+        r, rows = self.selftest(FAKE_GH_RO_FAIL="1")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("selftest: exit 1", r.stdout)
+        self.assertEqual([x["call"] for x in rows], ["gh_ro.get"])
+        self.assertIn("gh_ro read failed (no login)", "".join(open(os.path.join(self.box.log, n)).read()
+                                                              for n in os.listdir(self.box.log)))
+
+    def test_the_selftest_step_runs_its_heredoc_through_xpy(self):
+        run = step(LANES_DOC, "tick", "Selftest")["run"]
+        self.assertIn("# XPY-BEGIN", run)
+        self.assertNotIn("# PATHPIN-BEGIN", run)
+        self.assertRegex(run, r"(?m)^xpy \"\$PY\" - <<'EOF'$")
 
 
 if __name__ == "__main__":

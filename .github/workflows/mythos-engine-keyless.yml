@@ -159,6 +159,12 @@ jobs:
         working-directory: code
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           rc=0
           /usr/bin/python3 scripts/tests/run_suite_clean.py >>"$LANES_LOG/suite.log" 2>&1 || rc=$?
           echo "engine suite: exit $rc"

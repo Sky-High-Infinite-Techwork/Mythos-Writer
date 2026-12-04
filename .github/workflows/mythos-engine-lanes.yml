@@ -40,6 +40,10 @@ name: mythos-engine-lanes
 # a fixed list of non-secret settings and only that call's token (XPY). Every other step that runs Engine code holds no
 # token in its env when it does, and puts a dir of links to /usr/bin/git and /usr/bin/gh first on PATH (PATHPIN).
 # Either way an Engine script's gh and git are the system ones, never a tool in a dir an earlier step put on PATH.
+# R8 (Shield gate must-fix 1): Writer is public, so its job summaries are public. Every step that runs Engine code or a
+# model CLI outside XPY points GITHUB_STEP_SUMMARY at a file in its private log dir before any of them runs
+# (SUMMARYPIN); XPY drops the variable. R8 (Critic gate must-fix 1): the tick Selftest runs its gh_ro read and App
+# mint under XPY, so mode=selftest proves the env that live publish, PROOF and arm use.
 
 on:
   schedule:
@@ -307,6 +311,12 @@ jobs:
           IN_PR: ${{ needs.admit.outputs.pr }}
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -358,6 +368,12 @@ jobs:
         if: steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run'
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # Engine's tick guard: the marker is present and the data repo holds every dedupe record of Engine's own
           # engine-state (engine-ref; Engine's watcher files are ignored). engine-ref is depth 1000 with no kept
           # credentials, as in Engine. Output stays in the private log.
@@ -380,6 +396,12 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -420,6 +442,12 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -446,6 +474,12 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -473,6 +507,12 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -508,6 +548,12 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -549,6 +595,12 @@ jobs:
           PR: ${{ steps.mode.outputs.pr }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -718,26 +770,63 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
-          # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
-          # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
-          # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
-          # git child get the system tools; a CLI found only in a later dir (claude, node) still resolves. A step that holds a
-          # token when it runs Engine code uses XPY instead.
-          for xtool in /usr/bin/git /usr/bin/gh /usr/bin/mktemp /usr/bin/ln; do
-            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; no Engine script ran"; exit 1; }
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
-          if ! xpin="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
-             || ! { /usr/bin/ln -s /usr/bin/git "$xpin/git" && /usr/bin/ln -s /usr/bin/gh "$xpin/gh"; }; then
-            echo "::error title=Clean tools::cannot link the system tools; no Engine script ran"; exit 1
-          fi
-          export PATH="$xpin:/usr/bin:/bin:$PATH"
-          # PATHPIN-END
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
           install -d -m 0700 "$MYTHOS_DATA_ROOT"
+          # R8 (Critic gate must-fix 1): the read and the mint run under xpy, the same env -i as live publish, PROOF and arm
+          # (PATH /usr/bin:/bin, a fresh HOME, the kept settings only). gh_ro's login is gh_fallback.CONFIG_DIR, a fixed path
+          # (not under HOME) engine-setup writes; the App key is MYTHOS_GATE_APP_DIR (kept). A login that needs anything XPY
+          # drops fails here, in selftest, not first in a live tick.
           # The subshell is a plain command, never the left side of `||` / `&&`: there bash ignores its `set -e`, and a
           # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
           set +e
           ( set -e
-          "$PY" - <<'EOF'
+          xpy "$PY" - <<'EOF'
           import gh_ro, nogrok_gate_publish as P
           pulls = gh_ro.get(f"repos/{P.REPO}/pulls?state=open&per_page=100", paginate=True)
           assert isinstance(pulls, list), f"gh_ro read failed ({gh_ro.LAST_ERROR[0]})"
@@ -750,7 +839,10 @@ jobs:
           ) >>"$LANES_LOG/selftest.log" 2>&1
           rc=$?
           set -e
-          echo "selftest: exit $rc"; exit "$rc"
+          echo "selftest: exit $rc"
+          # not a bare `exit "$rc"`: shellcheck then calls CLEANTOOLS' xenv unused (this step runs no git or gh; the block
+          # is here for the clean HOME xpy needs)
+          [ "$rc" -eq 0 ] || exit "$rc"
 
       - name: Scan
         id: scan
@@ -761,6 +853,12 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -856,6 +954,12 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           rc=0; /usr/bin/python3 code/scripts/engine_state.py wake --root state --job tick >>"$LANES_LOG/wake.log" 2>&1 || rc=$?
           n="$(grep -c '^::warning' "$LANES_LOG/wake.log" || true)"
           [ "${n:-0}" -eq 0 ] || echo "::warning title=Engine WAKE (tick)::$n alert line(s); rows are in logs/engine/wake.jsonl on the data repo"
@@ -866,6 +970,12 @@ jobs:
         if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success' && steps.guard.outcome == 'success'
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error title=State base::cannot read the engine-state base commit; nothing packed or pushed"
             exit 1
@@ -892,6 +1002,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
@@ -1328,6 +1444,12 @@ jobs:
         if: needs.tick.outputs.mode != 'selftest'
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
           # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
           rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
@@ -1367,6 +1489,12 @@ jobs:
       - name: Electron for the Probe (pinned, checksum-verified; no model, no secret)
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           on="$(/usr/bin/python3 -c 'import json; print(json.load(open("code/scripts/data/final_gate.json")).get("probe_electron_cache") is True)')"
           if [ "$on" != True ]; then echo "probe_electron_cache off: no Electron"; exit 0; fi
           { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends xvfb xauth libnss3 \
@@ -1383,6 +1511,12 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -1442,6 +1576,12 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -1493,6 +1633,12 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -1574,6 +1720,12 @@ jobs:
           BASE: ${{ steps.pass.outputs.base }}
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           "$PY" code/scripts/engine_state.py pack --producer gate --root state --base "$BASE" --out "$RUNNER_TEMP/$DELTA_NAME" \
             >>"$LANES_LOG/pack.log" 2>&1
           n="$("$PY" -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$RUNNER_TEMP/$DELTA_NAME/manifest.json")"
@@ -1600,6 +1752,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
@@ -2041,6 +2199,12 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
           # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
           rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
@@ -2078,6 +2242,12 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -2228,6 +2398,12 @@ jobs:
           BASE: ${{ steps.pass.outputs.base }}
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           "$PY" code/scripts/engine_state.py pack --producer plan --root state --base "$BASE" --out "$RUNNER_TEMP/$DELTA_NAME" \
             >>"$LANES_LOG/pack.log" 2>&1
           n="$("$PY" -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$RUNNER_TEMP/$DELTA_NAME/manifest.json")"
@@ -2257,6 +2433,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
@@ -2676,6 +2858,12 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
           # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
           rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
@@ -2828,6 +3016,12 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           rc=0; /usr/bin/python3 code/scripts/engine_state.py wake --root state --job publish >>"$LANES_LOG/wake.log" 2>&1 || rc=$?
           n="$(grep -c '^::warning' "$LANES_LOG/wake.log" || true)"
           [ "${n:-0}" -eq 0 ] || echo "::warning title=Engine WAKE (publish)::$n alert line(s); rows are in logs/engine/wake.jsonl on the data repo"
@@ -3137,6 +3331,12 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
           # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
           rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
@@ -3624,6 +3824,12 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # Engine's marker check (docs/DATA-REPO-CUTOVER.md): the data repo's engine-state must carry the cutover marker
           # (written by the verified copy) before anything here reads or writes it. Output stays in the private log.
           rc=0; /usr/bin/python3 code/scripts/data_repo_cutover.py marker --root state >>"$LANES_LOG/cutover.log" 2>&1 || rc=$?
@@ -3674,6 +3880,12 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -3708,6 +3920,12 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -3747,6 +3965,12 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -3910,6 +4134,12 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           rc=0; /usr/bin/python3 code/scripts/engine_state.py wake --root state --job fix >>"$LANES_LOG/wake.log" 2>&1 || rc=$?
           n="$(grep -c '^::warning' "$LANES_LOG/wake.log" || true)"
           [ "${n:-0}" -eq 0 ] || echo "::warning title=Engine WAKE (fix)::$n alert line(s); rows are in logs/engine/wake.jsonl on the data repo"
@@ -3922,6 +4152,12 @@ jobs:
           BASE: ${{ steps.round.outputs.base }}
         run: |
           set -euo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           /usr/bin/python3 code/scripts/engine_state.py pack --producer fix --root state --base "$BASE" \
             --out "$RUNNER_TEMP/$DELTA_NAME" >>"$LANES_LOG/pack.log" 2>&1
           n="$(/usr/bin/python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$RUNNER_TEMP/$DELTA_NAME/manifest.json")"
@@ -3948,6 +4184,12 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
           # PERSIST-BEGIN (the same text in tick, gate, plan and fix; only PRODUCER and DELTA_NAME differ)
           # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
           # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
