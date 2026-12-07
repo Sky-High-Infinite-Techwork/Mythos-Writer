@@ -1,0 +1,419 @@
+name: mythos-engine-keyless
+
+# Phase 3. Engine unit tests on public Writer, no model logins.
+# Main, schedule, and manual only. Never a pull-request or pull-request-target event, never forks.
+# Checks out private SkyyPlayz/Mythos-Engine with a read-only token (environment "lanes"
+# so the token is not available to PRs). Public log prints only pass or fail: the suite's full output goes
+# to $LANES_LOG and then the private data repo branch lanes-logs (runs/<YYYY-MM-DD>/<run id>-<attempt>/keyless/), as in
+# mythos-engine-lanes.yml. A missing secret or a failing suite fails the run (red), never a silent skip.
+# This workflow does not depend on MYTHOS_LANES_HOST: tests can run even while
+# the live engine is still on Engine.
+# R6 (Codex Shield S1): the lanes environment's deployment-branch policy (one custom branch rule, main) is what keeps
+# its secrets off every other ref; the tests job reads it back first and stops red on any other policy (ENVPOLICY).
+# R6 (Codex Shield S2): git and gh with a token run from /usr/bin in a scrubbed env with a fresh HOME (CLEANTOOLS).
+# R6 (Codex Critic C3): the private log fetches the log branch tip without file contents (blob:none, sparse).
+
+on:
+  schedule:
+    # Nightly 07:41 UTC (12:41 AM America/Denver in winter).
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  DATA_REPO: ${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}
+  LOG_BRANCH: lanes-logs
+  # R5 (Codex Shield 1): every job that holds a secret runs Engine code (scripts and the engine-setup composite action)
+  # from this one reviewed Engine commit, never Engine's moving main. Moving Engine forward is a reviewed Writer change
+  # to this line (and the same line in mythos-engine-lanes.yml); the tests pin both to the same full sha.
+  ENGINE_SHA: 605f38a0af958be4552dc1a8fef54a8c66d87da3
+
+concurrency:
+  group: mythos-engine-keyless
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - name: Admit a main-branch run only
+        id: gate
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "result=fail" >> "$GITHUB_OUTPUT"
+          if [ "$REPO" != "Sky-High-Infinite-Techwork/Mythos-Writer" ]; then
+            echo "reject: repository" >&2
+            exit 1
+          fi
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "reject: ref is not main" >&2
+            exit 1
+          fi
+          case "$EVENT" in
+            schedule|workflow_dispatch) ;;
+            *) echo "reject: event" >&2; exit 1 ;;
+          esac
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "result=pass" >> "$GITHUB_OUTPUT"
+
+  tests:
+    needs: admit
+    if: needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # Engine's suite (~4.5k tests) has no runner baseline yet: 60 min until a first dispatched run proves less.
+    timeout-minutes: 60
+    environment: lanes
+    permissions:
+      contents: read
+    steps:
+      - name: Confirm the trusted ref before checkout
+        env:
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
+          test "$REF" = "refs/heads/main"
+          # Full script output goes here (never the public log); the job's Private log step saves it.
+          install -d -m 0700 "$RUNNER_TEMP/lanes-log"
+          echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
+
+      - name: Lanes environment is main-only (fail closed)
+        env:
+          POLICY_TOKEN: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # ENVPOLICY-BEGIN (R6, Codex Shield S1: the same text in lanes admit and keyless tests). GitHub hands the lanes
+          # secrets only to a job whose ref passes the lanes environment's deployment-branch policy. It must be exactly one
+          # custom branch rule, main (not protected-branches mode, no pattern, no tag rule): then a dispatch on any other ref,
+          # whose own copy of this file could drop every check, never gets a lanes secret. Read back on every run (a public
+          # read; the token only lifts the rate limit); any other policy, or a failed read, is red.
+          lanes_env_main_only() {
+            local got
+            [ -n "${1:-}" ] || return 1  # no token: refused, never an anonymous read
+            got="$(GH_TOKEN="$1" gh api "repos/Sky-High-Infinite-Techwork/Mythos-Writer/environments/lanes" \
+              --jq '[.name, (.deployment_branch_policy.protected_branches | tostring), (.deployment_branch_policy.custom_branch_policies | tostring)] | join(" ")' \
+              2>/dev/null)" || return 1
+            [ "$got" = "lanes false true" ] || return 1
+            got="$(GH_TOKEN="$1" gh api "repos/Sky-High-Infinite-Techwork/Mythos-Writer/environments/lanes/deployment-branch-policies?per_page=100" \
+              --jq '[(.total_count | tostring), (.branch_policies | length | tostring), (.branch_policies[] | "\(.type):\(.name)")] | join(" ")' \
+              2>/dev/null)" || return 1
+            [ "$got" = "1 1 branch:main" ]
+          }
+          # ENVPOLICY-END
+          if ! lanes_env_main_only "${POLICY_TOKEN:-}"; then
+            echo "::error title=Keyless admit::the lanes environment is not limited to main (one custom branch rule, main), or cannot be read; no engine tests ran"
+            exit 1
+          fi
+
+      - name: Secrets present (fail loud, never skip)
+        env:
+          HAS_READ: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN != '' }}
+          HAS_DATA: ${{ secrets.MYTHOS_DATA_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          miss=""
+          [ "$HAS_READ" = true ] || miss="$miss MYTHOS_ENGINE_READ_TOKEN"
+          [ "$HAS_DATA" = true ] || miss="$miss MYTHOS_DATA_TOKEN"
+          if [ -n "$miss" ]; then
+            echo "::error title=Keyless secrets::not set on the lanes environment:$miss; no engine tests ran"
+            exit 1
+          fi
+
+      - name: Check out private Engine at ENGINE_SHA (read-only token)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SkyyPlayz/Mythos-Engine
+          ref: ${{ env.ENGINE_SHA }}
+          token: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
+          path: code
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run the engine test suite
+        working-directory: code
+        run: |
+          set -uo pipefail
+          # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
+          # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
+          # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
+          # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
+          export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
+          # SUMMARYPIN-END
+          rc=0
+          /usr/bin/python3 scripts/tests/run_suite_clean.py >>"$LANES_LOG/suite.log" 2>&1 || rc=$?
+          echo "engine suite: exit $rc"
+          exit "$rc"
+
+      - name: Private log (full output to the data repo; public shows only a summary)
+        id: privlog
+        if: always()
+        env:
+          JOB: keyless
+          LANES_MODE: keyless
+          DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
+          RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -uo pipefail
+          # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
+          # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
+          # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
+          # LOG_BRANCH under runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/. Token: this step's env only, through a credential helper.
+          # Growth bound: only non-empty logs are saved (a no-work run commits nothing); each file is capped at 5 MiB.
+          # Dirs are runs/<YYYY-MM-DD>/<run id>-<attempt>/<job>/ so an owner-approved prune can drop old days whole.
+          # Nothing here deletes or rewrites the branch (deletes are an owner call).
+          # R2 must-fix 6: the data token leaves this step's environment before anything else runs. Only the gh read and
+          # the git commands below get it (a one-command env); no Python process this step starts ever sees it.
+          data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN
+          if [ -z "${LANES_LOG:-}" ]; then
+            echo "private log: nothing to save"; exit 0  # the job stopped before its log dir was made
+          fi
+          # R5 (Codex Critic 3): an unreadable, missing or linked log dir is red, never "nothing to save". find's errors
+          # are not discarded: its exit code decides, and only a readable dir with no non-empty file is a no-op.
+          if [ -L "$LANES_LOG" ] || [ ! -d "$LANES_LOG" ] \
+             || ! found="$(find "$LANES_LOG" -mindepth 1 -maxdepth 1 -type f -size +0 2>/dev/null)"; then
+            echo "::error title=Private log::cannot read this job's log dir; nothing was saved"; exit 1
+          fi
+          if [ -z "$found" ]; then
+            echo "private log: nothing to save"; exit 0
+          fi
+          # Public titles are an exact allowlist of fixed names (never data: a title can carry names or paths). A new
+          # title is a reviewed change here; every other title, and every body, stays in the private log.
+          for f in "$LANES_LOG"/*.log; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            grep -ohE '^::(error|warning) title=[^:]{1,60}::' "$f" 2>/dev/null || true
+          done | sort -u | while IFS= read -r line; do
+            title="${line#::*title=}"; title="${title%::}"
+            case "$title" in
+              "PROOF author"|"data-repo-state (not cut over)"|"Data repo engine-state is behind Engine's"|"Engine problem"|\
+              "Engine WAKE (tick)"|"Engine WAKE (gate)"|"Engine WAKE (plan)"|"Engine WAKE (fix)"|"Engine WAKE (publish)"|\
+              "engine-setup"|"Lock dir"|"Clone root"|"Codex lane off"|"Claude login failed"|"Codex login failed")
+                echo "${line}details are in the private log" ;;
+            esac
+          done
+          # R6 (Codex Shield S3): a dry run writes nothing anywhere, this log included (the mode's promise). Its full
+          # output stays on the runner; only the summary above is public. LANES_MODE is admit's mode, set on the step.
+          if [ "${LANES_MODE:-}" = dry-run ]; then
+            echo "private log: dry run, nothing pushed"; exit 0
+          fi
+          if [ -z "$data_token" ]; then
+            echo "::error title=Private log::MYTHOS_DATA_TOKEN is not set; this job's full output was not saved"; exit 1
+          fi
+          export GIT_TERMINAL_PROMPT=0
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
+          # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
+          data_repo_private() {
+            local got
+            got="$(GH_TOKEN="$data_token" gh api "repos/$DATA_REPO" \
+              --jq '[.full_name, (.private | tostring), .owner.login] | join(" ")' 2>/dev/null)" || return 1
+            [ "${got,,}" = "${DATA_REPO,,} true skyyplayz" ]
+          }
+          if ! data_repo_private; then
+            echo "::error title=Private log::the data repo is not a private SkyyPlayz repo (or cannot be read); nothing was saved"; exit 1
+          fi
+          repo="$RUNNER_TEMP/lanes-log-repo"
+          url="https://github.com/$DATA_REPO.git"
+          if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error title=Private log::cannot read the date; nothing was saved"; exit 1
+          fi
+          dest="runs/$day/$RUN_KEY/$JOB"
+          # R5 (Codex Shield 3): this step's own repo, hooks and fsmonitor off, and the fixed URL checked against
+          # every git rewrite before any fetch or push.
+          rgit() { git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          # shellcheck disable=SC2016  # $DATA_TOKEN expands inside the helper's own shell, not here
+          lgit() { DATA_TOKEN="$data_token" git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
+            -c 'credential.helper=!f(){ echo username=x-access-token; echo "password=$DATA_TOKEN"; }; f' "$@"; }
+          for try in 1 2 3 4 5; do
+            if [ "$try" -gt 1 ]; then
+              sleep "$(( try * 3 + RANDOM % 5 ))"  # jittered backoff: gate, plan and fix often finish together
+            fi
+            rm -rf "$repo"; git init -q "$repo"
+            git -C "$repo" remote add origin "https://github.com/$DATA_REPO.git"
+            if [ "$(rgit remote get-url --all origin 2>/dev/null)" != "$url" ] \
+               || [ "$(rgit remote get-url --push --all origin 2>/dev/null)" != "$url" ]; then
+              echo "::error title=Private log::git config rewrites the data repo URL; nothing was saved"; exit 1
+            fi
+            # R6 (Codex Critic C3): a partial, sparse copy of the log branch. The fetch is the tip only (depth 1) with no
+            # file contents (blob:none: no old log is downloaded) and the work tree holds this job's dest dir only, so
+            # a save costs the same on day 1 and day 400.
+            if ! { rgit config remote.origin.promisor true && rgit config remote.origin.partialclonefilter blob:none \
+                   && rgit config core.sparseCheckout true && mkdir -p "$repo/.git/info" \
+                   && printf '/%s/\n' "$dest" > "$repo/.git/info/sparse-checkout"; } >/dev/null 2>&1; then
+              echo "::error title=Private log::cannot set up this step's log repo; nothing was saved"; exit 1
+            fi
+            r=0; lgit ls-remote --exit-code origin "refs/heads/$LOG_BRANCH" >/dev/null 2>&1 || r=$?
+            if [ "$r" -eq 0 ]; then
+              if ! lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH" >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+              # R7 (Critic HARD-2): an earlier try's push can land and still report a failure. Then the tip already holds this
+              # job's dest dir (dest is unique to this run, attempt and job), whose blobs this partial copy never fetched, so a
+              # reset would fail. A dest that is exactly one dir on the fetched tip is this job's saved log: done, nothing read
+              # or checked out. Anything else there (a file, a link, a git error) goes on to the tree check below, which refuses.
+              if xent="$(rgit --literal-pathspecs ls-tree FETCH_HEAD -- "$dest" 2>/dev/null)"; then
+                case "$xent" in
+                  *$'\n'*) ;;
+                  "040000 tree "*$'\t'"$dest") echo "private log: already saved (an earlier try's push landed)"; exit 0 ;;
+                esac
+              fi
+              if ! rgit reset -q --hard FETCH_HEAD >/dev/null 2>&1; then
+                echo "::error title=Private log::cannot fetch $LOG_BRANCH"; exit 1
+              fi
+            elif [ "$r" -eq 2 ]; then
+              rgit symbolic-ref HEAD "refs/heads/$LOG_BRANCH"
+            else
+              echo "::error title=Private log::cannot read the data repo"; exit 1
+            fi
+            # R6 fold 21: the refuse check reads the fetched tree, not the work tree. A sparse checkout need not put a
+            # file or link that sits at runs/ (or at any other prefix of dest) in the work tree (git 2.43/2.44 do not),
+            # so the copier alone can miss it. Every prefix of dest on the branch tip must be a dir or absent; a file,
+            # a link, a submodule, or any git error refuses the save before anything is copied.
+            if [ "$r" -eq 0 ]; then
+              xp=""; IFS=/ read -r -a xparts <<< "$dest"
+              for xc in "${xparts[@]}"; do
+                xp="${xp:+$xp/}$xc"
+                if ! xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+                [ -n "$xent" ] || break  # absent here, so absent below: the copier makes it
+                case "$xent" in
+                  *$'\n'*) xok=0 ;;
+                  "040000 tree "*$'\t'"$xp") xok=1 ;;
+                  *) xok=0 ;;
+                esac
+                if [ "$xok" != 1 ]; then
+                  echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+                fi
+              done
+            fi
+            # R2 must-fix 5: regular files only, opened with O_NOFOLLOW (a link to a runner file is never followed or
+            # saved); each tail is written whole under a temp name, then renamed. Any read or write error stops the step
+            # before the commit, so a partial or empty tail is never saved as the log.
+            # R5 (Codex Shield 4): no directory is followed through a symlink either. The log dir and the repo are opened
+            # one component at a time from / with O_NOFOLLOW, the dest dirs are made and opened the same way inside the
+            # opened repo (a link committed to the log branch is refused, never followed), and every read and write is
+            # relative to those opened dirs.
+            if ! /usr/bin/python3 - "$LANES_LOG" "$repo" "$dest" 5242880 2>/dev/null <<'EOF'
+          import errno, os, stat, sys
+          src, root, rel, cap = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+          D = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          def opendir(path, at=None, make=False):
+              parts = [p for p in path.split("/") if p]
+              if (at is None) != path.startswith("/") or any(p in (".", "..") for p in parts):
+                  raise OSError(errno.EINVAL, path)
+              fd = os.open("/", D) if at is None else os.dup(at)
+              try:
+                  for p in parts:
+                      if make:
+                          try:
+                              os.mkdir(p, 0o755, dir_fd=fd)
+                          except FileExistsError:
+                              pass
+                      nfd = os.open(p, D, dir_fd=fd)
+                      os.close(fd)
+                      fd = nfd
+              except BaseException:
+                  os.close(fd)
+                  raise
+              return fd
+          try:
+              sfd = opendir(src)
+              rfd = opendir(root)
+              dfd = opendir(rel, at=rfd, make=True)
+              for name in sorted(os.listdir(sfd)):
+                  try:
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sfd)
+                  except OSError as e:
+                      if e.errno == errno.ELOOP:
+                          continue  # a symlink: never followed, never saved
+                      raise
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                      os.close(fd)
+                      continue  # a directory, pipe or device, or an empty log: left out
+                  with os.fdopen(fd, "rb") as f:
+                      want = min(st.st_size, cap)
+                      f.seek(st.st_size - want)
+                      data = f.read(want)
+                  if len(data) != want:
+                      sys.exit(1)
+                  part = "." + name + ".part"
+                  ofd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644,
+                                dir_fd=dfd)
+                  with os.fdopen(ofd, "wb") as out:
+                      out.write(data)
+                  os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+          except OSError:
+              sys.exit(1)
+          EOF
+            then
+              echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+            fi
+            rgit add -- "$dest"
+            if rgit diff --cached --quiet; then echo "private log: nothing new"; exit 0; fi
+            # R6: the commit only adds this job's own files under dest. A file or link where a dest dir goes is never
+            # replaced (nor followed): any other change on the branch stops the step before the commit.
+            if ! staged="$(rgit diff --cached --no-renames --name-status 2>/dev/null)" || [ -z "$staged" ]; then
+              echo "::error title=Private log::cannot read this job's staged logs; nothing was saved"; exit 1
+            fi
+            tab=$'\t'
+            while IFS= read -r line; do
+              case "$line" in
+                "A${tab}$dest/"*) case "${line#"A${tab}$dest/"}" in ''|*/*|'"'*) line="" ;; esac ;;
+                *) line="" ;;
+              esac
+              if [ -z "$line" ]; then
+                echo "::error title=Private log::cannot copy this job's logs; nothing was saved"; exit 1
+              fi
+            done <<< "$staged"
+            rgit -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
+            if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
+          done
+          echo "::error title=Private log::push to $LOG_BRANCH failed 5 times"
+          exit 1
+          # PRIVLOG-END
+      - name: Public result (pass/fail only)
+        if: always()
+        run: echo "result=${{ job.status == 'success' && 'pass' || 'fail' }}"
