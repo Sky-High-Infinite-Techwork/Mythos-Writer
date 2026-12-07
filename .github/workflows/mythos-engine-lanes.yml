@@ -77,7 +77,7 @@ env:
   # R5 (Codex Shield 1): every job that holds a secret runs Engine code (scripts and the engine-setup composite action)
   # from this one reviewed Engine commit, never Engine's moving main. Moving Engine forward is a reviewed Writer change
   # to this line (and the same line in mythos-engine-keyless.yml); the tests pin both to the same full sha.
-  ENGINE_SHA: 605f38a0af958be4552dc1a8fef54a8c66d87da3
+  ENGINE_SHA: 044debbbe4fe921d0a96753a0b36a19f2978d408
   DATA_REPO: ${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}
   # Engine's Phase 2 scripts read MYTHOS_DATA_REPO (and fall back to Engine when it is unset): same value here.
   MYTHOS_DATA_REPO: ${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}
