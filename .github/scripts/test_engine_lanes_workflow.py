@@ -894,7 +894,7 @@ class Box:
         with open(os.path.join(scripts, "engine_state.py"), "w") as f:
             f.write(FAKE_STATE)
         for n in ("nogrok_final_gate.py", "nogrok_engine_plan.py", "nogrok_engine_proof.py", "nogrok_engine_arm.py",
-                  "nogrok_flow_step.py", "nogrok_gate_publish.py", "nogrok_autofix.py", "engine_host.py",
+                  "nogrok_engine_refresh.py", "nogrok_flow_step.py", "nogrok_gate_publish.py", "nogrok_autofix.py", "engine_host.py",
                   "actions_runtime.py", "electron_cache.py", "watch/brother_watch.py", "tests/run_suite_clean.py"):
             with open(os.path.join(scripts, n), "w") as f:
                 f.write(FAKE_SCRIPT)
@@ -3165,7 +3165,7 @@ class FailClosedBehaviour(FailClosedFixture):
         open(os.path.join(self.box.tmp, "fix-stage", "round.json"), "w").close()
         cases = (("tick", "Flow step", "flow step"), ("tick", "Publish mythos/final-gate", "publish"),
                  ("publish", "Publish mythos/final-gate", "publish"), ("act", "proof", "proof"),
-                 ("act", "Arm auto-merge", "arm"), ("fix", "push", "fix push"))
+                 ("act", "Arm auto-merge", "arm"), ("act", "Refresh stale heads", "refresh"), ("fix", "push", "fix push"))
         for job, key, word in cases:
             for rc in ("0", "5"):
                 with self.subTest(job=job, key=key, rc=rc):
@@ -3202,6 +3202,7 @@ class FailClosedBehaviour(FailClosedFixture):
                 ("gate", "pass", "nogrok_final_gate.py", ["--live"]),
                 ("act", "proof", "nogrok_engine_proof.py", ["--post"]),
                 ("act", "Arm auto-merge", "nogrok_engine_arm.py", ["--live"]),
+                ("act", "Refresh stale heads", "nogrok_engine_refresh.py", ["--live"]),
                 ("fix", "round", "nogrok_autofix.py", ["--live", "--stage", "<stage>"]))
 
     def test_a_one_pr_pass_gives_every_live_script_that_pr(self):
@@ -4032,7 +4033,8 @@ R6_HOST_STEPS = (("gate", "pass", "nogrok_final_gate.py", None), ("plan", "pass"
                  ("tick", "Publish mythos/final-gate", "nogrok_gate_publish.py", None),
                  ("publish", "Publish mythos/final-gate", "nogrok_gate_publish.py", None),
                  ("act", "proof", "nogrok_engine_proof.py", None),
-                 ("act", "Arm auto-merge", "nogrok_engine_arm.py", None))
+                 ("act", "Arm auto-merge", "nogrok_engine_arm.py", None),
+                 ("act", "Refresh stale heads", "nogrok_engine_refresh.py", None))
 CTL_EXPR = "${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}"
 HOST_VARIANTS = (("engine", [["MYTHOS_LANES_HOST", "engine"]]), ("unset", []),
                  ("twice", [["MYTHOS_LANES_HOST", "writer"], ["MYTHOS_LANES_HOST", "writer"]]),
@@ -4159,7 +4161,7 @@ class R6HostRecheck(FailClosedFixture):
             for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
                 self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
         self.assertEqual(len(texts), 1, texts)
-        self.assertEqual(len(where), 12, where)  # 8 steps + the 4 persist copies
+        self.assertEqual(len(where), 13, where)  # 9 steps (+ stale-head refresh) + the 4 persist copies
         for job, key, _, _ in R6_HOST_STEPS:
             self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
         for job in STATE_JOBS:
@@ -4631,7 +4633,7 @@ class R6CleanTools(PersistFixture):
                                  (label, open(self.marker).read() if os.path.exists(self.marker) else ""))
                 self.assertEqual(self.evil_refs(), "", label)
                 self.assertNotIn("-EVIL", r.stdout + r.stderr)
-        self.assertEqual(n, 23)  # every CLEANTOOLS copy, each run once
+        self.assertEqual(n, 24)  # every CLEANTOOLS copy, each run once
         self.assertTrue(self.origin_has("data/gate/clean-gate.json"))
 
     def test_a_planted_system_git_config_is_never_read(self):
@@ -4653,7 +4655,7 @@ class R6CleanTools(PersistFixture):
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
         self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
-        self.assertEqual(len(found), 26)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
+        self.assertEqual(len(found), 27)  # refresh step (stale heads); R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
         for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
                        'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
             self.assertIn(needle, CLEAN_BLOCK)
@@ -4949,6 +4951,7 @@ XPY_SITES = (  # (job, step, Engine script it runs, the one token the call passe
     ("plan", "pass", "nogrok_engine_plan.py", "MYTHOS_WRITE_TOKEN"),
     ("act", "proof", "nogrok_engine_proof.py", "MYTHOS_WRITE_TOKEN"),
     ("act", "Arm auto-merge", "nogrok_engine_arm.py", "MYTHOS_WRITE_TOKEN"),
+    ("act", "Refresh stale heads", "nogrok_engine_refresh.py", "MYTHOS_WRITE_TOKEN"),
     ("fix", "Push the staged round", "nogrok_autofix.py", "MYTHOS_WRITE_TOKEN"),
 )
 PATHPIN_SITES = (  # steps that run Engine code from a script file with no token in their env (behaviour-tested)
@@ -5042,7 +5045,7 @@ class R7EngineChildTools(FailClosedFixture):
                 self.assert_never_planted((job, key))
                 self.assertNotIn("SENTINEL", r.stdout + r.stderr)
                 n += 1
-        self.assertEqual(n, 8)
+        self.assertEqual(n, 9)  # + the act stale-head refresh step
 
     def test_a_planted_python_or_timeout_is_never_the_one_that_runs(self):
         # "$PY" is an absolute path and the plan pass's timeout is found on /usr/bin:/bin, not on an earlier-step PATH
@@ -5104,7 +5107,7 @@ class R7EngineChildStatic(unittest.TestCase):
                 if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)]
 
     def test_one_xpy_text_and_one_pathpin_text(self):
-        for tag, count in (("XPY", 9), ("PATHPIN", 15)):  # R8: the tick Selftest moved from PATHPIN to XPY
+        for tag, count in (("XPY", 10), ("PATHPIN", 15)):  # + the act stale-head refresh step  # R8: the tick Selftest moved from PATHPIN to XPY
             found = list(steps_with_block(tag))
             self.assertEqual(len(found), count, tag)
             self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
@@ -5152,8 +5155,8 @@ class R7EngineChildStatic(unittest.TestCase):
                     self.assertIn("# PATHPIN-BEGIN", run, (name, st.get("name")))
                 blk = run.find("# XPY-BEGIN") if "# XPY-BEGIN" in run else run.find("# PATHPIN-BEGIN")
                 self.assertTrue(0 <= blk < first, (name, st.get("name")))
-        # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, fix push; R8: the tick Selftest
-        self.assertEqual(n, 9)
+        # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, refresh, fix push; R8: the tick Selftest
+        self.assertEqual(n, 10)
 
     def test_the_header_no_longer_claims_more_than_the_file_does(self):
         head = LANES_TEXT.split("\non:", 1)[0]
@@ -5442,7 +5445,7 @@ class R8SummaryBehaviour(FailClosedFixture):
                 self.assertEqual([(x["script"], x["summary"]) for x in rows], [(script, None)])
                 self.assertEqual(open(self.runner).read(), "")
                 n += 1
-        self.assertEqual(n, 8)
+        self.assertEqual(n, 9)  # + the act stale-head refresh step
 
 
 class R8SummaryPersist(PersistFixture):
@@ -5641,7 +5644,7 @@ class R9XpyKeepList(FailClosedFixture):
                 self.assertEqual([k for k in XPY_KEEP_REQUIRED if k not in keep], [], keep)
                 self.assertEqual(len(keep), len(set(keep)), keep)
                 n += 1
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 10)
 
     def test_xpy_sites_here_are_exactly_the_xpy_steps_in_the_workflows(self):
         found = sorted((job, st.get("name")) for _, job, st in steps_with_block("XPY"))
@@ -5664,7 +5667,7 @@ class R9XpyKeepList(FailClosedFixture):
                     self.assertEqual([k for k in row["env"] if k.startswith("R9-")], [])
                 self.assertNotIn("SENTINEL", r.stdout + r.stderr)
                 n += 1
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 10)  # + the act stale-head refresh step
 
     def test_the_plan_pass_child_runs_claude_and_codex_on_their_own_homes(self):
         # Critic soft 1: xpy_model starts the model CLIs; Claude runs with HOME=NOGROK_HOME and Codex reads CODEX_HOME

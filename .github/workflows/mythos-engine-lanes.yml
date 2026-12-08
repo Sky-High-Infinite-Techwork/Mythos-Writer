@@ -531,9 +531,12 @@ jobs:
           p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")"
           "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >>"$LANES_LOG/act-scan.log" 2>&1 || echo "act scan: arm dry run exit $?"
           a="$(grep -c ': ready to arm$' "$LANES_LOG/act-scan.log" || true)"
+          # Stale heads: a failed final gate on an old head that main has moved past (scripts/nogrok_engine_refresh.py)
+          r="$("$PY" code/scripts/nogrok_engine_refresh.py --count ${PR:+--pr "$PR"} 2>>"$LANES_LOG/act-scan.log")" || r=0
           case "$p" in ''|*[!0-9]*) p=0 ;; esac
-          echo "act: $p PR(s) need a PROOF, $a ready to arm"
-          echo "act=$([ "${p:-0}" -gt 0 ] || [ "${a:-0}" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          case "$r" in ''|*[!0-9]*) r=0 ;; esac
+          echo "act: $p PR(s) need a PROOF, $a ready to arm, $r stale head(s) to refresh"
+          echo "act=$([ "${p:-0}" -gt 0 ] || [ "${a:-0}" -gt 0 ] || [ "${r:-0}" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       # Read only, no secret value (only whether MYTHOS_WRITE_TOKEN is set): Writer issues with the ready-to-plan mark
       # that need a plan step or a packet note (scripts/nogrok_engine_plan.py scan). No work, or no token = no plan job.
@@ -3506,6 +3509,84 @@ jobs:
           rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} \
             >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
           echo "arm: exit $rc"; exit "$rc"
+
+      - name: Refresh stale heads (failed gate, old head behind main; scripts/nogrok_engine_refresh.py)
+        if: "!cancelled() && steps.marker.outcome == 'success'"
+        env:
+          MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
+          MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
+          PR: ${{ needs.tick.outputs.pr }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
+        run: |
+          set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
+          # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
+          # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
+          # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # shellcheck disable=SC2317  # called only through xpy and xpy_model
+          xpy_run() {
+            local xpath="$1" v
+            local keep=()
+            shift
+            for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
+                MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
+              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+            done
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+          }
+          # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
+          xpy() { xpy_run /usr/bin:/bin "$@"; }
+          # shellcheck disable=SC2317,SC2329
+          xpy_model() {
+            local xlink
+            if ! xlink="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-bin.XXXXXX")" \
+               || ! { /usr/bin/ln -s /usr/bin/git "$xlink/git" && /usr/bin/ln -s /usr/bin/gh "$xlink/gh"; }; then
+              echo "::error title=Clean tools::cannot link the system tools; nothing ran with a token"; return 1
+            fi
+            xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
+          }
+          # XPY-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          still_writer || exit 0
+          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_engine_refresh.py --live ${PR:+--pr "$PR"} \
+            >>"$LANES_LOG/refresh.log" 2>&1 || rc=$?
+          echo "refresh: exit $rc"; exit "$rc"
 
       - name: Private log (full output to the data repo; public shows only a summary)
         id: privlog
