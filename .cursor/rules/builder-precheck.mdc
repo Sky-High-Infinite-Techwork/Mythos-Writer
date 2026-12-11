@@ -1,0 +1,11 @@
+---
+description: Builder pre-check before any push or "done"
+alwaysApply: true
+---
+
+Before you push, open or update a PR, or say the work is done, run the builder pre-check in `.claude/skills/builder-precheck/SKILL.md` and include its report:
+
+1. Run lint, typecheck and `npm test` (plus the matching e2e for UI changes). No regressions vs `origin/main`, and never weaken a test.
+2. Break each changed function by hand and confirm a test goes red. Kill every reviewer-named mutant. Mark any equivalent mutant `EQUIVALENT <why>`.
+3. Run a fresh session or subagent that did not write the code. It reviews `git diff origin/main...HEAD` against the Critic, Shield and Probe checklist in that skill. Fix every HARD.
+4. On any failure, fix and re-run, up to 3 tries. These don't count as review rounds. Still failing after 3: don't push. Write an escalation in your report instead.
