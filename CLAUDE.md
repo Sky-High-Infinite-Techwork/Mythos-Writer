@@ -27,12 +27,7 @@ npm run preflight                       # full CI-parity gate; `-- --fast` skips
 ```
 
 ## Pre-check before you push or say "done" (required)
-Run the builder pre-check in `.claude/skills/builder-precheck/SKILL.md` on your final commit:
-- tests with no regressions vs `origin/main`
-- a mutation check (each changed function broken by hand turns a test red; every reviewer-named mutant is killed)
-- a fresh-session self-review against the Critic, Shield and Probe checklist, with every HARD fixed
-
-On a failure, fix it and re-run, up to 3 tries; these never use a review round. Still failing after 3: don't push, and escalate in your report. Put the `Pre-check:` block in the final report.
+Run the builder pre-check in `.claude/skills/builder-precheck/SKILL.md` (Cursor: `.cursor/rules/builder-precheck.mdc`) on your final commit; those files hold the steps.
 
 ## Tests
 - If a change alters behavior, add or update tests in the same PR. Each new test must fail before the fix.

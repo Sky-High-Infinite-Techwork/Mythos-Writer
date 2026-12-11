@@ -2,7 +2,7 @@
 
 The canonical rules (required checks, test commands, no-touch paths) are in [`CLAUDE.md`](CLAUDE.md). Read it before you change anything.
 
-Before you push or call work done, run the builder pre-check (`.claude/skills/builder-precheck/SKILL.md`; Cursor: `.cursor/rules/builder-precheck.mdc`): tests with no regressions vs main, mutation check, and a fresh-session Critic/Shield/Probe self-review. Loop on failures, up to 3 tries, before review.
+Before you push or call work done, run the builder pre-check: the steps are in `.claude/skills/builder-precheck/SKILL.md` (Cursor: `.cursor/rules/builder-precheck.mdc`).
 
 ## Code hygiene
 
