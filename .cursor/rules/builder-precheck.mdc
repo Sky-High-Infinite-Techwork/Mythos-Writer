@@ -1,0 +1,8 @@
+---
+description: Builder pre-check before any push or "done"
+alwaysApply: true
+---
+
+Owner rule (Skyy, 2026-12-11): every builder checks its own work before calling it done or pushing. A failed self-check sends the work back to the builder and does not use a review round.
+
+Steps and report format: `.claude/skills/builder-precheck/SKILL.md`.
