@@ -5349,6 +5349,22 @@ jobs:
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           echo "build: exit $rc"
 
+      # The write credential lives only while Selftest or Build runs; removed afterwards on success and failure.
+      - name: Remove the write credential
+        id: rmcred
+        if: always()
+        run: |
+          set -uo pipefail
+          cfg="$HOME/.config/mythos-bot"
+          if [ -L "$HOME/.config" ] || [ -L "$cfg" ]; then
+            echo "::error title=Write credential::the config dir is a link; nothing removed"; exit 1
+          fi
+          rm -f -- "$cfg/write.token"
+          if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
+            echo "::error title=Write credential::write.token is still present"; exit 1
+          fi
+          echo "write credential: removed"
+
       - name: Worker log (the box's start / exit lines; private log only)
         if: always() && steps.build.outputs.base != ''
         run: |
@@ -5800,7 +5816,8 @@ jobs:
   # runs on public Writer runners (free) on every admitted pass/dry-run. Adapted to the lanes rules: Engine code at
   # ENGINE_SHA, state from the private data repo, hard failures (no ignored errors), output to the private log, and the fix job's
   # private persist step (producer watch) instead of a checkout-credential push.
-  # The watcher treats GITHUB_REPOSITORY as the engine repo (runs, issues, branches): set to SkyyPlayz/Mythos-Engine here.
+  # The watcher treats GITHUB_REPOSITORY as the engine repo (runs, issues, branches): the Watch step sets it to
+  # SkyyPlayz/Mythos-Engine on the xpy call itself.
   # Reads and the engine-alert issue use MYTHOS_CONTROL_READ_TOKEN (Engine access); if that token cannot write issues,
   # engine_watch exits 3 and this job goes red (the private watcher keeps the alert issue until that is settled).
   watch:
@@ -5965,10 +5982,9 @@ jobs:
           # HOSTCHECK-END
             if ! still_writer; then echo "watch: skipped (lanes host switched)"; exit 0; fi
           fi
-          # GitHub does not let a step env replace the default GITHUB_REPOSITORY, so drop it here: XPY keeps only
-          # names that are set, and engine_watch then uses its default repo, SkyyPlayz/Mythos-Engine.
-          unset GITHUB_REPOSITORY
-          rc=0; xpy ENGINE_WATCH_TOKEN="${ENGINE_WATCH_TOKEN:-}" "$PY" code/scripts/engine_watch.py run --root state --code code $noissue >>"$LANES_LOG/watch.log" 2>&1 || rc=$?
+          # GitHub does not let a step env replace the default GITHUB_REPOSITORY, so the Engine repo is set as an
+          # assignment before the command on the xpy call (after XPY's keep list, so it wins over the runner value).
+          rc=0; xpy ENGINE_WATCH_TOKEN="${ENGINE_WATCH_TOKEN:-}" GITHUB_REPOSITORY=SkyyPlayz/Mythos-Engine "$PY" code/scripts/engine_watch.py run --root state --code code $noissue >>"$LANES_LOG/watch.log" 2>&1 || rc=$?
           echo "watch: exit $rc"; [ "$rc" -eq 0 ] || exit "$rc"
 
       - name: Dashboard (page + summary + weekly rollups)
@@ -6001,7 +6017,7 @@ jobs:
 
       - name: Pack watch state writes
         id: pack
-        if: always() && steps.base.outputs.base != '' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
+        if: steps.watch.outcome == 'success' && steps.base.outputs.base != '' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
         env:
           BASE: ${{ steps.base.outputs.base }}
         run: |
