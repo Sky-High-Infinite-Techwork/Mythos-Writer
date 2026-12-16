@@ -383,6 +383,30 @@ jobs:
             exit "$rc"
           fi
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            if grep -qs 'packages\.microsoft\.com' "$f"; then
+              sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            fi
+          done
+          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (read)
         if: steps.mode.outputs.mode != 'off'
         uses: ./code/.github/actions/engine-setup
@@ -1473,6 +1497,30 @@ jobs:
           set -euo pipefail
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            if grep -qs 'packages\.microsoft\.com' "$f"; then
+              sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            fi
+          done
+          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (gate)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -2227,6 +2275,30 @@ jobs:
           set -euo pipefail
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            if grep -qs 'packages\.microsoft\.com' "$f"; then
+              sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            fi
+          done
+          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (gate kind, Claude + Codex logins)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -2872,6 +2944,30 @@ jobs:
             exit "$rc"
           fi
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            if grep -qs 'packages\.microsoft\.com' "$f"; then
+              sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            fi
+          done
+          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (read)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -3344,6 +3440,30 @@ jobs:
             echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
             exit "$rc"
           fi
+
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            if grep -qs 'packages\.microsoft\.com' "$f"; then
+              sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            fi
+          done
+          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
 
       - name: Setup (read)
         uses: ./code/.github/actions/engine-setup
@@ -3862,6 +3982,30 @@ jobs:
             echo "::notice title=Fix lane off::MYTHOS_WRITE_TOKEN is not set: no fix round (nothing recorded)"
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            if grep -qs 'packages\.microsoft\.com' "$f"; then
+              sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            fi
+          done
+          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+            sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
+          fi
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
 
       - name: Setup (fix)
         if: steps.token.outputs.ok == 'true'
