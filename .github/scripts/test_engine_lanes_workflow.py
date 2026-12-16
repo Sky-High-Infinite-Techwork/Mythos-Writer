@@ -2713,6 +2713,12 @@ class PersistBehaviour(PersistFixture):
 
 
 # ================================================================ behaviour: private log + redaction (F2)
+PRIVLOG_HOST_RECHECK = """  if ! still_writer; then
+    echo "private log: the lanes host switched; nothing pushed"; exit 0
+  fi
+"""
+
+
 class PrivateLogBehaviour(Sandboxed):
     def setUp(self):
         super().setUp()
@@ -2854,7 +2860,10 @@ class PrivateLogBehaviour(Sandboxed):
             self.assertIn("Alice Smith notes", self.logged(f"runs/7-{job}/{jobname}/scan.log"))  # private copy is whole
 
     def test_every_allowlisted_title_is_fixed_text_and_the_same_in_all_seven_steps(self):
-        texts = {between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END")
+        # #1967 round 3 (Shield FB-10): the added build-scan/build/watch copies re-check the host before each push;
+        # apart from that pinned block their private-log text is the same as every other copy.
+        texts = {(between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END").replace(between(st["run"], "# HOSTCHECK-BEGIN", "# HOSTCHECK-END") + "\n", "")
+                  if "# HOSTCHECK-BEGIN" in st["run"] else between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END")).replace(PRIVLOG_HOST_RECHECK, "")
                  for doc in (LANES_DOC, KEYLESS_DOC) for _, _, st in all_steps(doc) if st.get("id") == "privlog"}
         self.assertEqual(len(texts), 1)
         text = texts.pop()
@@ -4161,7 +4170,7 @@ class R6HostRecheck(FailClosedFixture):
             for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
                 self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
         self.assertEqual(len(texts), 1, texts)
-        self.assertEqual(len(where), 16, where)  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step
+        self.assertEqual(len(where), 19, where)  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step + the 3 added private-log copies  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step
         for job, key, _, _ in R6_HOST_STEPS:
             self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
         for job in STATE_JOBS:
@@ -5570,7 +5579,7 @@ class R8SelftestUnderXpy(FailClosedFixture):
 XPY_KEEP_REQUIRED = (
     "TZ", "PYTHONUNBUFFERED", "RUNNER_TEMP", "GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "MYTHOS_ENGINE_HERE",
     "MYTHOS_DATA_REPO", "MYTHOS_DATA_ROOT", "MYTHOS_NOTES_ROOT", "MYTHOS_GATE_APP_DIR", "NOGROK_HOME", "CODEX_HOME",
-    "NOGROK_CODEX_LANE", "CC_ASK_CLAUDE_BIN", "CX_ASK_CODEX_BIN", "NOGROK_SKILL_STORE", "NOGROK_SESSION_TIMEOUT_S", "JOB_T0",
+    "NOGROK_CODEX_LANE", "CC_ASK_CLAUDE_BIN", "CX_ASK_CODEX_BIN", "NOGROK_SKILL_STORE", "NOGROK_SESSION_TIMEOUT_S", "JOB_T0", "MYTHOS_STATE_SEEDED",
 )
 # Engine-child stand-ins that record the value of every variable they see (the names the step kept, with their values).
 R9_CHILD = r"""import json, os, sys
@@ -5655,7 +5664,9 @@ class R9XpyKeepList(FailClosedFixture):
     def test_xpy_sites_here_are_exactly_the_xpy_steps_in_the_workflows(self):
         found = sorted((job, st.get("name")) for _, job, st in steps_with_block("XPY"))
         ours = sorted((job, step(LANES_DOC, job, key).get("name")) for job, key, _, _ in R9_SITES)
-        # lanes build/watch copy: the watch job's engine_watch step runs under XPY too (its token is ENGINE_WATCH_TOKEN)
+        # lanes build/watch copy: the watch job's engine_watch step runs under XPY too (its token is ENGINE_WATCH_TOKEN);
+        # BuildWatchRound3Tests.test_watch_child_sees_state_seeded_and_the_kept_settings is its equal probe (the watch
+        # job pins PY to /usr/bin/python3, so the R9 child cannot get its log path from the env)
         ours = sorted(ours + [("watch", step(LANES_DOC, "watch", "Watch (rows").get("name"))])
         self.assertEqual(found, ours)
 
@@ -6183,7 +6194,16 @@ class BuildWatchCopyGateTests(FailClosedFixture):
         build = step(LANES_DOC, "build", "build")
         host = step(LANES_DOC, "build", "host")
         steps = LANES_DOC["jobs"]["build"]["steps"]
-        self.assertEqual(steps.index(host) + 1, steps.index(build))
+        cred = step(LANES_DOC, "build", "Write credential")
+        # round 3 (Shield FB-4): the host re-check runs before the write credential is created
+        self.assertLess(steps.index(host), steps.index(cred))
+        self.assertLess(steps.index(cred), steps.index(build))
+        cbase = {"needs.build-scan.outputs.mode": "pass", "needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"}
+        self.assertTrue(step_runs(cred, dict(base_ctx(), **cbase)))
+        self.assertTrue(step_runs(cred, dict(base_ctx(), **dict(cbase, **{"needs.build-scan.outputs.mode": "selftest"}))))
+        for bad in ({"steps.host.outputs.ok": "false"}, {"steps.host.outputs.ok": ""}, {"needs.tick.outputs.ready": "false"}):
+            with self.subTest(cred_bad=bad):
+                self.assertFalse(step_runs(cred, dict(base_ctx(), **dict(cbase, **bad))))
         base = {"needs.build-scan.outputs.mode": "pass", "needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"}
         self.assertTrue(step_runs(build, dict(base_ctx(), **base)))
         self.assertTrue(step_runs(host, dict(base_ctx(), **base)))
@@ -6325,7 +6345,9 @@ class BuildWatchRound2Tests(FailClosedFixture):
                     if kind == "file":
                         with open(os.path.join(cfg, "write.token"), "w") as f:
                             f.write("tok\n")
-                r = self.box.run_step(st, {"HOME": home})
+                ge = os.path.join(home, "github-env")
+                open(ge, "w").close()
+                r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else ""})
                 if kind == "symlink-cfg":
                     self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
                     self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
@@ -6373,14 +6395,239 @@ class BuildWatchRound2Tests(FailClosedFixture):
 
     def test_watch_pack_and_persist_need_a_successful_watch_and_exact_pass(self):
         pack = step(LANES_DOC, "watch", "pack")
-        base = {"steps.watch.outcome": "success", "steps.base.outputs.base": "a" * 40,
+        base = {"steps.watch.outcome": "success", "steps.watch.outputs.ran": "true", "steps.base.outputs.base": "a" * 40,
                 "steps.marker.outcome": "success", "needs.admit.outputs.mode": "pass"}
         self.assertTrue(step_runs(pack, dict(base_ctx(), **base)))
-        for bad in ({"steps.watch.outcome": "skipped"}, {"steps.watch.outcome": "failure"},
-                    {"needs.admit.outputs.mode": "dry-run"}, {"needs.admit.outputs.mode": ""}):
+        self.assertIn("!cancelled()", str(pack.get("if")))
+        # a failed Dashboard after a green Watch still packs (no implicit success() skip)
+        self.assertTrue(step_runs(pack, dict(base_ctx(), **base), failed=True))
+        self.assertFalse(step_runs(pack, dict(base_ctx(), **base), cancelled=True))
+        dash = step(LANES_DOC, "watch", "Dashboard")
+        persist = step(LANES_DOC, "watch", "persist")
+        pctx = dict(base, **{"steps.pack.outputs.changed": "true"})
+        self.assertTrue(step_runs(dash, dict(base_ctx(), **base)))
+        self.assertTrue(step_runs(persist, dict(base_ctx(), **pctx)))
+        # a switched host: the watch step exits 0 (outcome success) but writes no ran output
+        for st, c in ((pack, base), (dash, base), (persist, pctx)):
+            with self.subTest(skipped_watch=st.get("name")):
+                self.assertFalse(step_runs(st, dict(base_ctx(), **dict(c, **{"steps.watch.outputs.ran": ""}))))
+        for bad in ({"steps.watch.outputs.ran": ""}, {"needs.admit.outputs.mode": "dry-run"},
+                    {"needs.admit.outputs.mode": ""}):
             with self.subTest(bad=bad):
-                self.assertFalse(step_runs(pack, dict(base_ctx(), **dict(base, **bad)),
-                                           failed=bad.get("steps.watch.outcome") == "failure"))
+                self.assertFalse(step_runs(pack, dict(base_ctx(), **dict(base, **bad))))
+
+
+class BuildWatchRound3Tests(FailClosedFixture):
+    """#1967 fix round 3: watch ran output, FB-4 credential lifecycle, FB-10 private-log host re-check, and a red
+    row for each new guard the round-3 trio named (session timeout, state base, linked credential file)."""
+
+    def watch(self, extra=None, rc="0"):
+        self.script("engine_watch.py", "import os, sys\nsys.exit(%s)\n" % rc)
+        open(self.box.out, "w").close()
+        env = {"GITHUB_REPOSITORY": "Sky-High-Infinite-Techwork/Mythos-Writer", "ENGINE_WATCH_TOKEN": "wt-token",
+               "CONTROL": "ctl-token", "LANES_LOG": self.box.log}
+        env.update(extra or {})
+        r = self.run_named("watch", "Watch (rows", env)
+        return r, self.box.outputs().get("ran")
+
+    def test_watch_writes_ran_only_after_engine_watch_exits_0(self):
+        for mode in ("pass", "dry-run"):
+            with self.subTest(mode=mode):
+                r, ran = self.watch({"MODE": mode})
+                self.assertEqual((r.returncode, ran), (0, "true"), (r.stdout, r.stderr))
+        # switched host: green skip, no ran
+        r, ran = self.watch({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("lanes host switched", r.stdout)
+        self.assertNotEqual(ran, "true")
+        # failed host read and failed watch: red, no ran
+        r, ran = self.watch({"FAKE_GH_VARS_RC": "1"})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertNotEqual(ran, "true")
+        r, ran = self.watch(rc="3")
+        self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
+        self.assertNotEqual(ran, "true")
+
+    def test_watch_child_sees_state_seeded_and_the_kept_settings(self):
+        log = self.argv_log + ".wenv"
+        self.script("engine_watch.py", "import json, os, sys\nwith open(%r, 'a') as f:\n"
+                    "    f.write(json.dumps({k: os.environ.get(k) for k in ('MYTHOS_STATE_SEEDED', 'GITHUB_REPOSITORY', 'RUNNER_TEMP', 'JOB_T0')}) + '\\n')\n"
+                    "sys.exit(0)\n" % log)
+        keep = xpy_keep_list(step(LANES_DOC, "watch", "Watch (rows")["run"])
+        self.assertIn("MYTHOS_STATE_SEEDED", keep)
+        self.assertEqual(step(LANES_DOC, "watch", "Watch (rows")["env"].get("MYTHOS_STATE_SEEDED"), "true")
+        r = self.run_named("watch", "Watch (rows", {"ENGINE_WATCH_TOKEN": "wt-token", "CONTROL": "ctl-token",
+                                                    "LANES_LOG": self.box.log, "JOB_T0": "1700000000"})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = [json.loads(l) for l in open(log).read().splitlines()]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["MYTHOS_STATE_SEEDED"], "true")
+        self.assertEqual(rows[0]["GITHUB_REPOSITORY"], "SkyyPlayz/Mythos-Engine")
+        self.assertEqual(rows[0]["RUNNER_TEMP"], self.box.tmp)
+        self.assertEqual(rows[0]["JOB_T0"], "1700000000")
+
+    def build(self, seconds_used=60, break_state=False):
+        log = self.argv_log + ".seenv"
+        self.script("nogrok_engine_build.py", "import json, os, sys\nwith open(%r, 'a') as f:\n"
+                    "    f.write(json.dumps({'argv': sys.argv[1:], 'timeout': os.environ.get('NOGROK_SESSION_TIMEOUT_S')}) + '\\n')\n"
+                    "sys.exit(0)\n" % log)
+        if break_state:
+            shutil.rmtree(os.path.join(self.box.root, "state"))
+            os.makedirs(os.path.join(self.box.root, "state"))  # a dir, but not a git repo: rev-parse fails
+        open(self.box.out, "w").close()
+        t0 = int(time.time()) - seconds_used
+        before = int(time.time())
+        r = self.run_named("build", "build", {"JOB_T0": str(t0), "LANES_LOG": self.box.log})
+        after = int(time.time())
+        rows = [json.loads(l) for l in open(log).read().splitlines()] if os.path.exists(log) else []
+        if os.path.exists(log):
+            os.remove(log)
+        return r, rows, self.box.outputs(), t0, before, after
+
+    def test_build_exports_the_remaining_session_deadline_to_the_engine_child(self):
+        for used in (60, 20 * 60):
+            with self.subTest(used=used):
+                r, rows, out, t0, before, after = self.build(used)
+                self.assertEqual((r.returncode, len(rows)), (0, 1), (r.stdout, r.stderr))
+                got = rows[0]["timeout"]
+                self.assertIsNotNone(got, "NOGROK_SESSION_TIMEOUT_S did not reach the build child")
+                lo, hi = min(4500, t0 + 4500 - after), min(4500, t0 + 4500 - before)
+                self.assertTrue(lo <= int(got) <= hi, (got, lo, hi))
+
+    def test_build_and_watch_state_base_stop_red_when_the_base_cannot_be_read(self):
+        st = os.path.join(self.box.root, "state")
+        open(self.box.out, "w").close()
+        r = self.run_named("watch", "base", {"LANES_LOG": self.box.log})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertRegex(self.box.outputs().get("base", ""), r"^[0-9a-f]{40}$")
+        shutil.rmtree(st)
+        os.makedirs(st)
+        open(self.box.out, "w").close()
+        r = self.run_named("watch", "base", {"LANES_LOG": self.box.log})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("State base", r.stdout)
+        self.assertNotIn("base", self.box.outputs())
+        r, rows, out, *_ = self.build(break_state=True)
+        self.assertEqual((r.returncode, rows), (1, []), (r.stdout, r.stderr))
+        self.assertIn("State base", r.stdout)
+        self.assertNotIn("base", out)
+
+    def cred_env(self, home):
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(self.box.tmp, "github-env")
+        open(ge, "w").close()
+        return {"HOME": home, "RUNNER_TEMP": self.box.tmp, "GITHUB_PATH": gp, "GITHUB_ENV": ge}
+
+    def test_write_credential_refuses_a_linked_credential_dir_and_reports_created(self):
+        good = "ghp_" + "A1b2" * 9
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-link-")
+        self.addCleanup(shutil.rmtree, h, True)
+        os.makedirs(os.path.join(h, ".config"))
+        os.makedirs(os.path.join(h, "elsewhere"))
+        os.symlink(os.path.join(h, "elsewhere"), os.path.join(h, ".config", "mythos-bot"))
+        env = self.cred_env(h)
+        open(self.box.out, "w").close()
+        r = self.box.run_step(st, dict(env, MYTHOS_WRITE_TOKEN=good))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(h, "elsewhere")), [])  # nothing written through the link
+        self.assertNotEqual(self.box.outputs().get("created"), "true")
+        # a linked credential file itself is refused too, and its target is untouched
+        h2 = tempfile.mkdtemp(prefix="cred-linkf-")
+        self.addCleanup(shutil.rmtree, h2, True)
+        os.makedirs(os.path.join(h2, ".config", "mythos-bot"))
+        target = os.path.join(h2, "target")
+        os.symlink(target, os.path.join(h2, ".config", "mythos-bot", "write.token"))
+        env = self.cred_env(h2)
+        self.assertEqual(self.box.run_step(st, dict(env, MYTHOS_WRITE_TOKEN=good)).returncode, 1)
+        self.assertFalse(os.path.exists(target))
+        # success: created=true, so cleanup may remove it
+        h3 = tempfile.mkdtemp(prefix="cred-ok-")
+        self.addCleanup(shutil.rmtree, h3, True)
+        env = self.cred_env(h3)
+        open(self.box.out, "w").close()
+        r = self.box.run_step(st, dict(env, MYTHOS_WRITE_TOKEN=good))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.box.outputs().get("created"), "true")
+
+    def rmcred(self, home, created):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(home, "github-env")
+        open(ge, "w").close()
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created})
+        return r, open(ge).read()
+
+    def test_cleanup_removes_only_a_credential_this_job_created_and_turns_the_file_token_off(self):
+        h = tempfile.mkdtemp(prefix="rm3-")
+        self.addCleanup(shutil.rmtree, h, True)
+        cfg = os.path.join(h, ".config", "mythos-bot")
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "write.token"), "w") as f:
+            f.write("tok\n")
+        r, ge = self.rmcred(h, "true")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertFalse(os.path.lexists(os.path.join(cfg, "write.token")))
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
+        # not created by this job (creation refused a pre-existing file): kept, and the step goes red
+        h = tempfile.mkdtemp(prefix="rm3-")
+        self.addCleanup(shutil.rmtree, h, True)
+        cfg = os.path.join(h, ".config", "mythos-bot")
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "write.token"), "w") as f:
+            f.write("someone else\n")
+        r, ge = self.rmcred(h, "")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertEqual(open(os.path.join(cfg, "write.token")).read(), "someone else\n")
+        # nothing there and nothing created: green, backend off
+        h = tempfile.mkdtemp(prefix="rm3-")
+        self.addCleanup(shutil.rmtree, h, True)
+        r, ge = self.rmcred(h, "")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        rm = step(LANES_DOC, "build", "Remove the write credential")
+        for name in ("Worker log", "WAKE lines", "pack", "persist"):
+            st = step(LANES_DOC, "build", name)
+            self.assertLess(steps.index(rm), steps.index(st), name)
+        # a failed cleanup stops the later Engine state writes (WAKE, Pack, Persist)
+        base = {"steps.build.outputs.base": "a" * 40, "steps.marker.outcome": "success", "steps.pack.outputs.changed": "true"}
+        for name in ("WAKE lines", "pack", "persist"):
+            st = step(LANES_DOC, "build", name)
+            with self.subTest(step=name):
+                self.assertTrue(step_runs(st, dict(base_ctx(), **base, **{"steps.rmcred.outcome": "success"}), failed=True))
+                for bad in ("failure", "skipped", ""):
+                    self.assertFalse(step_runs(st, dict(base_ctx(), **base, **{"steps.rmcred.outcome": bad}), failed=True))
+
+    def privlog(self, job, key, extra=None):
+        st = step(LANES_DOC, job, "privlog")
+        env = {"DATA_TOKEN": "t", "RUN_KEY": key, "DATA_REPO": OPS, "LOG_BRANCH": "lanes-logs", "CONTROL": "ctl-token"}
+        env.update(extra or {})
+        return self.box.run_step(st, env)
+
+    def pushed(self, key):
+        r = subprocess.run(["git", "--git-dir", self.bare, "ls-tree", "-r", "--name-only", "lanes-logs"],
+                           capture_output=True, text=True, env=self.box.env({}))
+        return [p for p in r.stdout.splitlines() if f"/{key}/" in p]
+
+    def test_added_private_logs_recheck_the_host_before_every_push(self):
+        self.bare = self.box.remote("ops", OPS)
+        for i, job in enumerate(("build-scan", "build", "watch")):
+            for label, extra, want_rc, want_push in (
+                    ("writer", {}, 0, True),
+                    ("engine", {"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])}, 0, False),
+                    ("unset", {"FAKE_GH_VARS_JSON": json.dumps([])}, 0, False),
+                    ("read-failed", {"FAKE_GH_VARS_RC": "1"}, 1, False),
+                    ("no-token", {"CONTROL": ""}, 1, False)):
+                with self.subTest(job=job, host=label):
+                    for f in os.listdir(self.box.log):
+                        os.remove(os.path.join(self.box.log, f))
+                    with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+                        f.write("line\n")
+                    key = f"r3-{i}-{label}"
+                    r = self.privlog(job, key, extra)
+                    self.assertEqual(r.returncode, want_rc, (job, label, r.stdout, r.stderr))
+                    self.assertEqual(bool(self.pushed(key)), want_push, (job, label, r.stdout))
 
 
 if __name__ == "__main__":
