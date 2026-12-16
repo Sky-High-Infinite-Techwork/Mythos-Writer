@@ -48,7 +48,7 @@ ENGINE = "SkyyPlayz/Mythos-Engine"
 OPS = "SkyyPlayz/Mythos-Ops"
 DATA_EXPR = "${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}"
 DATA_TOKEN = "${{ secrets.MYTHOS_DATA_TOKEN }}"
-STATE_JOBS = ("tick", "gate", "plan", "fix")  # jobs that pack and persist engine-state
+STATE_JOBS = ("tick", "gate", "plan", "fix", "build", "watch")  # jobs that pack and persist engine-state
 LOG_JOBS = ("tick", "gate", "plan", "publish", "act", "fix")  # jobs that run engine scripts (+ keyless tests)
 LOGIN_STEPS = ("Login checks (Claude, Codex)", "Login check (Claude)")  # fixed-text prints the watcher reads
 
@@ -1320,7 +1320,7 @@ class Wiring(unittest.TestCase):
             self.assertIn('--delta "$delta"', persist)
             self.assertEqual(step(LANES_DOC, job, "persist")["env"]["PRODUCER"], job)
             self.assertIn(f"--producer {job} ", pack)
-        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), 6)  # + build, watch
         self.assertNotRegex(LANES_TEXT, r"RUNNER_TEMP/(tick-|plan-|fix-|gate-)?delta\b")
 
     def test_stages_start_only_on_a_positive_not_busy_after_a_good_tick(self):
@@ -4633,7 +4633,7 @@ class R6CleanTools(PersistFixture):
                                  (label, open(self.marker).read() if os.path.exists(self.marker) else ""))
                 self.assertEqual(self.evil_refs(), "", label)
                 self.assertNotIn("-EVIL", r.stdout + r.stderr)
-        self.assertEqual(n, 23)  # every CLEANTOOLS copy, each run once
+        self.assertEqual(n, 25)  # every CLEANTOOLS copy, each run once (+ build, watch persist)
         self.assertTrue(self.origin_has("data/gate/clean-gate.json"))
 
     def test_a_planted_system_git_config_is_never_read(self):
@@ -4650,7 +4650,7 @@ class R6CleanTools(PersistFixture):
                 r = run()
                 self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
                 self.assertEqual(self.evil_refs(), "", label)
-        self.assertEqual(n, 11)
+        self.assertEqual(n, 13)  # + build, watch persist
 
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
@@ -5146,9 +5146,16 @@ class R7EngineChildStatic(unittest.TestCase):
                         m = re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s+((?:[A-Z_]+=\S+\s+)*)(?:timeout -s TERM -k 120 \"\$\{left\}m\" )?\"\$PY\" ", l)
                         self.assertTrue(m, (name, st.get("name"), l))
                         passed = re.findall(r"([A-Z_]+)=", m.group(1))
-                        self.assertTrue(set(passed) <= set(held) and "CONTROL" not in passed, (st.get("name"), passed))
-                        self.assertEqual(set(passed), set(held), (st.get("name"), passed, held))
-                        self.assertEqual(m.group(1).strip(), " ".join(f'{k}="${{{k}:-}}"' for k in passed))
+                        allowed = set(held) | ({"GITHUB_REPOSITORY"} if name == "watch" else set())
+                        self.assertTrue(set(passed) <= allowed and "CONTROL" not in passed, (st.get("name"), passed))
+                        self.assertEqual(set(passed), allowed, (st.get("name"), passed, held))
+                        want_args = " ".join(f'{k}="${{{k}:-}}"' for k in passed)
+                        if name == "watch" and "GITHUB_REPOSITORY" in passed:
+                            # #1967: the watch child gets the fixed, non-secret Engine repo name, not a token
+                            want_args = " ".join(['GITHUB_REPOSITORY=SkyyPlayz/Mythos-Engine' if k == "GITHUB_REPOSITORY"
+                                                  else f'{k}="${{{k}:-}}"' for k in passed])
+                            self.assertNotIn("GITHUB_REPOSITORY", held)
+                        self.assertEqual(m.group(1).strip(), want_args)
                     n += 1
                 else:
                     self.assertIn("# PATHPIN-BEGIN", run, (name, st.get("name")))
@@ -6228,7 +6235,7 @@ class BuildWatchCopyGateTests(FailClosedFixture):
                 r, calls, rows = self.watch({"MODE": mode})
                 self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
                 self.assertEqual(len(calls), 1, calls)
-                self.assertEqual([x["repo"] for x in rows], [None])  # unset: engine_watch uses its default, the Engine repo
+                self.assertEqual([x["repo"] for x in rows], ["SkyyPlayz/Mythos-Engine"])  # explicit assignment before "$PY"
                 self.assertEqual([x["watch_token"] for x in rows], ["wt-token"])
                 self.assertEqual([x["control"] for x in rows], [None])
                 self.assertEqual("--no-issue" in calls[0], mode == "dry-run", calls)
@@ -6289,6 +6296,91 @@ class BuildWatchCopyGateTests(FailClosedFixture):
         self.assertEqual(self.cred_step(good, h).returncode, 1)
         run = step(LANES_DOC, "build", "Write credential")["run"]
         self.assertLess(run.index("unset MYTHOS_WRITE_TOKEN"), run.index("/usr/bin/install"))
+
+
+
+class BuildWatchRound2Tests(FailClosedFixture):
+    """#1967 fix round 2: write credential removal, build-scan parse, build deadline floor, watch pack gate."""
+
+    def test_write_credential_is_removed_afterwards_and_links_are_refused(self):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        self.assertEqual(st.get("if"), "always()")
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        names = [x.get("name") for x in steps]
+        self.assertLess(names.index("Build (one claim, its worker in the foreground)"), steps.index(st))
+        self.assertLess(steps.index(st), names.index("Worker log (the box's start / exit lines; private log only)"))
+        for kind in ("file", "absent", "symlink-cfg"):
+            with self.subTest(kind=kind):
+                home = tempfile.mkdtemp(prefix="rmcred-")
+                self.addCleanup(shutil.rmtree, home, True)
+                cfg = os.path.join(home, ".config", "mythos-bot")
+                if kind == "symlink-cfg":
+                    os.makedirs(os.path.join(home, "elsewhere"))
+                    os.makedirs(os.path.join(home, ".config"))
+                    os.symlink(os.path.join(home, "elsewhere"), cfg)
+                    with open(os.path.join(home, "elsewhere", "write.token"), "w") as f:
+                        f.write("keep\n")
+                else:
+                    os.makedirs(cfg)
+                    if kind == "file":
+                        with open(os.path.join(cfg, "write.token"), "w") as f:
+                            f.write("tok\n")
+                r = self.box.run_step(st, {"HOME": home})
+                if kind == "symlink-cfg":
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
+                else:
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertFalse(os.path.lexists(os.path.join(cfg, "write.token")))
+
+    def scan(self, mode, stdout, rc="0"):
+        body = ("import os, sys\nwith open(%r, 'a') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.stdout.write(%r)\nsys.exit(%s)\n") % (self.argv_log, stdout, rc)
+        self.script("nogrok_engine_build.py", body)
+        os.makedirs(self.box.log, exist_ok=True)
+        open(self.box.out, "w").close()
+        r = self.run_named("build-scan", "scan", {"MODE": mode, "LANES_LOG": self.box.log})
+        return r, self.box.outputs().get("work")
+
+    def test_build_scan_maps_each_scan_answer_and_goes_red_on_a_failed_scan(self):
+        for out, want in (("work: build\n", "build"), ("work: reap\n", "reap"), ("work: none\n", "none"),
+                          ("work: BUILD\n", "none"), ("work: build now\n", "none"), ("nothing\n", "none"),
+                          ("work: build\nwork: none\n", "none")):
+            with self.subTest(out=out):
+                r, work = self.scan("pass", out)
+                self.assertEqual((r.returncode, work), (0, want), (r.stdout, r.stderr))
+        r, work = self.scan("pass", "work: build\n", rc="3")
+        self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
+        self.assertIsNone(work)
+        r, work = self.scan("dry-run", "work: build\n")
+        self.assertEqual((r.returncode, work), (0, "none"), (r.stdout, r.stderr))
+
+    def build(self, seconds_used):
+        self.script("nogrok_engine_build.py", ENV_ARGV_SCRIPT.replace("@ARGV_LOG@", repr(self.argv_log)))
+        open(self.box.out, "w").close()
+        t0 = int(time.time()) - seconds_used
+        r = self.run_named("build", "build", {"JOB_T0": str(t0), "LANES_LOG": self.box.log})
+        calls = [a for a in self.argvs() if a[0] == "nogrok_engine_build.py"]
+        return r, calls, self.box.outputs()
+
+    def test_build_skips_green_when_under_30_minutes_remain_and_runs_otherwise(self):
+        r, calls, out = self.build(60 * 60)
+        self.assertEqual((r.returncode, calls, out.get("rc")), (0, [], "0"), (r.stdout, r.stderr))
+        self.assertIn("No build", r.stdout)
+        r, calls, out = self.build(60)
+        self.assertEqual((r.returncode, len(calls)), (0, 1), (r.stdout, r.stderr))
+        self.assertIn("--live", calls[0])
+
+    def test_watch_pack_and_persist_need_a_successful_watch_and_exact_pass(self):
+        pack = step(LANES_DOC, "watch", "pack")
+        base = {"steps.watch.outcome": "success", "steps.base.outputs.base": "a" * 40,
+                "steps.marker.outcome": "success", "needs.admit.outputs.mode": "pass"}
+        self.assertTrue(step_runs(pack, dict(base_ctx(), **base)))
+        for bad in ({"steps.watch.outcome": "skipped"}, {"steps.watch.outcome": "failure"},
+                    {"needs.admit.outputs.mode": "dry-run"}, {"needs.admit.outputs.mode": ""}):
+            with self.subTest(bad=bad):
+                self.assertFalse(step_runs(pack, dict(base_ctx(), **dict(base, **bad)),
+                                           failed=bad.get("steps.watch.outcome") == "failure"))
 
 
 if __name__ == "__main__":
