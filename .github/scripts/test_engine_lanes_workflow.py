@@ -5688,5 +5688,144 @@ class R9XpyKeepList(FailClosedFixture):
             self.assertNotIn(name, env)
 
 
+APT_STEP = "Apt sources (drop the Microsoft feed, retry apt-get update)"
+ENGINE_SETUP = "./code/.github/actions/engine-setup"
+
+
+class AptSourcesStepTests(unittest.TestCase):
+    """PR #1966: the apt step that switches off the packages.microsoft.com feed and retries apt-get update.
+
+    Static rows pin every copy (placement, identical text, never fails the job, no env or expressions).
+    Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub
+    sudo, apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text, cls.doc = load(LANES)
+
+    def copies(self):
+        out = []
+        for jn, job in self.doc["jobs"].items():
+            for i, st in enumerate(job.get("steps") or []):
+                if st.get("name") == APT_STEP:
+                    out.append((jn, i, st))
+        return out
+
+    def test_every_engine_setup_is_directly_preceded_by_the_apt_step(self):
+        setups = 0
+        for jn, job in self.doc["jobs"].items():
+            steps = job.get("steps") or []
+            for i, st in enumerate(steps):
+                if st.get("uses") == ENGINE_SETUP:
+                    setups += 1
+                    self.assertGreater(i, 0, jn)
+                    self.assertEqual(steps[i - 1].get("name"), APT_STEP, (jn, st.get("name")))
+        self.assertEqual(setups, 6)
+        self.assertEqual(len(self.copies()), 6)
+        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix"})
+
+    def test_all_copies_are_identical_and_can_never_fail_the_job(self):
+        runs = {st.get("run") for _, _, st in self.copies()}
+        self.assertEqual(len(runs), 1)
+        for jn, _, st in self.copies():
+            self.assertEqual(set(st), {"name", "run"}, jn)  # no if, env, continue-on-error or timeout override
+            run = st["run"]
+            self.assertNotIn("$" + "{{", run, jn)
+            lines = [l.strip() for l in run.strip().splitlines()]
+            self.assertEqual(lines[-1], "exit 0", jn)
+            self.assertIn("set -uo pipefail", lines, jn)
+            self.assertFalse(any(re.match(r"set -[a-z]*e", l) for l in lines), jn)
+
+    # ---- behaviour ----
+    def body(self):
+        runs = {st.get("run") for _, _, st in self.copies()}
+        self.assertEqual(len(runs), 1)
+        return runs.pop()
+
+    def run_step(self, files, apt_fail_times=0, symlink=None):
+        root = tempfile.mkdtemp(prefix="apt-step-")
+        self.addCleanup(shutil.rmtree, root, True)
+        apt = os.path.join(root, "apt")
+        os.makedirs(os.path.join(apt, "sources.list.d"))
+        for rel, content in files.items():
+            with open(os.path.join(apt, rel), "w") as f:
+                f.write(content)
+        if symlink:
+            os.symlink(os.path.join(apt, symlink[1]), os.path.join(apt, symlink[0]))
+        binn = os.path.join(root, "bin")
+        os.makedirs(binn)
+        log = os.path.join(root, "calls.log")
+        stubs = {
+            "sudo": '#!/bin/bash\nexec "$@"\n',
+            "apt-get": ('#!/bin/bash\necho "apt-get $*" >> "$APT_CALLS"\n'
+                        'n=$(grep -c "^apt-get" "$APT_CALLS")\n'
+                        'if [ "$n" -le "$' + '{APT_FAIL_TIMES:-0}" ]; then echo "E: 403" >&2; exit 100; fi\nexit 0\n'),
+            "sleep": '#!/bin/bash\necho "sleep $*" >> "$APT_CALLS"\nexit 0\n',
+        }
+        for name, text in stubs.items():
+            p = os.path.join(binn, name)
+            with open(p, "w") as f:
+                f.write(text)
+            os.chmod(p, 0o755)
+        script = self.body().replace("/etc/apt", apt)
+        self.assertNotIn("/etc/apt", script)
+        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log,
+               "APT_FAIL_TIMES": str(apt_fail_times)}
+        # GitHub's default run shell is bash -e {0}; pipefail is added by the step's own set line.
+        r = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                           env=env, capture_output=True, text=True, timeout=60)
+        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        return r, calls, apt
+
+    MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+    UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+
+    def test_microsoft_sources_are_switched_off_and_others_untouched(self):
+        r, calls, apt = self.run_step({
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,
+            "sources.list.d/ms2.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n",
+            "sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
+            "sources.list": self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n",
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["microsoft-prod.list.disabled-mythos", "ms2.sources.disabled-mythos",
+                                                 "ubuntu.sources"])
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + "# deb https://packages.microsoft.com/repos/y noble main\n")
+        self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
+        self.assertIn("apt: switched off ms2.sources", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+        self.assertIn("apt-get update: ok (try 1)", r.stdout)
+
+    def test_a_symlinked_microsoft_source_is_left_alone(self):
+        r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST},
+                                      symlink=("sources.list.d/link.list", "sources.list.d/real.list"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d/link.list")))
+        self.assertTrue(os.path.exists(os.path.join(apt, "sources.list.d/real.list.disabled-mythos")))
+
+    def test_no_microsoft_source_changes_nothing(self):
+        r, calls, apt = self.run_step({"sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
+                                       "sources.list": self.UB_LIST})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["ubuntu.sources"])
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST)
+        self.assertNotIn("switched off", r.stdout)
+
+    def test_failed_updates_retry_three_times_with_backoff_and_still_exit_0(self):
+        r, calls, apt = self.run_step({}, apt_fail_times=99)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q", "sleep 20", "apt-get update -q"])
+        self.assertIn("apt-get update: failed (try 3)", r.stdout)
+
+    def test_an_update_that_recovers_on_the_second_try_stops_there(self):
+        r, calls, apt = self.run_step({}, apt_fail_times=1)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q"])
+        self.assertIn("apt-get update: ok (try 2)", r.stdout)
+
 if __name__ == "__main__":
     unittest.main()
