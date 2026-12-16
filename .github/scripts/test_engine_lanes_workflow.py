@@ -4161,7 +4161,7 @@ class R6HostRecheck(FailClosedFixture):
             for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
                 self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
         self.assertEqual(len(texts), 1, texts)
-        self.assertEqual(len(where), 14, where)  # 8 steps + the 4 persist copies
+        self.assertEqual(len(where), 16, where)  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step
         for job, key, _, _ in R6_HOST_STEPS:
             self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
         for job in STATE_JOBS:
@@ -4655,7 +4655,7 @@ class R6CleanTools(PersistFixture):
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
         self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
-        self.assertEqual(len(found), 32)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
+        self.assertEqual(len(found), 33)  # #1967 fix: plus the build host re-check step; R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
         for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
                        'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
             self.assertIn(needle, CLEAN_BLOCK)
@@ -6134,6 +6134,162 @@ class AptSourcesStepTests(unittest.TestCase):
         d = os.path.join(apt, "sources.list.d")
         self.assertTrue(os.path.islink(os.path.join(d, "microsoft-prod.list.disabled-mythos")))
         self.assertEqual(self._read(apt, "sources.list.d/microsoft-prod.list.disabled-mythos.1"), self.MS_LIST.encode())
+
+ENV_ARGV_SCRIPT = r"""import json, os, sys
+with open(@ARGV_LOG@, "a") as f:
+    f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\n")
+with open(@ARGV_LOG@ + ".env", "a") as f:
+    f.write(json.dumps({"script": os.path.basename(sys.argv[0]), "repo": os.environ.get("GITHUB_REPOSITORY"),
+                        "watch_token": os.environ.get("ENGINE_WATCH_TOKEN"),
+                        "control": os.environ.get("CONTROL")}) + "\n")
+sys.stdout.write(os.environ.get("FAKE_STDOUT", ""))
+sys.exit(int(os.environ.get("FAKE_RC", "0")))
+"""
+
+
+class BuildWatchCopyGateTests(FailClosedFixture):
+    """#1967 fix round 1: the copied build and watch jobs follow tick, the one-PR scope, readiness and the host
+    re-check, and the watch child sees the Engine repo. Each row goes red when its guard is removed."""
+
+    def job_runs(self, job, **ctx):
+        c = base_ctx()
+        c.update({"needs.admit.outputs.pr": "", "needs.tick.outputs.pr": ""})
+        c.update(ctx)
+        expr = str(LANES_DOC["jobs"][job].get("if") or "true")
+        return bool(gh_if(expr, c))
+
+    def test_build_scan_and_watch_need_a_good_tick_an_unscoped_run_and_a_live_mode(self):
+        for job in ("build-scan", "watch"):
+            with self.subTest(job=job):
+                self.assertTrue(self.job_runs(job))
+                self.assertTrue(self.job_runs(job, **{"needs.tick.outputs.mode": "dry-run", "needs.admit.outputs.mode": "dry-run"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.result": "failure"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.result": "skipped"}))
+                self.assertFalse(self.job_runs(job, **{"needs.admit.outputs.pr": "12"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.outputs.mode": "off"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.outputs.mode": ""}))
+        self.assertTrue(self.job_runs("build-scan", **{"needs.tick.outputs.mode": "selftest"}))
+        self.assertFalse(self.job_runs("watch", **{"needs.tick.outputs.mode": "selftest"}))
+
+    def test_the_live_build_needs_ready_and_a_host_still_writer(self):
+        self.assertIn("tick", LANES_DOC["jobs"]["build"]["needs"])
+        build = step(LANES_DOC, "build", "build")
+        host = step(LANES_DOC, "build", "host")
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        self.assertEqual(steps.index(host) + 1, steps.index(build))
+        base = {"needs.build-scan.outputs.mode": "pass", "needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"}
+        self.assertTrue(step_runs(build, dict(base_ctx(), **base)))
+        self.assertTrue(step_runs(host, dict(base_ctx(), **base)))
+        for bad in ({"needs.tick.outputs.ready": "false"}, {"needs.tick.outputs.ready": ""},
+                    {"steps.host.outputs.ok": "false"}, {"steps.host.outputs.ok": ""},
+                    {"needs.build-scan.outputs.mode": "selftest"}):
+            with self.subTest(bad=bad):
+                self.assertFalse(step_runs(build, dict(base_ctx(), **dict(base, **bad))))
+
+    def host_rows(self):
+        return [
+            ("writer", {"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]])}, "writer"),
+            ("engine", {"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])}, "switched"),
+            ("unset", {"FAKE_GH_VARS_JSON": json.dumps([])}, "switched"),
+            ("read-failed", {"FAKE_GH_VARS_RC": "1"}, "red"),
+            ("no-token", {"CONTROL": ""}, "red"),
+        ]
+
+    def test_build_host_step_writer_switched_and_failed_read(self):
+        for label, extra, want in self.host_rows():
+            with self.subTest(host=label):
+                open(self.box.out, "w").close()
+                r = self.run_named("build", "host", extra)
+                ok = self.box.outputs().get("ok")
+                if want == "writer":
+                    self.assertEqual((r.returncode, ok), (0, "true"), (r.stdout, r.stderr))
+                elif want == "switched":
+                    self.assertEqual((r.returncode, ok), (0, "false"), (r.stdout, r.stderr))
+                else:
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertNotEqual(ok, "true")
+
+    def watch(self, extra=None):
+        self.script("engine_watch.py", ENV_ARGV_SCRIPT.replace("@ARGV_LOG@", repr(self.argv_log)))
+        env = {"GITHUB_REPOSITORY": "Sky-High-Infinite-Techwork/Mythos-Writer", "ENGINE_WATCH_TOKEN": "wt-token",
+               "CONTROL": "ctl-token", "LANES_LOG": self.box.log}
+        env.update(extra or {})
+        r = self.run_named("watch", "Watch (rows", env)
+        calls = [a for a in self.argvs() if a[0] == "engine_watch.py"]
+        envf = self.argv_log + ".env"
+        rows = [json.loads(l) for l in open(envf).read().splitlines()] if os.path.exists(envf) else []
+        if os.path.exists(envf):
+            os.remove(envf)
+        return r, calls, rows
+
+    def test_watch_child_sees_the_engine_repo_even_when_the_runner_says_writer(self):
+        for mode in ("pass", "dry-run"):
+            with self.subTest(mode=mode):
+                r, calls, rows = self.watch({"MODE": mode})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(len(calls), 1, calls)
+                self.assertEqual([x["repo"] for x in rows], [None])  # unset: engine_watch uses its default, the Engine repo
+                self.assertEqual([x["watch_token"] for x in rows], ["wt-token"])
+                self.assertEqual([x["control"] for x in rows], [None])
+                self.assertEqual("--no-issue" in calls[0], mode == "dry-run", calls)
+
+    def test_watch_pass_skips_on_a_switched_host_and_is_red_on_a_failed_read(self):
+        r, calls, _ = self.watch({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])})
+        self.assertEqual((r.returncode, calls), (0, []), (r.stdout, r.stderr))
+        r, calls, _ = self.watch({"FAKE_GH_VARS_RC": "1"})
+        self.assertEqual((r.returncode, calls), (1, []), (r.stdout, r.stderr))
+        # dry-run writes nothing, so it does not need the host read
+        r, calls, _ = self.watch({"MODE": "dry-run", "FAKE_GH_VARS_RC": "1"})
+        self.assertEqual((r.returncode, len(calls)), (0, 1), (r.stdout, r.stderr))
+
+    def test_watch_refuses_any_mode_but_exact_pass_or_dry_run(self):
+        for mode in ("", "off", "selftest", "Pass", "pass ", "dryrun"):
+            with self.subTest(mode=mode):
+                r, calls, _ = self.watch({"MODE": mode})
+                self.assertEqual((r.returncode, calls), (1, []), (mode, r.stdout, r.stderr))
+        for key in ("Pack watch state writes", "persist"):
+            st = step(LANES_DOC, "watch", key)
+            self.assertIn("needs.admit.outputs.mode == 'pass'", str(st.get("if")), key)
+            self.assertNotIn("!= 'dry-run'", str(st.get("if")), key)
+
+    def cred_step(self, token, home):
+        st = step(LANES_DOC, "build", "Write credential")
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(self.box.tmp, "github-env")
+        open(ge, "a").close()
+        return self.box.run_step(st, {"MYTHOS_WRITE_TOKEN": token, "HOME": home, "RUNNER_TEMP": self.box.tmp,
+                                      "GITHUB_PATH": gp, "GITHUB_ENV": ge})
+
+    def test_write_credential_file_mode_refusals_and_no_token_in_child_argv(self):
+        good = "ghp_" + "A1b2" * 9
+        home = tempfile.mkdtemp(prefix="cred-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        r = self.cred_step(good, home)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        f = os.path.join(home, ".config", "mythos-bot", "write.token")
+        self.assertEqual(open(f).read(), good + "\n")
+        self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(f)).st_mode & 0o777, 0o700)
+        r = self.cred_step(good, home)  # already exists: refuse, keep the old file
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already exists", r.stdout)
+        for bad in ("", "short", "has space in it 1234567890", "x" * 256, "bad-dash-token-1234567890"):
+            with self.subTest(bad=bad):
+                h = tempfile.mkdtemp(prefix="cred-home-")
+                self.addCleanup(shutil.rmtree, h, True)
+                r = self.cred_step(bad, h)
+                self.assertEqual(r.returncode, 1, bad)
+                self.assertFalse(os.path.exists(os.path.join(h, ".config", "mythos-bot", "write.token")))
+        # a linked config dir is refused
+        h = tempfile.mkdtemp(prefix="cred-home-")
+        self.addCleanup(shutil.rmtree, h, True)
+        os.makedirs(os.path.join(h, "elsewhere"))
+        os.symlink(os.path.join(h, "elsewhere"), os.path.join(h, ".config"))
+        self.assertEqual(self.cred_step(good, h).returncode, 1)
+        run = step(LANES_DOC, "build", "Write credential")["run"]
+        self.assertLess(run.index("unset MYTHOS_WRITE_TOKEN"), run.index("/usr/bin/install"))
+
 
 if __name__ == "__main__":
     unittest.main()

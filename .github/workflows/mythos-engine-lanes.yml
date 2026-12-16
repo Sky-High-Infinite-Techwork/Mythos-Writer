@@ -4734,7 +4734,8 @@ jobs:
     needs: [admit, tick]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.tick.outputs.pr == ''
+      needs.tick.result == 'success' && needs.admit.outputs.pr == '' &&
+      (needs.tick.outputs.mode == 'pass' || needs.tick.outputs.mode == 'dry-run' || needs.tick.outputs.mode == 'selftest')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: lanes
@@ -4815,19 +4816,31 @@ jobs:
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
 
-      # Apt retry (lanes build copy): Setup failed on a packages.microsoft.com 403 in Writer lane runs 49656410862 and
-      # 49676281173, which skipped the chain. Nothing the engine installs comes from that feed, so it is switched off
-      # here; then apt-get update is retried up to 3 times. Setup's own apt-get update runs again after this.
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        if: needs.admit.outputs.mode != 'selftest'
         run: |
           set -uo pipefail
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            grep -qs 'packages\.microsoft\.com' "$f" && sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
-            echo "apt-get update: failed (try $i)"; sleep $(( i * 10 ))
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
           done
           exit 0
 
@@ -5135,7 +5148,7 @@ jobs:
   # and lanes never upload artifacts: the fix job's private persist step is reused with producer build).
   # Short timeout: 90 min for the job (Engine: 215), the session deadline 75 min after the job's first step (Engine: 195).
   build:
-    needs: [admit, build-scan]
+    needs: [admit, tick, build-scan]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       (needs.build-scan.outputs.work == 'build' || needs.build-scan.outputs.work == 'reap' || needs.build-scan.outputs.work == 'selftest')
@@ -5233,19 +5246,30 @@ jobs:
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
 
-      # Apt retry (lanes build copy): Setup failed on a packages.microsoft.com 403 in Writer lane runs 49656410862 and
-      # 49676281173, which skipped the chain. Nothing the engine installs comes from that feed, so it is switched off
-      # here; then apt-get update is retried up to 3 times. Setup's own apt-get update runs again after this.
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            grep -qs 'packages\.microsoft\.com' "$f" && sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
-            echo "apt-get update: failed (try $i)"; sleep $(( i * 10 ))
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
           done
           exit 0
 
@@ -5269,13 +5293,14 @@ jobs:
             echo "::error title=No write token::MYTHOS_WRITE_TOKEN is not set on the lanes environment (or the config dir is a link); nothing claimed"
             exit 1
           fi
-          install -d -m 0700 "$cfg"
+          write_token="$MYTHOS_WRITE_TOKEN"; unset MYTHOS_WRITE_TOKEN
+          /usr/bin/install -d -m 0700 "$cfg"
           if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
             echo "::error title=No write token::write.token already exists; nothing claimed"; exit 1
           fi
-          ( set -o noclobber; printf '%s\n' "$MYTHOS_WRITE_TOKEN" > "$cfg/write.token" )
-          chmod 0600 "$cfg/write.token"
-          unset MYTHOS_WRITE_TOKEN
+          ( set -o noclobber; printf '%s\n' "$write_token" > "$cfg/write.token" )
+          unset write_token
+          /usr/bin/chmod 0600 "$cfg/write.token"
           {
             echo "NOGROK_ENABLE_FILE_TOKEN=1"
             echo "NOGROK_WT_ROOT=$RUNNER_TEMP/nogrok-wt"
@@ -5325,9 +5350,51 @@ jobs:
           EOF
           ) >>"$LANES_LOG/build-selftest.log" 2>&1
 
+      # Re-read the lanes host right before the live build (a rollback can land during scan and setup).
+      - name: Host still writer (before the live build)
+        id: host
+        if: needs.build-scan.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true'
+        env:
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
+        run: |
+          set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          if still_writer; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; fi
+
       - name: Build (one claim, its worker in the foreground)
         id: build
-        if: needs.build-scan.outputs.mode == 'pass'
+        if: needs.build-scan.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' && steps.host.outputs.ok == 'true'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -5831,7 +5898,8 @@ jobs:
     needs: [admit, tick]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.admit.outputs.mode != 'selftest'
+      needs.tick.result == 'success' && needs.admit.outputs.pr == '' &&
+      (needs.tick.outputs.mode == 'pass' || needs.tick.outputs.mode == 'dry-run')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: lanes
@@ -5908,6 +5976,7 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MODE: ${{ needs.admit.outputs.mode }}
           ENGINE_WATCH_TOKEN: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
           GITHUB_REPOSITORY: SkyyPlayz/Mythos-Engine
           MYTHOS_STATE_SEEDED: "true"
           ENGINE_SECRET_EXPIRY: ${{ vars.MYTHOS_SECRET_EXPIRY }}
@@ -5960,8 +6029,36 @@ jobs:
             xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
           }
           # XPY-END
-          noissue=""
-          [ "$MODE" != dry-run ] || noissue="--no-issue"
+          # Only the exact modes pass and dry-run run the watch; dry-run never touches the alert issue.
+          case "$MODE" in
+            pass) noissue="" ;;
+            dry-run) noissue="--no-issue" ;;
+            *) echo "::error title=Watch mode::mode is not exactly pass or dry-run; the watch did not run"; exit 1 ;;
+          esac
+          # A pass re-reads the lanes host right before it writes (the control read token is the watch token).
+          if [ "$MODE" = pass ]; then
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+            if ! still_writer; then echo "watch: skipped (lanes host switched)"; exit 0; fi
+          fi
+          # GitHub does not let a step env replace the default GITHUB_REPOSITORY, so drop it here: XPY keeps only
+          # names that are set, and engine_watch then uses its default repo, SkyyPlayz/Mythos-Engine.
+          unset GITHUB_REPOSITORY
           rc=0; xpy ENGINE_WATCH_TOKEN="${ENGINE_WATCH_TOKEN:-}" "$PY" code/scripts/engine_watch.py run --root state --code code $noissue >>"$LANES_LOG/watch.log" 2>&1 || rc=$?
           echo "watch: exit $rc"; [ "$rc" -eq 0 ] || exit "$rc"
 
@@ -5995,7 +6092,7 @@ jobs:
 
       - name: Pack watch state writes
         id: pack
-        if: always() && steps.base.outputs.base != '' && steps.marker.outcome == 'success' && needs.admit.outputs.mode != 'dry-run'
+        if: always() && steps.base.outputs.base != '' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
         env:
           BASE: ${{ steps.base.outputs.base }}
         run: |
@@ -6014,7 +6111,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success' && needs.admit.outputs.mode != 'dry-run'
+        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
         env:
           PRODUCER: watch
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
