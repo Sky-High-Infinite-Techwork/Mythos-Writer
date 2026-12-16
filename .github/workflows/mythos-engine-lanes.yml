@@ -4823,6 +4823,7 @@ jobs:
           LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
@@ -4885,6 +4886,23 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -5054,6 +5072,9 @@ jobs:
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "private log: the lanes host switched; nothing pushed"; exit 0
+            fi
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
           done
           echo "::error title=Private log::push to $LOG_BRANCH failed 5 times"
@@ -5189,7 +5210,51 @@ jobs:
           read-token: ${{ secrets.MYTHOS_READ_TOKEN || github.token }}
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 
+      # Re-read the lanes host right before the live build (a rollback can land during scan and setup).
+      - name: Host still writer (before the live build)
+        id: host
+        if: needs.build-scan.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true'
+        env:
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
+        run: |
+          set -uo pipefail
+          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
+            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
+          done
+          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
+            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
+          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          # shellcheck disable=SC2329
+          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
+          if still_writer; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; fi
+
       - name: Write credential (MYTHOS_WRITE_TOKEN -> gh_auth's file credential; this job only)
+        id: cred
+        if: needs.build-scan.outputs.mode == 'selftest' || (needs.build-scan.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' && steps.host.outputs.ok == 'true')
         env:
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
         run: |
@@ -5210,6 +5275,7 @@ jobs:
           ( set -o noclobber; printf '%s\n' "$write_token" > "$cfg/write.token" )
           unset write_token
           /usr/bin/chmod 0600 "$cfg/write.token"
+          echo "created=true" >> "$GITHUB_OUTPUT"  # cleanup removes the file only when this job created it
           {
             echo "NOGROK_ENABLE_FILE_TOKEN=1"
             echo "NOGROK_WT_ROOT=$RUNNER_TEMP/nogrok-wt"
@@ -5258,48 +5324,6 @@ jobs:
           print("build runner: sandbox selftest pass, write credential (file), claude CLI, NOGROK_HOME private")
           EOF
           ) >>"$LANES_LOG/build-selftest.log" 2>&1
-
-      # Re-read the lanes host right before the live build (a rollback can land during scan and setup).
-      - name: Host still writer (before the live build)
-        id: host
-        if: needs.build-scan.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true'
-        env:
-          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
-        run: |
-          set -uo pipefail
-          # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
-          # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
-          for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
-            [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
-          done
-          xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
-            || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
-          # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
-          # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
-          # CLEANTOOLS-END
-          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
-          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
-          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
-          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
-          control_token="${CONTROL:-}"; unset CONTROL
-          still_writer() {
-            local got
-            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
-                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
-                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
-              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
-            fi
-            [ "$got" != '"writer"' ] || return 0
-            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
-            return 1
-          }
-          # HOSTCHECK-END
-          if still_writer; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; fi
 
       - name: Build (one claim, its worker in the foreground)
         id: build
@@ -5353,17 +5377,24 @@ jobs:
       - name: Remove the write credential
         id: rmcred
         if: always()
+        env:
+          CREATED: ${{ steps.cred.outputs.created }}
         run: |
           set -uo pipefail
           cfg="$HOME/.config/mythos-bot"
           if [ -L "$HOME/.config" ] || [ -L "$cfg" ]; then
             echo "::error title=Write credential::the config dir is a link; nothing removed"; exit 1
           fi
-          rm -f -- "$cfg/write.token"
+          if [ "${CREATED:-}" = true ]; then
+            /usr/bin/rm -f -- "$cfg/write.token"
+          else
+            echo "write credential: not created by this job; nothing removed"
+          fi
           if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
             echo "::error title=Write credential::write.token is still present"; exit 1
           fi
-          echo "write credential: removed"
+          echo "NOGROK_ENABLE_FILE_TOKEN=" >> "$GITHUB_ENV"  # the file backend is off for every later step
+          echo "write credential: removed (if this job created it); file token off"
 
       - name: Worker log (the box's start / exit lines; private log only)
         if: always() && steps.build.outputs.base != ''
@@ -5374,7 +5405,7 @@ jobs:
           true
 
       - name: WAKE lines (to logs/engine/wake.jsonl + annotations)
-        if: always() && steps.build.outputs.base != '' && steps.marker.outcome == 'success'
+        if: always() && steps.rmcred.outcome == 'success' && steps.build.outputs.base != '' && steps.marker.outcome == 'success'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -5393,7 +5424,7 @@ jobs:
 
       - name: Pack build state writes
         id: pack
-        if: always() && steps.build.outputs.base != '' && steps.marker.outcome == 'success'
+        if: always() && steps.rmcred.outcome == 'success' && steps.build.outputs.base != '' && steps.marker.outcome == 'success'
         env:
           BASE: ${{ steps.build.outputs.base }}
         run: |
@@ -5422,7 +5453,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success'
+        if: always() && steps.rmcred.outcome == 'success' && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success'
         env:
           PRODUCER: build
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
@@ -5571,6 +5602,7 @@ jobs:
           LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
@@ -5633,6 +5665,23 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -5802,6 +5851,9 @@ jobs:
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "private log: the lanes host switched; nothing pushed"; exit 0
+            fi
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
           done
           echo "::error title=Private log::push to $LOG_BRANCH failed 5 times"
@@ -5986,8 +6038,10 @@ jobs:
           # assignment before the command on the xpy call (after XPY's keep list, so it wins over the runner value).
           rc=0; xpy ENGINE_WATCH_TOKEN="${ENGINE_WATCH_TOKEN:-}" GITHUB_REPOSITORY=SkyyPlayz/Mythos-Engine "$PY" code/scripts/engine_watch.py run --root state --code code $noissue >>"$LANES_LOG/watch.log" 2>&1 || rc=$?
           echo "watch: exit $rc"; [ "$rc" -eq 0 ] || exit "$rc"
+          echo "ran=true" >> "$GITHUB_OUTPUT"  # only after engine_watch exited 0; a switched-host skip above exits 0 without it
 
       - name: Dashboard (page + summary + weekly rollups)
+        if: "!cancelled() && steps.watch.outputs.ran == 'true'"
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
@@ -6017,7 +6071,7 @@ jobs:
 
       - name: Pack watch state writes
         id: pack
-        if: steps.watch.outcome == 'success' && steps.base.outputs.base != '' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
+        if: "!cancelled() && steps.watch.outputs.ran == 'true' && steps.base.outputs.base != '' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'"
         env:
           BASE: ${{ steps.base.outputs.base }}
         run: |
@@ -6036,7 +6090,7 @@ jobs:
 
       - name: Persist to the private data repo (no public artifact)
         id: persist
-        if: always() && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
+        if: always() && steps.watch.outputs.ran == 'true' && steps.pack.outputs.changed == 'true' && steps.marker.outcome == 'success' && needs.admit.outputs.mode == 'pass'
         env:
           PRODUCER: watch
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
@@ -6185,6 +6239,7 @@ jobs:
           LANES_MODE: ${{ needs.admit.outputs.mode }}
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+          CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
@@ -6247,6 +6302,23 @@ jobs:
           # shellcheck disable=SC2329
           gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
+          # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
+          # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
+          # right before it writes, the step reads the switch again, as admit does, and goes on only while it is exactly
+          # "writer". A switched host is a green skip (nothing written); a failed read is red (nothing written).
+          control_token="${CONTROL:-}"; unset CONTROL
+          still_writer() {
+            local got
+            if [ -z "$control_token" ] || ! got="$(GH_TOKEN="$control_token" gh api --paginate \
+                 "repos/SkyyPlayz/Mythos-Engine/actions/variables?per_page=30" \
+                 --jq '.variables[] | select(.name == "MYTHOS_LANES_HOST") | .value | tojson' 2>/dev/null)"; then
+              echo "::error title=Lanes host::cannot re-read Engine variable MYTHOS_LANES_HOST; nothing written"; exit 1
+            fi
+            [ "$got" != '"writer"' ] || return 0
+            echo "::notice title=Lanes host switched::MYTHOS_LANES_HOST is not writer any more (rollback); nothing written"
+            return 1
+          }
+          # HOSTCHECK-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
           data_repo_private() {
@@ -6416,6 +6488,9 @@ jobs:
             rgit -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "lanes: $JOB log ($RUN_KEY)" >/dev/null || { echo "private log: commit failed"; exit 1; }
+            if ! still_writer; then
+              echo "private log: the lanes host switched; nothing pushed"; exit 0
+            fi
             if lgit push -q origin "HEAD:refs/heads/$LOG_BRANCH" >/dev/null 2>&1; then echo "private log: saved"; exit 0; fi
           done
           echo "::error title=Private log::push to $LOG_BRANCH failed 5 times"
