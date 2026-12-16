@@ -1111,14 +1111,14 @@ class CheckoutsAndTokens(unittest.TestCase):
                 self.assertEqual(w.get("token"), DATA_TOKEN, name)
             if w.get("path") == "notes":
                 self.assertEqual(w.get("ref"), "main", name)
-        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix"})
+        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix", "build-scan", "build", "watch"})
 
     def test_data_repo_defaults_to_ops_and_never_falls_back_to_engine(self):
         for doc in (LANES_DOC, KEYLESS_DOC):
             self.assertEqual(doc["env"]["DATA_REPO"], DATA_EXPR)
         self.assertEqual(LANES_DOC["env"]["MYTHOS_DATA_REPO"], DATA_EXPR)
         notes_jobs = {n for n, st, w in self.checkouts(LANES_DOC) if w.get("path") == "notes"}
-        self.assertEqual(notes_jobs, {"gate", "plan", "fix"})
+        self.assertEqual(notes_jobs, {"gate", "plan", "fix", "build-scan", "build"})
         self.assertIn("MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes", LANES_TEXT)
         for text in (LANES_TEXT, KEYLESS_TEXT):
             self.assertIn('remote add origin "https://github.com/$DATA_REPO.git"', text)
@@ -1223,7 +1223,7 @@ class CutoverGuard(unittest.TestCase):
             self.assertNotIn("::notice", run, name)
             for bad in ("continue-on-error", "shell"):
                 self.assertNotIn(bad, chk, name)
-        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix"})
+        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix", "build-scan", "build", "watch"})
 
     def test_the_marker_and_guard_raw_if_matches_the_state_checkout(self):
         # pins the raw `if:` so a second `if: always()` above `id:` (hidden by yaml.safe_load) is red
@@ -2125,7 +2125,7 @@ class StaticPins(unittest.TestCase):
     def test_every_jobs_permissions_are_pinned(self):
         want = {"admit": {}, "tick": {"contents": "read", "actions": "read"}, "gate": {"contents": "read"},
                 "plan": {"contents": "read"}, "publish": {"contents": "read"}, "act": {"contents": "read"},
-                "fix": {"contents": "read"}, "chain": {"actions": "write"}}
+                "fix": {"contents": "read"}, "build-scan": {"contents": "read"}, "build": {"contents": "read"}, "watch": {"contents": "read"}, "chain": {"actions": "write"}}
         self.assertEqual({n: (j.get("permissions") if "permissions" in j else None) for n, j in LANES_DOC["jobs"].items()}, want)
         self.assertEqual({n: j.get("permissions") for n, j in KEYLESS_DOC["jobs"].items()},
                          {"admit": {}, "tests": {"contents": "read"}})
@@ -2749,7 +2749,7 @@ class PrivateLogBehaviour(Sandboxed):
                     self.assertEqual(st["env"]["RUN_KEY"], "${{ github.run_id }}-${{ github.run_attempt }}", name)
                     self.assertIn('dest="runs/$day/$RUN_KEY/$JOB"', st["run"], name)
                     self.assertIn('if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ', st["run"], name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
     def test_a_second_attempt_keeps_the_first_attempts_logs(self):
         with open(os.path.join(self.box.log, "scan.log"), "w") as f:
@@ -3723,7 +3723,7 @@ class R5EnginePin(unittest.TestCase):
                         self.assertIsNotNone(pinned_at, (name, st.get("name")))
                         self.assertLess(pinned_at, i, (name, st.get("name")))
                     self.assertNotIn("Mythos-Engine/", uses, (name, st.get("name")))  # no remote Engine action @ a ref
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
         for text in (LANES_TEXT, KEYLESS_TEXT):
             self.assertNotRegex(text, r"repository: SkyyPlayz/Mythos-Engine\n\s+ref: main\n")
 
@@ -4161,7 +4161,7 @@ class R6HostRecheck(FailClosedFixture):
             for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
                 self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
         self.assertEqual(len(texts), 1, texts)
-        self.assertEqual(len(where), 12, where)  # 8 steps + the 4 persist copies
+        self.assertEqual(len(where), 14, where)  # 8 steps + the 4 persist copies
         for job, key, _, _ in R6_HOST_STEPS:
             self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
         for job in STATE_JOBS:
@@ -4314,7 +4314,7 @@ class R6LogFetch(PersistFixture):
                     run = st["run"]
                     self.assertIn('lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH"', run, name)
                     self.assertIn("printf '/%s/\\n' \"$dest\" > \"$repo/.git/info/sparse-checkout\"", run, name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
 
 class R6LogTreeGuard(PersistFixture):
@@ -4385,7 +4385,7 @@ class R6LogTreeGuard(PersistFixture):
                 self.assertIn('IFS=/ read -r -a xparts <<< "$dest"', run, name)
                 self.assertIn('xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"', run, name)
                 self.assertLess(run.index("ls-tree HEAD"), run.index("/usr/bin/python3 - \"$LANES_LOG\""), name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
 
 class R6DryRun(PersistFixture):
@@ -4655,7 +4655,7 @@ class R6CleanTools(PersistFixture):
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
         self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
-        self.assertEqual(len(found), 26)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
+        self.assertEqual(len(found), 32)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
         for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
                        'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
             self.assertIn(needle, CLEAN_BLOCK)
@@ -5106,7 +5106,7 @@ class R7EngineChildStatic(unittest.TestCase):
                 if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)]
 
     def test_one_xpy_text_and_one_pathpin_text(self):
-        for tag, count in (("XPY", 9), ("PATHPIN", 15)):  # R8: the tick Selftest moved from PATHPIN to XPY
+        for tag, count in (("XPY", 10), ("PATHPIN", 19)):  # R8: the tick Selftest moved from PATHPIN to XPY
             found = list(steps_with_block(tag))
             self.assertEqual(len(found), count, tag)
             self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
@@ -5155,7 +5155,7 @@ class R7EngineChildStatic(unittest.TestCase):
                 blk = run.find("# XPY-BEGIN") if "# XPY-BEGIN" in run else run.find("# PATHPIN-BEGIN")
                 self.assertTrue(0 <= blk < first, (name, st.get("name")))
         # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, fix push; R8: the tick Selftest
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 10)
 
     def test_the_header_no_longer_claims_more_than_the_file_does(self):
         head = LANES_TEXT.split("\non:", 1)[0]
@@ -5278,7 +5278,7 @@ class R7SavedLogRetry(PersistFixture):
                 i = run.index('ls-tree FETCH_HEAD -- "$dest"')
                 self.assertLess(i, run.index("rgit reset -q --hard FETCH_HEAD"), name)
                 self.assertIn('"040000 tree "*$\'\\t\'"$dest") echo "private log: already saved', run, name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
 
 
@@ -5326,7 +5326,7 @@ class R8SummaryStatic(unittest.TestCase):
 
     def test_one_summarypin_text_that_points_into_the_private_log(self):
         found = list(summarypin_steps())
-        self.assertEqual(len(found), 34)  # 33 in lanes (15 PATHPIN steps + 18 plain), 1 in keyless
+        self.assertEqual(len(found), 46)  # 33 in lanes (15 PATHPIN steps + 18 plain), 1 in keyless
         texts = {clean_block(st["run"], "SUMMARYPIN") for _, _, st in found}
         self.assertEqual(len(texts), 1)
         blk = texts.pop()
@@ -5354,7 +5354,7 @@ class R8SummaryStatic(unittest.TestCase):
                     self.assertLess(run.index("# SUMMARYPIN-END"), run.index(lines[0].strip()[:40]))
                     # nothing else in the step names the variable (no re-export to the runner's file)
                     self.assertNotIn("GITHUB_STEP_SUMMARY", without_blocks(run, ("SUMMARYPIN",)))
-        self.assertEqual(n, 34)
+        self.assertEqual(n, 46)
 
     def test_xpy_keeps_no_summary_variable(self):
         xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
@@ -5415,7 +5415,7 @@ class R8SummaryBehaviour(FailClosedFixture):
                 self.assertTrue(got, (r.returncode, r.stdout, r.stderr))
                 self.assertNotIn("R8-SUMMARY", r.stdout + r.stderr)
                 n += 1
-        self.assertEqual(n, 30)
+        self.assertEqual(n, 40)
 
     def test_without_the_block_the_text_reaches_the_public_summary(self):
         # the control: the stand-in is not vacuous (an unpinned step publishes it)
@@ -5643,11 +5643,13 @@ class R9XpyKeepList(FailClosedFixture):
                 self.assertEqual([k for k in XPY_KEEP_REQUIRED if k not in keep], [], keep)
                 self.assertEqual(len(keep), len(set(keep)), keep)
                 n += 1
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 10)
 
     def test_xpy_sites_here_are_exactly_the_xpy_steps_in_the_workflows(self):
         found = sorted((job, st.get("name")) for _, job, st in steps_with_block("XPY"))
         ours = sorted((job, step(LANES_DOC, job, key).get("name")) for job, key, _, _ in R9_SITES)
+        # lanes build/watch copy: the watch job's engine_watch step runs under XPY too (its token is ENGINE_WATCH_TOKEN)
+        ours = sorted(ours + [("watch", step(LANES_DOC, "watch", "Watch (rows").get("name"))])
         self.assertEqual(found, ours)
 
     def test_every_variable_the_step_has_set_reaches_the_engine_child(self):
