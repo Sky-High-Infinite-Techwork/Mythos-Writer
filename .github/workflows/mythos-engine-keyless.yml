@@ -180,6 +180,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            keyless) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch

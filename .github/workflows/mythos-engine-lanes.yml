@@ -306,7 +306,8 @@ jobs:
       - name: Mode and host
         id: mode
         env:
-          # admit validated both (its outputs are the only source; no second validator here)
+          # admit validated both; the mode is checked again here (the same exact allowlist), so a lost or changed admit
+          # output stops the tick instead of reaching Setup
           IN_MODE: ${{ needs.admit.outputs.mode }}
           IN_PR: ${{ needs.admit.outputs.pr }}
         run: |
@@ -331,6 +332,10 @@ jobs:
           fi
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
+          case "${IN_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Mode and host::lanes mode is missing or not an admitted mode; nothing runs"; exit 1 ;;
+          esac
           mode="$IN_MODE"
           pr="$IN_PR"
           host="$(/usr/bin/python3 code/scripts/engine_host.py 2>>"$LANES_LOG/mode.log")"
@@ -408,7 +413,7 @@ jobs:
           exit 0
 
       - name: Setup (read)
-        if: steps.mode.outputs.mode != 'off'
+        if: steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run' || steps.mode.outputs.mode == 'selftest'
         uses: ./code/.github/actions/engine-setup
         with:
           kind: read
@@ -1167,6 +1172,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -1941,6 +1950,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -2646,6 +2659,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -3133,6 +3150,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -3637,6 +3658,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -4469,6 +4494,10 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          case "${LANES_MODE-}" in
+            pass|selftest|dry-run) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch

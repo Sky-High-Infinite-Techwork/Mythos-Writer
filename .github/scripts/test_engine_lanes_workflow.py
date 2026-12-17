@@ -984,10 +984,16 @@ class Box:
         os.remove(self.rec)
         return calls
 
+    # An admitted run: admit's mode output, wherever a step takes it, is pass unless a row sets it. A row passes
+    # None to leave a variable unset (a lost output).
+    EXPR_STANDINS = {"${{ needs.admit.outputs.mode }}": "pass"}
+
     def run_step(self, st, extra=None, job_env=None):
         env = dict(job_env or {})
         env.update({k: str(v) for k, v in (st.get("env") or {}).items() if "${{" not in str(v)})
+        env.update({k: self.EXPR_STANDINS[v] for k, v in (st.get("env") or {}).items() if v in self.EXPR_STANDINS})
         env.update(extra or {})
+        env = {k: v for k, v in env.items() if v is not None}
         cwd = os.path.join(self.root, st["working-directory"]) if st.get("working-directory") else self.root
         flags = ("-eo", "pipefail") if st.get("shell") == "bash" else ("-e",)
         return self.bash(st["run"], env, cwd=cwd, flags=flags)
@@ -1060,7 +1066,7 @@ class LanesStatic(unittest.TestCase):
         st = step(self.doc, "tick", "mode")
         self.assertEqual(st["env"]["IN_MODE"], "${{ needs.admit.outputs.mode }}")
         self.assertEqual(st["env"]["IN_PR"], "${{ needs.admit.outputs.pr }}")
-        self.assertNotIn("=~", st["run"])  # one validator (admit)
+        self.assertNotIn("=~", st["run"])  # admit's exact mode allowlist is re-checked here, nothing else
         self.assertNotIn("inputs.", json.dumps(self.doc["jobs"]["tick"]))
 
     def test_no_secret_echo(self):
@@ -1538,6 +1544,25 @@ class AdmitBehaviour(Sandboxed):
         self.assertEqual((r.returncode, out.get("enabled"), out.get("mode")), (0, "true", "dry-run"))
         r, out = self.admit({"MYTHOS_LANES_HOST": "writer"}, EVENT="workflow_dispatch", MODE="selftest", PR="1958")
         self.assertEqual((out.get("mode"), out.get("pr")), ("selftest", "1958"))
+
+    def test_mode_must_be_exactly_an_admitted_mode(self):
+        # Critic H2 / Shield FB-10 (W_admit_mode_prefix): everything else here is valid, so a prefix, suffix, case or
+        # whitespace match would admit. Refused before the data token is used; an empty input is the documented
+        # dry-run default (the dispatch form's default too).
+        bad = ("pass-x", "passx", "pass*", "dry-run2", "dry-runx", "selftest.", "selftest-old", "PASS", "Pass",
+               "DRY-RUN", "pass ", " pass", "pass\n", "selftest\n", "off", "keyless", "pass|dry-run", "*")
+        for mode in bad:
+            with self.subTest(mode=mode):
+                open(self.box.ghlog, "w").close()
+                r, out = self.admit({"MYTHOS_LANES_HOST": "writer"}, EVENT="workflow_dispatch", MODE=mode)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertEqual(r.stderr, "reject: mode\n")
+                self.assertEqual(out, {})
+                self.assertNotIn(f"repos/{OPS}", open(self.box.ghlog).read())
+        for mode, want in (("pass", "pass"), ("dry-run", "dry-run"), ("selftest", "selftest"), ("", "dry-run")):
+            with self.subTest(mode=mode):
+                r, out = self.admit({"MYTHOS_LANES_HOST": "writer"}, EVENT="workflow_dispatch", MODE=mode)
+                self.assertEqual((r.returncode, out.get("enabled"), out.get("mode")), (0, "true", want), r.stderr)
 
     def test_bad_mode_or_pr_rejected(self):
         for kw in ({"MODE": "rm -rf"}, {"PR": "0"}, {"PR": "12a"}, {"PR": "12345678"}, {"PR": "1;id"}):
@@ -4440,11 +4465,45 @@ class R6DryRun(PersistFixture):
                 self.assertIsNone(self.log_tree())
                 self.assertEqual(open(self.box.ghlog).read(), "")  # the data token was never used
         for i, (job, doc) in enumerate(self.privlog_steps()):
-            for mode in ("pass", "selftest", "keyless", ""):
+            for mode in (("keyless",) if doc is KEYLESS_DOC else ("pass", "selftest")):
                 with self.subTest(job=job, mode=mode):
-                    r = self.privlog(job, doc, f"wr-{mode or 'none'}-{i}", LANES_MODE=mode)
+                    r = self.privlog(job, doc, f"wr-{mode}-{i}", LANES_MODE=mode)
                     self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
                     self.assertIn("private log: saved", r.stdout)
+
+    # Shield FB-12 / #1967 FB-13: a missing, empty or malformed mode (prefix, suffix, case, whitespace, off, the other
+    # workflow's mode) pushes nothing and makes no authenticated call, with non-empty logs and a valid data token.
+    BAD_MODES = (None, "", "pass-x", "passx", "PASS", "Pass", "pass ", " pass", "pass\n", "dry-run2", "dry-run ",
+                 "DRY-RUN", "selftest.", "selftest\n", "off", "pass|dry-run", "*")
+
+    def test_a_bad_or_missing_mode_pushes_nothing_from_any_copy(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("PRIVATE-BADMODE\n")
+        n = 0
+        for i, (job, doc) in enumerate(self.privlog_steps()):
+            other = ("pass", "selftest", "dry-run") if doc is KEYLESS_DOC else ("keyless",)
+            for j, mode in enumerate(self.BAD_MODES + other):
+                with self.subTest(job=job, mode=mode):
+                    n += 1
+                    open(self.box.ghlog, "w").close()
+                    r = self.privlog(job, doc, f"bad-{i}-{j}", LANES_MODE=mode)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertEqual(r.stdout, "::error title=Private log::lanes mode is missing or not an admitted "
+                                               "mode; nothing pushed\n")
+                    self.assertEqual(r.stderr, "")
+                    self.assertNotIn("tok-SENTINEL", r.stdout + r.stderr)
+                    self.assertIsNone(self.log_tree())
+                    self.assertEqual(open(self.box.ghlog).read(), "")  # the data token was never used
+        self.assertEqual(n, len(LOG_JOBS) * (len(self.BAD_MODES) + 1) + len(self.BAD_MODES) + 3)
+
+    def test_the_mode_guard_is_one_text_before_the_shared_block(self):
+        # The same lines as #1967's new private-log copies (MODE_GUARD); keyless admits only its own fixed mode.
+        for job in LOG_JOBS:
+            run = step(LANES_DOC, job, "privlog")["run"]
+            self.assertTrue(run.startswith("set -uo pipefail\n" + MODE_GUARD + "# PRIVLOG-BEGIN"), job)
+        run = step(KEYLESS_DOC, "tests", "privlog")["run"]
+        self.assertTrue(run.startswith("set -uo pipefail\n" + MODE_GUARD.replace("pass|selftest|dry-run)", "keyless)")
+                                       + "# PRIVLOG-BEGIN"))
 
     def test_each_lanes_copy_takes_admits_mode(self):
         for job in LOG_JOBS:
@@ -5722,6 +5781,13 @@ class R9XpyKeepList(FailClosedFixture):
             self.assertNotIn(name, env)
 
 
+# The one strict mode check (Shield FB-4, FB-10, FB-12; #1967 FB-13): an exact case match on the admitted modes,
+# anything else (missing, empty, prefix, suffix, case, whitespace) refused. These lines open every lanes private-log
+# step; the tick mode step runs the same allowlist on IN_MODE and admit its own exact case on MODE.
+MODE_GUARD = ('case "${LANES_MODE-}" in\n'
+              '  pass|selftest|dry-run) ;;\n'
+              '  *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;\n'
+              'esac\n')
 APT_STEP = "Apt sources (drop the Microsoft feed, retry apt-get update)"
 ENGINE_SETUP = "./code/.github/actions/engine-setup"
 
@@ -5849,32 +5915,43 @@ class AptSourcesStepTests(unittest.TestCase):
             done.set()
             watcher.join(5)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
-        for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
+        for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403", "REC-SENTINEL"):
             self.assertNotIn(mark, r.stdout + r.stderr)
+        # Shield FB-9 / Critic S22: the public output is the step's fixed messages and nothing else, line for line (a
+        # grep without -q would print the matched source records; -s only silences unreadable-file errors).
+        self.assertEqual(r.stderr, "")
+        for line in r.stdout.splitlines():
+            self.assertRegex(line, self.PUBLIC_LINE)
         return r, calls, apt
 
-    MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+    PUBLIC_LINE = (r"\A(apt: switched off [\w.-]+|apt: commented out the Microsoft line in sources\.list"
+                   r"|apt-get update: (ok|failed) \(try [123]\))\Z")
+
+    # REC-SENTINEL-*: a matching record's own text, which must never reach public output (Shield FB-9)
+    MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/REC-SENTINEL-DROPIN/ubuntu/24.04/prod noble main\n"
+    MS_SOURCES = "Types: deb\nURIs: https://packages.microsoft.com/REC-SENTINEL-SOURCES/repos/x\n"
+    MAIN_MS = "deb https://packages.microsoft.com/REC-SENTINEL-MAIN/repos/y noble main\n"
     UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
 
     def test_microsoft_sources_are_switched_off_and_others_untouched(self):
         r, calls, apt = self.run_step({
             "sources.list.d/microsoft-prod.list": self.MS_LIST,
-            "sources.list.d/ms2.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n",
+            "sources.list.d/ms2.sources": self.MS_SOURCES,
             "sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
-            "sources.list": self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n",
+            "sources.list": self.UB_LIST + self.MAIN_MS,
         })
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         d = os.path.join(apt, "sources.list.d")
         self.assertEqual(sorted(os.listdir(d)), ["microsoft-prod.list.disabled-mythos", "ms2.sources.disabled-mythos",
                                                  "ubuntu.sources"])
         with open(os.path.join(apt, "sources.list")) as f:
-            self.assertEqual(f.read(), self.UB_LIST + "# deb https://packages.microsoft.com/repos/y noble main\n")
-        self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
-        self.assertIn("apt: switched off ms2.sources", r.stdout)
-        # Critic H2 (L401 && -> ||): the message follows a sed that worked
-        self.assertIn("apt: commented out the Microsoft line in sources.list", r.stdout)
+            self.assertEqual(f.read(), self.UB_LIST + "# " + self.MAIN_MS)
+        # Critic H2 (L401 && -> ||): the message follows a sed that worked. Shield FB-9: the whole public output, in
+        # order, with both kinds of matching record present (their REC-SENTINEL text is checked absent in run_step).
+        self.assertEqual(r.stdout.splitlines(), ["apt: switched off microsoft-prod.list", "apt: switched off ms2.sources",
+                                                 "apt: commented out the Microsoft line in sources.list",
+                                                 "apt-get update: ok (try 1)"])
         self.assertEqual(calls, ["apt-get update -q"])
-        self.assertIn("apt-get update: ok (try 1)", r.stdout)
 
     def test_a_symlinked_microsoft_source_is_left_alone(self):
         r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST},
@@ -5897,7 +5974,7 @@ class AptSourcesStepTests(unittest.TestCase):
 
     def test_a_failed_sed_prints_no_success_message(self):
         # Shield INFO-5 (L401 && -> ||): when the sources.list edit fails, no "commented out" line, and the step goes on
-        line = "deb https://packages.microsoft.com/repos/y noble main\n"
+        line = self.MAIN_MS
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line}, fail_sed=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertNotIn("commented out", r.stdout)
@@ -5909,9 +5986,14 @@ class AptSourcesStepTests(unittest.TestCase):
         # Critic H1 / Shield FB-7 (W_apt_glob_wide, W_apt_host_short, W_apt_host_wildcards): other Microsoft hosts,
         # lookalikes that only match an unescaped dot, and Microsoft sources outside *.list / *.sources (backups,
         # editor saves, an earlier run's .disabled-mythos) stay byte-for-byte as they were.
+        # Critic H3 / Shield FB-7 (W_apt_host_first_dot, W_apt_host_second_dot): a lookalike for each single dot.
         keep = {
             "sources.list.d/download.list": "deb https://download.microsoft.com/repo noble main\n",
             "sources.list.d/lookalike.list": "deb https://packagesXmicrosoftYcom/ubuntu noble main\n",
+            "sources.list.d/first-dot.list": "deb https://packagesXmicrosoft.com/x noble main\n",
+            "sources.list.d/second-dot.list": "deb https://packages.microsoftXcom/x noble main\n",
+            "sources.list.d/first-dot.sources": "Types: deb\nURIs: https://packagesXmicrosoft.com/x\n",
+            "sources.list.d/second-dot.sources": "Types: deb\nURIs: https://packages.microsoftXcom/x\n",
             "sources.list.d/dash.sources": "Types: deb\nURIs: https://notpackages-microsoft-com.example/x\n",
             "sources.list.d/ms.list.save": self.MS_LIST,
             "sources.list.d/ms.list.bak": self.MS_LIST,
@@ -5920,11 +6002,13 @@ class AptSourcesStepTests(unittest.TestCase):
             "sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
         }
         main_keep = (self.UB_LIST + "deb https://download.microsoft.com/repo noble main\n"
-                     "deb https://packagesXmicrosoftYcom/ubuntu noble main\n")
-        main_ms = "deb https://packages.microsoft.com/repos/y noble main\n"
+                     "deb https://packagesXmicrosoftYcom/ubuntu noble main\n"
+                     "deb https://packagesXmicrosoft.com/x noble main\n"
+                     "deb https://packages.microsoftXcom/x noble main\n")
+        main_ms = self.MAIN_MS
         r, calls, apt = self.run_step(dict(keep, **{
             "sources.list.d/microsoft-prod.list": self.MS_LIST,  # positive controls, one per extension and the main list
-            "sources.list.d/ms2.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n",
+            "sources.list.d/ms2.sources": self.MS_SOURCES,
             "sources.list": main_keep + main_ms,
         }))
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -5937,8 +6021,21 @@ class AptSourcesStepTests(unittest.TestCase):
                 self.assertEqual(f.read(), content, rel)
         with open(os.path.join(apt, "sources.list")) as f:
             self.assertEqual(f.read(), main_keep + "# " + main_ms)
-        self.assertEqual(sorted(l for l in r.stdout.splitlines() if l.startswith("apt: switched off")),
-                         ["apt: switched off microsoft-prod.list", "apt: switched off ms2.sources"])
+        self.assertEqual(r.stdout.splitlines(), ["apt: switched off microsoft-prod.list", "apt: switched off ms2.sources",
+                                                 "apt: commented out the Microsoft line in sources.list",
+                                                 "apt-get update: ok (try 1)"])
+
+    def test_a_main_list_with_only_lookalike_hosts_is_never_edited(self):
+        # Critic H3 / Shield FB-7 on the main list alone: no packages.microsoft.com line, so no sed runs at all (the sed
+        # stub logs each call) and no "commented out" message, even with either dot of the main grep unescaped.
+        main = (self.UB_LIST + "deb https://packagesXmicrosoft.com/x noble main\n"
+                "deb https://packages.microsoftXcom/x noble main\ndeb https://packagesXmicrosoftYcom/x noble main\n")
+        r, calls, apt = self.run_step({"sources.list": main}, fail_sed=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), main)
+        self.assertEqual(calls, ["apt-get update -q"])
+        self.assertEqual(r.stdout.splitlines(), ["apt-get update: ok (try 1)"])
 
     def test_one_microsoft_entry_switches_off_the_whole_drop_in_file(self):
         # Critic H1 / S6, intended: a drop-in is disabled as a whole on any packages.microsoft.com match (hosted images
@@ -5994,36 +6091,97 @@ class AptSetupGuards(FailClosedFixture):
         self.assertEqual(len(sts), 1, job)  # setup runs at most once per job
         return sts[0]
 
-    def test_tick_setup_runs_for_the_admitted_modes_and_never_on_off(self):
+    # Values no admitted run produces: missing, empty, prefix, suffix, whitespace, off and junk (Shield FB-4, FB-10).
+    NOT_MODES = (None, "", "off", "pass-x", "passx", "pass ", " pass", "pass\n", "dry-run2", "dry-run ", "selftest.",
+                 "selftest\n", "bogus", "pass|dry-run", "*")
+
+    def test_tick_setup_runs_only_for_exactly_an_admitted_mode(self):
         st = self.setup_step("tick")
         self.assertEqual(st["name"], "Setup (read)")
-        for mode in ("off", "OFF"):  # GitHub compares strings case-insensitively
-            self.assertFalse(step_runs(st, {"steps.mode.outputs.mode": mode}), mode)
+        self.assertEqual(st.get("if"), "steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run' || "
+                                       "steps.mode.outputs.mode == 'selftest'")
+        self.assertEqual(st["with"], {"kind": "read", "read-token": "${{ secrets.MYTHOS_READ_TOKEN || github.token }}"})
         for mode in ("pass", "dry-run", "selftest"):
             self.assertTrue(step_runs(st, {"steps.mode.outputs.mode": mode}), mode)
             self.assertFalse(step_runs(st, {"steps.mode.outputs.mode": mode}, failed=True), mode)
             self.assertFalse(step_runs(st, {"steps.mode.outputs.mode": mode}, cancelled=True), mode)
-        self.assertEqual(st.get("if"), "steps.mode.outputs.mode != 'off'")
-        self.assertEqual(st["with"], {"kind": "read", "read-token": "${{ secrets.MYTHOS_READ_TOKEN || github.token }}"})
-        # As shipped the guard is "not off", so a missing or unknown mode would run Setup (read). No such value can
-        # reach it: the tick runs only on admit's enabled == 'true', admit writes that only after its mode allowlist
-        # (AdmitBehaviour.test_bad_mode_or_pr_rejected), and the mode step writes admit's mode or off (next row).
-        for ctx in ({}, {"steps.mode.outputs.mode": ""}, {"steps.mode.outputs.mode": "bogus"}):
-            self.assertTrue(step_runs(st, ctx), ctx)
+        # Shield FB-4: refused, not argued unreachable. GitHub's == ignores case, so case variants are stopped by the
+        # mode step instead (it writes only the four exact values: next rows).
+        for mode in self.NOT_MODES + ("OFF",):
+            ctx = {} if mode is None else {"steps.mode.outputs.mode": mode}
+            self.assertFalse(step_runs(st, ctx), repr(mode))
 
-    def test_the_tick_mode_output_is_always_an_admitted_mode_or_off(self):
+    HOSTS = ("actions", "box", "", "bogus", "Actions", "ACTIONS", "actions-x", "xactions", "actions ", " actions")
+
+    def test_the_tick_mode_output_is_exact_for_every_mode_and_host(self):
+        # Critic H1 / Shield FB-11 (W_tick_host_box_only, W_tick_host_empty_allowed): pass stays pass only on
+        # exactly actions and is off on every other host; dry-run and selftest pass through on every host.
         self.assertIn("needs.admit.outputs.enabled == 'true'", " ".join(LANES_DOC["jobs"]["tick"]["if"].split()))
         self.script("engine_host.py", 'import os\nprint(os.environ["FAKE_HOST"])\n')
-        seen = set()
         for mode in ("pass", "dry-run", "selftest"):
-            for host in ("actions", "box", ""):
-                r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": "", "FAKE_HOST": host})
-                self.assertEqual(r.returncode, 0, r.stderr)
-                got = self.box.outputs().get("mode")
-                self.assertIn(got, (mode, "off"), (mode, host))
-                seen.add(got)
-                self.assertEqual(step_runs(self.setup_step("tick"), {"steps.mode.outputs.mode": got}), got != "off")
-        self.assertEqual(seen, {"pass", "dry-run", "selftest", "off"})
+            for host in self.HOSTS:
+                with self.subTest(mode=mode, host=host):
+                    want = "off" if mode == "pass" and host != "actions" else mode
+                    r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": "", "FAKE_HOST": host})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(self.box.outputs(), {"mode": want, "pr": ""})
+                    self.assertEqual(r.stdout, f"::notice title=Engine host is {host}::scripts/data/engine_host.json; "
+                                               "this run gates and posts nothing\n" if want == "off" else "")
+                    self.assertEqual(step_runs(self.setup_step("tick"), {"steps.mode.outputs.mode": want}),
+                                     want != "off")
+
+    def test_the_tick_mode_step_refuses_a_mode_admit_never_writes(self):
+        # Shield FB-4 / Critic H1: a lost (W_tick_mode_output_missing) or malformed admit mode stops the tick red with
+        # no mode output, before the host script runs, so Setup (read) and every mode-gated step stay off.
+        self.script("engine_host.py", 'import os\nopen(os.environ["FAKE_ARGV_LOG"], "a").write("[]\\n")\n'
+                                      'print("actions")\n')
+        for mode in self.NOT_MODES + ("PASS", "Dry-Run", "SELFTEST", "keyless"):
+            with self.subTest(mode=mode):
+                r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": ""})
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertEqual(r.stdout, "::error title=Mode and host::lanes mode is missing or not an admitted mode; "
+                                           "nothing runs\n")
+                self.assertEqual(self.box.outputs(), {})
+                self.assertEqual(self.argvs(), [])  # engine_host.py never ran
+                self.assertFalse(step_runs(self.setup_step("tick"), {}, failed=True))
+                self.assertFalse(step_runs(self.setup_step("tick"), {}))
+
+    def test_the_one_mode_allowlist_is_shared(self):
+        # The tick mode step and every lanes private log run the same exact case allowlist as MODE_GUARD.
+        allow = MODE_GUARD.splitlines()[1]
+        run = step(LANES_DOC, "tick", "mode")["run"]
+        self.assertIn('case "${IN_MODE-}" in\n' + allow + "\n", run)
+        self.assertLess(run.index('case "${IN_MODE-}" in'), run.index('mode="$IN_MODE"'))
+        self.assertEqual(LANES_TEXT.count(allow.strip() + "\n"), 1 + len(LOG_JOBS))  # tick mode + each private log
+
+    def test_admit_and_tick_hand_the_mode_on_unchanged(self):
+        # W_tick_mode_output_missing: admit's job output is its gate step's mode, and the tick's is its mode step's.
+        self.assertEqual(LANES_DOC["jobs"]["admit"]["outputs"]["mode"], "${{ steps.gate.outputs.mode }}")
+        self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["mode"], "${{ steps.mode.outputs.mode }}")
+        self.assertEqual(step(LANES_DOC, "tick", "mode")["env"]["IN_MODE"], "${{ needs.admit.outputs.mode }}")
+        self.assertEqual(step(LANES_DOC, "tick", "mode")["id"], "mode")
+        self.assertEqual(step(LANES_DOC, "admit", "gate")["id"], "gate")
+
+    admit = AdmitBehaviour.admit
+    BASE = AdmitBehaviour.BASE
+
+    def test_an_admitted_mode_reaches_the_tick_through_the_job_outputs(self):
+        # Behaviour over the real admit script and the real job-output maps: each admitted mode arrives at the tick
+        # mode step as itself; a lost mapping arrives empty and the tick refuses it.
+        self.script("engine_host.py", 'print("actions")\n')
+        for mode in ("pass", "dry-run", "selftest"):
+            with self.subTest(mode=mode):
+                r, gate = self.admit({"MYTHOS_LANES_HOST": "writer"}, EVENT="workflow_dispatch", MODE=mode)
+                self.assertEqual((r.returncode, gate.get("enabled")), (0, "true"), r.stderr)
+                outs = {}
+                for k, v in LANES_DOC["jobs"]["admit"]["outputs"].items():
+                    m = re.fullmatch(r"\$\{\{\s*steps\.gate\.outputs\.([\w-]+)\s*\}\}", str(v))
+                    outs[k] = gate.get(m.group(1), "") if m else ""
+                env = step(LANES_DOC, "tick", "mode")["env"]
+                ctx = {"${{ needs.admit.outputs.%s }}" % k: v for k, v in outs.items()}
+                r = self.run_named("tick", "mode", {k: ctx.get(v, "") for k, v in env.items()})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs().get("mode"), mode)
 
     def test_fix_setup_runs_only_when_the_write_token_step_says_true(self):
         st = self.setup_step("fix")
