@@ -6122,13 +6122,14 @@ class AptSetupGuards(FailClosedFixture):
         # exactly actions and is off on every other host; dry-run and selftest pass through on every host.
         self.assertIn("needs.admit.outputs.enabled == 'true'", " ".join(LANES_DOC["jobs"]["tick"]["if"].split()))
         self.script("engine_host.py", 'import os\nprint(os.environ["FAKE_HOST"])\n')
+        # Critic H2 / Shield FB-14 (W_tick_pr_truncated): the PR comes out whole, up to admit's 7 digits.
         for mode in ("pass", "dry-run", "selftest"):
-            for host in self.HOSTS:
-                with self.subTest(mode=mode, host=host):
+            for host, pr in [(h, p) for h in self.HOSTS for p in ("", "1958", "1234567")]:
+                with self.subTest(mode=mode, host=host, pr=pr):
                     want = "off" if mode == "pass" and host != "actions" else mode
-                    r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": "", "FAKE_HOST": host})
+                    r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": pr, "FAKE_HOST": host})
                     self.assertEqual(r.returncode, 0, r.stderr)
-                    self.assertEqual(self.box.outputs(), {"mode": want, "pr": ""})
+                    self.assertEqual(self.box.outputs(), {"mode": want, "pr": pr})
                     self.assertEqual(r.stdout, f"::notice title=Engine host is {host}::scripts/data/engine_host.json; "
                                                "this run gates and posts nothing\n" if want == "off" else "")
                     self.assertEqual(step_runs(self.setup_step("tick"), {"steps.mode.outputs.mode": want}),
@@ -6228,6 +6229,29 @@ def job_outputs(job, sctx):
     return outs
 
 
+def dispatch_ctx(mode, pr):
+    """A workflow_dispatch of the lanes workflow on main with these inputs, as GitHub resolves admit's env; the lanes
+    environment's secrets and variable are AdmitBehaviour.BASE's. A name not here resolves to '', as on GitHub."""
+    base = AdmitBehaviour.BASE
+    return {"github.repository": WRITER, "github.ref": "refs/heads/main", "github.event_name": "workflow_dispatch",
+            "github.event.inputs.mode": mode, "github.event.inputs.pr": pr, "github.event.inputs.chained": "",
+            "secrets.MYTHOS_CONTROL_READ_TOKEN": base["CONTROL"], "vars.MYTHOS_DATA_REPO": base["DATA_REPO_VAR"],
+            "secrets.MYTHOS_DATA_TOKEN": base["DATA_TOKEN"]}
+
+
+def dispatch_admit(box, mode, pr):
+    """Shield FB-14 / Critic H1 / Probe HARD-1 (W_dispatch_pr_lost): the real admit step on a dispatch of mode and pr.
+    Its env is the workflow's own env map, each `${{ name }}` resolved from the dispatch and a literal kept as written:
+    no input is passed by hand. Returns (result, the gate step's outputs)."""
+    st = step(LANES_DOC, "admit", "gate")
+    ctx = dispatch_ctx(mode, pr)
+    env = {k: ctx.get(ref_of(v), "") if ref_of(v) else str(v) for k, v in st["env"].items()}
+    env.update({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]]), "FAKE_GH_VARS_RC": "0"})
+    open(box.out, "w").close()
+    r = box.run_step(st, env)
+    return r, box.outputs()
+
+
 def readers(name):
     """(job, step id or name, field) for every place in the lanes workflow that reads `name`."""
     got = []
@@ -6246,10 +6270,29 @@ class PrScopeHandOff(FailClosedFixture):
     """Critic H1 / Probe HARD-1 / Shield FB-14 (W_admit_pr_output_missing, W_tick_pr_output_missing): a one-PR dispatch
     keeps its PR from admit's validated input to every PR-scoped consumer. The rows run the real admit script, resolve
     admit's real job-output map, run the real tick mode step on it, resolve the tick's real job-output map, and check
-    every consumer against that value. An empty PR (repository-wide) is the control."""
+    every consumer against that value. An empty PR (repository-wide) is the control. Admit's env comes from the
+    workflow's own env map resolved against the dispatch (W_dispatch_pr_lost), and a 7-digit PR, the longest admit
+    takes, must come out whole (W_tick_pr_truncated)."""
     admit = AdmitBehaviour.admit
     BASE = AdmitBehaviour.BASE
-    PRS = ("1958", "")
+    PRS = ("1958", "1234567", "")
+
+    def test_admit_reads_mode_and_pr_from_the_dispatch_inputs(self):
+        self.assertEqual(step(LANES_DOC, "admit", "gate")["env"], {
+            "REPO": "${{ github.repository }}", "REF": "${{ github.ref }}", "EVENT": "${{ github.event_name }}",
+            "MODE": "${{ github.event.inputs.mode }}", "PR": "${{ github.event.inputs.pr }}",
+            "CHAINED": "${{ github.event.inputs.chained }}", "CONTROL": "${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}",
+            "DATA_REPO_VAR": "${{ vars.MYTHOS_DATA_REPO }}", "DATA_TOKEN": "${{ secrets.MYTHOS_DATA_TOKEN }}"})
+        for name, var in (("pr", "PR"), ("mode", "MODE")):
+            self.assertEqual(readers(f"github.event.inputs.{name}"), [("admit", "gate", f"env {var}")])
+            self.assertEqual(LANES_TEXT.count(f"github.event.inputs.{name}"), 1, name)
+        # behaviour: admit writes exactly what was dispatched, for each admitted mode and each PR shape
+        for mode in ("pass", "dry-run", "selftest"):
+            for pr in self.PRS:
+                with self.subTest(mode=mode, pr=pr):
+                    r, gate = dispatch_admit(self.box, mode, pr)
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertEqual((gate.get("enabled"), gate.get("mode"), gate.get("pr")), ("true", mode, pr))
 
     # Every reader of the PR hand-off. A new reader must be added here (and to the end-to-end row below).
     TICK_PR = [("tick", "Flow step (trio-wake rows for green non-draft PRs)", "env PR"), ("tick", "act", "env PR"),
@@ -6274,10 +6317,11 @@ class PrScopeHandOff(FailClosedFixture):
                 self.assertEqual(step(LANES_DOC, job, key)["env"]["PR"], src, (job, key))
 
     def carry(self, mode, pr):
-        """admit (real script) -> admit's job outputs -> the tick mode step (real) -> the tick's job outputs.
-        Returns (admit outputs, tick step context, tick outputs)."""
-        r, gate = self.admit({"MYTHOS_LANES_HOST": "writer"}, EVENT="workflow_dispatch", MODE=mode, PR=pr)
-        self.assertEqual((r.returncode, gate.get("enabled"), gate.get("pr")), (0, "true", pr), (r.stdout, r.stderr))
+        """a dispatch of mode and pr -> admit (real script, real env map) -> admit's job outputs -> the tick mode step
+        (real) -> the tick's job outputs. Returns (admit outputs, tick step context, tick outputs)."""
+        r, gate = dispatch_admit(self.box, mode, pr)
+        self.assertEqual((r.returncode, gate.get("enabled"), gate.get("mode"), gate.get("pr")), (0, "true", mode, pr),
+                         (r.stdout, r.stderr))
         admit_outs = job_outputs("admit", {f"steps.gate.outputs.{k}": v for k, v in gate.items()})
         actx = {f"needs.admit.outputs.{k}": v for k, v in admit_outs.items()}
         env = step(LANES_DOC, "tick", "mode")["env"]
@@ -6329,8 +6373,9 @@ class PrScopeHandOff(FailClosedFixture):
                         self.assertEqual(r.returncode, 0, (job, key, r.stdout, r.stderr))
                         calls = [a for a in self.argvs() if a[0] == script]
                         self.assertEqual(len(calls), 1, (job, key, calls))
-                        self.assertEqual(calls[0][-2:] == ["--pr", "1958"], pr == "1958", (job, key, calls))
-                        self.assertNotIn("--pr", calls[0][:-2], (job, key, calls))
+                        if pr:  # exactly the dispatched PR, whole
+                            self.assertEqual(calls[0][-2:], ["--pr", pr], (job, key, calls))
+                        self.assertNotIn("--pr", calls[0][:-2] if pr else calls[0], (job, key, calls))
 
 
 class GateMode(FailClosedFixture):
@@ -6433,6 +6478,123 @@ class GateMode(FailClosedFixture):
                 r = self.run_named("gate", "marker", {"LANES_MODE": mode})
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (1, self.MARKER_ERR, ""))
                 self.assertEqual(self.argvs(), [])
+
+
+class TickWorkAndAct(FailClosedFixture):
+    """Shield FB-15 / FB-16, Critic S1 / S2, Probe SOFT-1 / SOFT-2 (W_gate_work_unknown, AC1_act_lost_act_opens,
+    P3_tick_act_output_lost): the gate job starts only on the tick's work == 'true', and the act job only on its
+    act == 'true' or a successful publication. Rows evaluate the real job `if:` with every other prerequisite green and
+    the value under test taken out of base_ctx() first. The hand-off rows run the real scan and act scan steps and give
+    the jobs only what the tick's real output map resolves to (no synthetic needs.tick.outputs.* left over)."""
+    MODES = GateMode.MODES
+    # never 'true': missing, empty, false, 0, 1, yes, on, whitespace, junk. GitHub's == ignores case, so 'TRUE' passes an
+    # `if:`; the scan and act scan steps write only true or false (the hand-off rows run them).
+    NOT_TRUE = (None, "", "false", "0", "1", "yes", "on", "true ", " true", "true\n", "truex", "null", "*")
+    PUBLISH_NOT_OK = ("skipped", "failure", "cancelled", None)  # None = no result
+
+    @staticmethod
+    def ctx(**vals):
+        """base_ctx() with each needs.<job>.<rest> given as job__rest=value replaced (None = absent)."""
+        c = base_ctx()
+        for k, v in vals.items():
+            name = "needs." + k.replace("__", ".")
+            c.pop(name, None)
+            if v is not None:
+                c[name] = v
+        return c
+
+    @staticmethod
+    def with_tick(outs, **extra):
+        """base_ctx() with every needs.tick.outputs.* replaced by outs (the tick's resolved job outputs)."""
+        c = {k: v for k, v in base_ctx().items() if not k.startswith("needs.tick.outputs.")}
+        c.update({f"needs.tick.outputs.{k}": v for k, v in outs.items()})
+        for k, v in extra.items():
+            name = "needs." + k.replace("__", ".")
+            c.pop(name, None)
+            if v is not None:
+                c[name] = v
+        return c
+
+    def test_the_gate_job_starts_only_when_work_is_true(self):
+        gate = LANES_DOC["jobs"]["gate"]
+        expr = str(gate["if"])
+        self.assertIn("needs.tick.result == 'success' && needs.tick.outputs.work == 'true' &&", cond(gate))
+        for mode in self.MODES:
+            self.assertTrue(job_runs(expr, self.ctx(tick__outputs__work="true", tick__outputs__mode=mode,
+                                                    admit__outputs__mode=mode)), mode)
+            for work in self.NOT_TRUE:
+                c = self.ctx(tick__outputs__work=work, tick__outputs__mode=mode, admit__outputs__mode=mode)
+                self.assertFalse(job_runs(expr, c), (mode, work))
+
+    def test_the_tick_work_output_is_the_scan_steps_and_opens_the_gate_only_when_true(self):
+        self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["work"], "${{ steps.scan.outputs.work }}")
+        self.assertEqual(step(LANES_DOC, "tick", "scan")["id"], "scan")
+        self.assertEqual(readers("needs.tick.outputs.work"), [("gate", None, "if")])
+        self.script("nogrok_final_gate.py")
+        expr = str(LANES_DOC["jobs"]["gate"]["if"])
+        for mode in self.MODES:
+            for out, n in (("#1958: candidate\n", 1), ("#1958: waiting (checks)\n", 0), ("", 0)):
+                with self.subTest(mode=mode, out=out):
+                    r = self.run_named("tick", "scan", {"MODE": mode, "PR": "", "FAKE_STDOUT": out})
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    want = "true" if mode == "selftest" or n else "false"
+                    self.assertEqual(self.box.outputs(), {"work": want})
+                    sctx = {"steps.mode.outputs.mode": mode, "steps.mode.outputs.pr": "", "steps.ready.outputs.ok": "true",
+                            "steps.scan.outputs.work": self.box.outputs()["work"], "steps.busy.outputs.gate": "false",
+                            "steps.busy.outputs.plan": "false", "steps.busy.outputs.fix": "false"}
+                    self.assertTrue(step_runs(step(LANES_DOC, "tick", "scan"), sctx))
+                    outs = job_outputs("tick", sctx)
+                    self.assertEqual(outs.get("work"), want)
+                    c = self.with_tick(outs, admit__outputs__mode=mode)
+                    self.assertEqual(job_runs(expr, c), want == "true", (mode, outs))
+        # a lost scan output (the step never wrote it) resolves to '' and the gate stays shut
+        outs = job_outputs("tick", {"steps.mode.outputs.mode": "pass", "steps.busy.outputs.gate": "false"})
+        self.assertEqual(outs.get("work"), "")
+        self.assertFalse(job_runs(expr, self.with_tick(outs)))
+
+    def test_the_act_job_needs_act_true_or_a_successful_publication(self):
+        act = LANES_DOC["jobs"]["act"]
+        expr = str(act["if"])
+        self.assertIn("(needs.tick.outputs.act == 'true' || needs.publish.result == 'success')", cond(act))
+        for pub in self.PUBLISH_NOT_OK:
+            self.assertTrue(job_runs(expr, self.ctx(tick__outputs__act="true", publish__result=pub)), pub)
+            for a in self.NOT_TRUE:
+                self.assertFalse(job_runs(expr, self.ctx(tick__outputs__act=a, publish__result=pub)), (pub, a))
+        for a in self.NOT_TRUE + ("true",):  # the publication route is the other opener
+            self.assertTrue(job_runs(expr, self.ctx(tick__outputs__act=a, publish__result="success")), a)
+
+    def test_the_tick_act_output_is_the_act_scan_steps(self):
+        self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["act"], "${{ steps.act.outputs.act }}")
+        self.assertEqual(step(LANES_DOC, "tick", "act")["id"], "act")
+        self.assertEqual(readers("needs.tick.outputs.act"), [("act", None, "if")])
+        self.script("nogrok_engine_proof.py")
+        self.script("nogrok_engine_arm.py", ARGV_SCRIPT.replace('os.environ.get("FAKE_STDOUT", "")',
+                                                                'os.environ.get("FAKE_ARM_OUT", "")'))
+        expr = str(LANES_DOC["jobs"]["act"]["if"])
+        # (PROOF count, arm dry run) -> act: a PROOF to post or a PR to arm is act=true, neither is act=false
+        for proof, arm, want in (("1\n", "", "true"), ("0\n", "#1958: ready to arm\n", "true"), ("0\n", "", "false")):
+            # the step appends to act-scan.log and counts ": ready to arm" lines in it; start each case with a fresh log
+            log = os.path.join(self.box.log, "act-scan.log")
+            if os.path.exists(log):
+                os.remove(log)
+            r = self.run_named("tick", "act", {"PR": "", "FAKE_STDOUT": proof, "FAKE_ARM_OUT": arm})
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            self.assertEqual(self.box.outputs(), {"act": want}, (proof, arm))
+            sctx = {"steps.mode.outputs.mode": "pass", "steps.mode.outputs.pr": "", "steps.ready.outputs.ok": "true",
+                    "steps.act.outputs.act": want}
+            self.assertTrue(step_runs(step(LANES_DOC, "tick", "act"), sctx))
+            outs = job_outputs("tick", sctx)
+            self.assertEqual(outs.get("act"), want)
+            for pub in self.PUBLISH_NOT_OK + ("success",):
+                with self.subTest(proof=proof, arm=arm, pub=pub):
+                    # positive controls: act=true with publication skipped; act=false with publication success
+                    self.assertEqual(job_runs(expr, self.with_tick(outs, publish__result=pub)),
+                                     want == "true" or pub == "success")
+        # a lost act scan output resolves to '' and only a successful publication opens the act job
+        outs = job_outputs("tick", {"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true"})
+        self.assertEqual(outs.get("act"), "")
+        for pub in self.PUBLISH_NOT_OK:
+            self.assertFalse(job_runs(expr, self.with_tick(outs, publish__result=pub)), pub)
 
 
 if __name__ == "__main__":
