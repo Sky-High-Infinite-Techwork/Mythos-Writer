@@ -987,11 +987,17 @@ class Box:
     # An admitted run: admit's mode output and the tick's (the gate takes it), wherever a step takes them, are pass
     # unless a row sets them. A row passes None to leave a variable unset (a lost output).
     EXPR_STANDINS = {"${{ needs.admit.outputs.mode }}": "pass", "${{ needs.tick.outputs.mode }}": "pass"}
+    # Shield FB-14: a step's scope, unless a row sets it (None = a lost output), is the one admit writes for the PR the
+    # row gives that step: pr for a PR, repo for none. HandOffChain's scope rows set it themselves.
+    SCOPE_REFS = ("${{ needs.admit.outputs.scope }}", "${{ steps.mode.outputs.scope }}", "${{ needs.tick.outputs.scope }}")
 
     def run_step(self, st, extra=None, job_env=None):
         env = dict(job_env or {})
         env.update({k: str(v) for k, v in (st.get("env") or {}).items() if "${{" not in str(v)})
         env.update({k: self.EXPR_STANDINS[v] for k, v in (st.get("env") or {}).items() if v in self.EXPR_STANDINS})
+        for k, v in (st.get("env") or {}).items():
+            if v in self.SCOPE_REFS and k not in (extra or {}):
+                env[k] = "pr" if (extra or {}).get("IN_PR" if k == "IN_SCOPE" else "PR") else "repo"
         env.update(extra or {})
         env = {k: v for k, v in env.items() if v is not None}
         cwd = os.path.join(self.root, st["working-directory"]) if st.get("working-directory") else self.root
@@ -1772,7 +1778,7 @@ class StageConditions(Sandboxed):
     def tick_outputs(self, mode, failed_before_busy=False, **fake):
         """failed_before_busy: an earlier tick step failed (Gate App key, publish, scan) before the busy step."""
         b = self.box
-        sctx = {"steps.mode.outputs.mode": mode}
+        sctx = {"steps.mode.outputs.mode": mode, "steps.mode.outputs.scope": "repo"}  # a repo-wide tick (FB-14)
         tick = LANES_DOC["jobs"]["tick"]
         if gh_if(str(step(LANES_DOC, "tick", "ready")["if"]), sctx):
             sctx["steps.ready.outputs.ok"] = "true"
@@ -1858,17 +1864,16 @@ class StageConditions(Sandboxed):
         self.assertTrue(ok)
         self.assertTrue(self.runs("fix", outs, ok))
 
-    def test_a_tick_that_fails_after_the_busy_step_still_lets_fix_run(self):
-        # Intended (Probe S20): fix's `if:` has no needs.tick.result term, on purpose. Engine's fix ran after a red
-        # tick; this workflow keeps fix closed only when the tick fails before the in-flight check (no positive
-        # not-busy, test above). A tick that fails after it (WAKE, pack or its own persist) still lets fix run: fix
-        # reads the newest persisted engine-state itself, and a long or failed tick must not block fixes.
-        self.assertNotIn("needs.tick.result", cond(LANES_DOC["jobs"]["fix"]))
-        # S24 (Probe): both directions. runs() applies GitHub's implicit success() on a job `if:` without a status
-        # function, so dropping fix's !cancelled() (fix would then skip after a red tick) fails the assertTrue below.
+    def test_a_tick_that_fails_after_the_busy_step_keeps_fix_closed_too(self):
+        # Shield FB-21 (this was Probe S20's intended opposite until #1966's final round): fix's `if:` needs a green tick,
+        # like gate and plan. A tick that wrote fix=true and fix_busy=false and then failed (WAKE, pack or its own
+        # persist) starts no fix round: a write-token job never runs on outputs a failed tick left behind. A long gate
+        # still never blocks a fix (the gate is its own job).
+        self.assertIn("needs.tick.result == 'success'", cond(LANES_DOC["jobs"]["fix"]))
         outs, ok = self.tick_outputs("pass", FAKE_GH_RUNS="", FAKE_GH_JOBS="")
         self.assertTrue(ok)
-        self.assertTrue(self.runs("fix", outs, tick_ok=False))  # the tick went red after the check
+        self.assertTrue(self.runs("fix", outs, tick_ok=True))  # not vacuous: the same outputs open fix on a green tick
+        self.assertFalse(self.runs("fix", outs, tick_ok=False))  # the tick went red after the check
         self.assertFalse(self.runs("gate", outs, tick_ok=False))
         self.assertFalse(self.runs("plan", outs, tick_ok=False))
 
@@ -1944,7 +1949,8 @@ def base_ctx():
     ctx = {"github.ref": "refs/heads/main", "needs.admit.result": "success", "needs.admit.outputs.enabled": "true",
            "needs.admit.outputs.fix": "on", "needs.admit.outputs.mode": "pass", "needs.tick.result": "success", "needs.gate.result": "success",
            "needs.publish.result": "success", "needs.gate.outputs.changed": "true", "needs.gate.outputs.pushed": "true",
-           "steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true"}
+           "steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true",
+           "needs.tick.outputs.scope": "repo", "steps.mode.outputs.scope": "repo"}  # FB-14: a repo-wide run
     for k in ("mode", "ready", "act", "plan", "fix", "work"):
         ctx[f"needs.tick.outputs.{k}"] = "pass" if k == "mode" else "true"
     for k in ("gate_busy", "plan_busy", "fix_busy"):
@@ -1952,9 +1958,10 @@ def base_ctx():
     return ctx
 
 
-def simulate(job, fail_at=None, cancel_after=None):
+def simulate(job, fail_at=None, cancel_after=None, fail_key=None):
     """Walk one job's steps with GitHub's rules. Every step that runs succeeds and (worst case) sets each of its
     outputs to 'true'. fail_at: a substring of the step's script; that step fails and later steps see failed.
+    fail_key: the same for the step whose id (or name) is fail_key (a `uses:` step has no script).
     cancel_after: same, but the run is cancelled right after that step. Returns the keys of the steps that ran."""
     ctx, failed, cancelled, ran = base_ctx(), False, False, []
     for st in LANES_DOC["jobs"][job]["steps"]:
@@ -1965,7 +1972,7 @@ def simulate(job, fail_at=None, cancel_after=None):
             continue
         ran.append(key)
         run = st.get("run") or ""
-        bad = fail_at is not None and fail_at in run
+        bad = (fail_at is not None and fail_at in run) or (fail_key is not None and key == fail_key)
         if st.get("id"):
             ctx[f"steps.{st['id']}.outcome"] = "failure" if bad else "success"
             if not bad:
@@ -2108,7 +2115,8 @@ class StaticPins(unittest.TestCase):
                 "needs.admit.outputs.fix": "on", "needs.admit.outputs.chain": "on", "github.ref": "refs/heads/main",
                 "needs.admit.outputs.mode": "pass", "needs.tick.result": "success", "needs.tick.outputs.mode": "pass", "needs.tick.outputs.ready": "true",
                 "needs.tick.outputs.work": "true", "needs.tick.outputs.plan": "true", "needs.tick.outputs.fix": "true",
-                "needs.tick.outputs.act": "true", "needs.tick.outputs.pr": "", "needs.tick.outputs.gate_busy": "false",
+                "needs.tick.outputs.act": "true", "needs.tick.outputs.pr": "", "needs.tick.outputs.scope": "repo",
+                "needs.tick.outputs.gate_busy": "false",
                 "needs.tick.outputs.plan_busy": "false", "needs.tick.outputs.fix_busy": "false",
                 "needs.publish.result": "success", "needs.act.result": "success", "needs.gate.result": "success",
                 "needs.gate.outputs.changed": "true", "needs.gate.outputs.pushed": "true"}
@@ -2974,7 +2982,8 @@ class RedactionBehaviour(Sandboxed):
         return r, self.box.outputs()
 
     def test_scan(self):
-        r, out = self.check("tick", "scan", {"FAKE_LINES": "#12 abc: candidate|#13 def: waiting (ci)"})
+        r, out = self.check("tick", "scan", {"FAKE_LINES": f"{REC_TIME} nogrok_final_gate: PR #12 @ abcdef12: candidate|"
+                                                           f"{REC_TIME} nogrok_final_gate: PR #13 @ def01234: waiting (ci)"})
         self.assertEqual(out.get("work"), "true")
         self.assertIn("scan: 1 candidate(s), 1 waiting", r.stdout)
 
@@ -2992,7 +3001,7 @@ class RedactionBehaviour(Sandboxed):
         self.assertIn("PRIVATE-STDOUT", self.box.logs_text())
 
     def test_act_scan(self):
-        r, out = self.check("tick", "act", {"FAKE_LINES": "3|#5: ready to arm"})
+        r, out = self.check("tick", "act", {"FAKE_LINES": f"3|{REC_TIME} engine_arm: PR #5 @ abcdef12: ready to arm"})
         self.assertEqual(out.get("act"), "true")
 
     def test_brother_seen_list_reason_stays_private(self):
@@ -6129,7 +6138,7 @@ class AptSetupGuards(FailClosedFixture):
                     want = "off" if mode == "pass" and host != "actions" else mode
                     r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": pr, "FAKE_HOST": host})
                     self.assertEqual(r.returncode, 0, r.stderr)
-                    self.assertEqual(self.box.outputs(), {"mode": want, "pr": pr})
+                    self.assertEqual(self.box.outputs(), {"mode": want, "pr": pr, "scope": "pr" if pr else "repo"})
                     self.assertEqual(r.stdout, f"::notice title=Engine host is {host}::scripts/data/engine_host.json; "
                                                "this run gates and posts nothing\n" if want == "off" else "")
                     self.assertEqual(step_runs(self.setup_step("tick"), {"steps.mode.outputs.mode": want}),
@@ -6229,22 +6238,22 @@ def job_outputs(job, sctx):
     return outs
 
 
-def dispatch_ctx(mode, pr):
+def dispatch_ctx(mode, pr, chained=""):
     """A workflow_dispatch of the lanes workflow on main with these inputs, as GitHub resolves admit's env; the lanes
     environment's secrets and variable are AdmitBehaviour.BASE's. A name not here resolves to '', as on GitHub."""
     base = AdmitBehaviour.BASE
     return {"github.repository": WRITER, "github.ref": "refs/heads/main", "github.event_name": "workflow_dispatch",
-            "github.event.inputs.mode": mode, "github.event.inputs.pr": pr, "github.event.inputs.chained": "",
+            "github.event.inputs.mode": mode, "github.event.inputs.pr": pr, "github.event.inputs.chained": chained,
             "secrets.MYTHOS_CONTROL_READ_TOKEN": base["CONTROL"], "vars.MYTHOS_DATA_REPO": base["DATA_REPO_VAR"],
             "secrets.MYTHOS_DATA_TOKEN": base["DATA_TOKEN"]}
 
 
-def dispatch_admit(box, mode, pr):
+def dispatch_admit(box, mode, pr, chained=""):
     """Shield FB-14 / Critic H1 / Probe HARD-1 (W_dispatch_pr_lost): the real admit step on a dispatch of mode and pr.
     Its env is the workflow's own env map, each `${{ name }}` resolved from the dispatch and a literal kept as written:
     no input is passed by hand. Returns (result, the gate step's outputs)."""
     st = step(LANES_DOC, "admit", "gate")
-    ctx = dispatch_ctx(mode, pr)
+    ctx = dispatch_ctx(mode, pr, chained)
     env = {k: ctx.get(ref_of(v), "") if ref_of(v) else str(v) for k, v in st["env"].items()}
     env.update({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]]), "FAKE_GH_VARS_RC": "0"})
     open(box.out, "w").close()
@@ -6327,7 +6336,7 @@ class PrScopeHandOff(FailClosedFixture):
         env = step(LANES_DOC, "tick", "mode")["env"]
         r = self.run_named("tick", "mode", {k: actx.get(ref_of(v), "") for k, v in env.items()})
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertEqual(self.box.outputs(), {"mode": mode, "pr": pr})
+        self.assertEqual(self.box.outputs(), {"mode": mode, "pr": pr, "scope": "pr" if pr else "repo"})
         sctx = {f"steps.mode.outputs.{k}": v for k, v in self.box.outputs().items()}
         # the rest of a tick with work of every kind and nothing busy (the readiness the stages need)
         sctx.update({"steps.ready.outputs.ok": "true", "steps.scan.outputs.work": "true", "steps.act.outputs.act": "true",
@@ -6533,7 +6542,7 @@ class TickWorkAndAct(FailClosedFixture):
         self.script("nogrok_final_gate.py")
         expr = str(LANES_DOC["jobs"]["gate"]["if"])
         for mode in self.MODES:
-            for out, n in (("#1958: candidate\n", 1), ("#1958: waiting (checks)\n", 0), ("", 0)):
+            for out, n in ((SCAN_REC + "\n", 1), (SCAN_REC.replace(": candidate", ": waiting (checks)") + "\n", 0), ("", 0)):
                 with self.subTest(mode=mode, out=out):
                     r = self.run_named("tick", "scan", {"MODE": mode, "PR": "", "FAKE_STDOUT": out})
                     self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6572,8 +6581,8 @@ class TickWorkAndAct(FailClosedFixture):
                                                                 'os.environ.get("FAKE_ARM_OUT", "")'))
         expr = str(LANES_DOC["jobs"]["act"]["if"])
         # (PROOF count, arm dry run) -> act: a PROOF to post or a PR to arm is act=true, neither is act=false
-        for proof, arm, want in (("1\n", "", "true"), ("0\n", "#1958: ready to arm\n", "true"), ("0\n", "", "false")):
-            # the step appends to act-scan.log and counts ": ready to arm" lines in it; start each case with a fresh log
+        for proof, arm, want in (("1\n", "", "true"), ("0\n", ARM_REC + "\n", "true"), ("0\n", "", "false")):
+            # the step counts whole records in arm-scan.log (written fresh each run); start each case with a fresh log
             log = os.path.join(self.box.log, "act-scan.log")
             if os.path.exists(log):
                 os.remove(log)
@@ -6595,6 +6604,422 @@ class TickWorkAndAct(FailClosedFixture):
         self.assertEqual(outs.get("act"), "")
         for pub in self.PUBLISH_NOT_OK:
             self.assertFalse(job_runs(expr, self.with_tick(outs, publish__result=pub)), pub)
+
+
+REC_TIME = "2026-12-17T01:02:03-07:00"
+# Engine's record lines at ENGINE_SHA: nogrok_final_gate.py and nogrok_engine_arm.py say() print "<time> <source>: <text>"
+SCAN_REC = REC_TIME + " nogrok_final_gate: PR #1958 @ abcdef12: candidate"
+ARM_REC = REC_TIME + " engine_arm: PR #1958 @ abcdef12: ready to arm"
+# ARGV_SCRIPT that also writes FAKE_STDERR; ARM_SCRIPT is the same with its own FAKE_ARM_* names (two scripts, one step)
+ERR_SCRIPT = ARGV_SCRIPT.replace("sys.exit(", 'sys.stderr.write(os.environ.get("FAKE_STDERR", ""))\nsys.exit(')
+ARM_SCRIPT = (ERR_SCRIPT.replace('"FAKE_STDOUT"', '"FAKE_ARM_OUT"').replace('"FAKE_RC"', '"FAKE_ARM_RC"')
+              .replace('"FAKE_STDERR"', '"FAKE_ARM_ERR"'))
+SCOPE_ERR = "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs\n"
+ARM_STEP = "Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)"
+
+
+def eval_if(job):
+    """A job `if:` in the evaluator's subset: chain's contains(fromJSON(...)) spelled out as the same string test."""
+    return re.sub(r"""contains\(fromJSON\('\["success","skipped"\]'\), ([\w.]+)\)""",
+                  r"(\1 == 'success' || \1 == 'skipped')", str(LANES_DOC["jobs"][job]["if"]))
+
+
+def green_ctx(**vals):
+    """base_ctx() plus what chain needs (chain on, act green, gate the only producer), each job__rest=value replaced
+    (None = absent): every job that reads the tick's outputs runs on it."""
+    c = base_ctx()
+    c.update({"needs.admit.outputs.chain": "on", "needs.act.result": "success", "needs.plan.result": "skipped",
+              "needs.fix.result": "skipped"})
+    for k, v in vals.items():
+        name = "needs." + k.replace("__", ".")
+        c.pop(name, None)
+        if v is not None:
+            c[name] = v
+    return c
+
+
+class HandOffChain(FailClosedFixture):
+    """#1966 final round: the whole job-to-job hand-off (admit -> tick -> gate -> plan -> publish -> act -> fix -> chain).
+    Critic H1 / H2, Shield FB-20 (C28_act_ready_unknown, C29_fix_ready_unknown): act and fix need ready == 'true'.
+    Shield FB-21: every job that reads the tick's outputs needs a green tick, and arming needs its Setup.
+    Shield FB-19, Critic S1 / S2 (C31_publish_changed_unknown, *_changed_output_lost): publish and chain need the real
+    changed and pushed outputs, exactly true. Shield FB-17 / FB-18 (W_arm_scan_suffix_wide, W_scan_candidate_suffix_wide):
+    the two scans count only Engine's whole record lines from a run that exited 0. Shield FB-14: admit says the scope once;
+    a lost PR or a lost scope is refused, never read as repo-wide. Rows run the real steps and resolve the real job-output
+    maps; each value under test is taken out of the context first."""
+    admit = AdmitBehaviour.admit
+    BASE = AdmitBehaviour.BASE
+    NOT_TRUE = TickWorkAndAct.NOT_TRUE
+    OUTCOMES = ("success", "failure", "cancelled", "skipped", "", None)  # None = no outcome
+    TICK_STEPS = ("gate", "plan", "publish", "act", "fix", "chain")  # every job that reads needs.tick.outputs
+    # (job, step, the Engine script it runs on the scope): every step that carries SCOPEPIN
+    SCOPED = (("tick", "Flow step (trio-wake rows for green non-draft PRs)", "nogrok_flow_step.py"),
+              ("tick", "act", "nogrok_engine_arm.py"), ("tick", "plan", "nogrok_engine_plan.py"),
+              ("tick", "fix", "nogrok_autofix.py"), ("tick", "scan", "nogrok_final_gate.py"),
+              ("gate", "pass", "nogrok_final_gate.py"), ("act", "proof", "nogrok_engine_proof.py"),
+              ("act", ARM_STEP, "nogrok_engine_arm.py"), ("fix", "round", "nogrok_autofix.py"))
+    SCOPE_OK = (("repo", ""), ("pr", "1958"), ("pr", "1234567"), ("pr", "1"))
+    # lost (None) or empty scope or PR, a PR on a repo scope, and every PR shape admit never writes
+    SCOPE_BAD = ((None, ""), ("", ""), (None, "1958"), ("", "1958"), ("repo", "1958"), ("repo", "1234567"),
+                 ("pr", ""), ("pr", None), ("pr", "0"), ("pr", "01958"), ("pr", "12345678"), ("pr", "19 58"),
+                 ("pr", "1958 "), ("pr", "abc"), ("pr", "-1"), ("PR", "1958"), ("Repo", ""), ("repo ", ""),
+                 ("pr ", "1958"), ("all", ""), ("pr:x", "1958"), ("off", ""), ("*", ""))
+
+    # ------------------------------------------------------------------ ready (H1, H2, FB-20)
+    def test_act_and_fix_start_only_on_ready_exactly_true(self):
+        for job in ("act", "fix"):
+            expr = str(LANES_DOC["jobs"][job]["if"])
+            self.assertIn("needs.tick.outputs.ready == 'true'", cond(LANES_DOC["jobs"][job]))
+            self.assertTrue(job_runs(expr, base_ctx()), job)  # control: every other prerequisite green
+            for ready in self.NOT_TRUE:
+                self.assertFalse(job_runs(expr, TickWorkAndAct.ctx(tick__outputs__ready=ready)), (job, ready))
+        act = str(LANES_DOC["jobs"]["act"]["if"])
+        for pub, a in (("success", "false"), ("skipped", "true"), ("success", "true")):  # each act opener on its own
+            self.assertTrue(job_runs(act, TickWorkAndAct.ctx(publish__result=pub, tick__outputs__act=a)), (pub, a))
+            for ready in self.NOT_TRUE:
+                c = TickWorkAndAct.ctx(publish__result=pub, tick__outputs__act=a, tick__outputs__ready=ready)
+                self.assertFalse(job_runs(act, c), (pub, a, ready))
+
+    def test_ready_is_the_ready_steps_own_output_and_a_lost_one_shuts_act_and_fix(self):
+        self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["ready"], "${{ steps.ready.outputs.ok }}")
+        full = {"steps.mode.outputs.mode": "pass", "steps.mode.outputs.pr": "", "steps.mode.outputs.scope": "repo",
+                "steps.ready.outputs.ok": "true", "steps.act.outputs.act": "true", "steps.fix.outputs.fix": "true",
+                "steps.busy.outputs.fix": "false"}
+        for job in ("act", "fix"):
+            expr = str(LANES_DOC["jobs"][job]["if"])
+            self.assertTrue(job_runs(expr, TickWorkAndAct.with_tick(job_outputs("tick", full))), job)
+            for ok in (None, "", "false"):
+                sctx = {k: v for k, v in full.items() if k != "steps.ready.outputs.ok"}
+                if ok is not None:
+                    sctx["steps.ready.outputs.ok"] = ok
+                outs = job_outputs("tick", sctx)
+                self.assertEqual(outs.get("ready"), ok or "")
+                self.assertFalse(job_runs(expr, TickWorkAndAct.with_tick(outs)), (job, ok))
+
+    # ------------------------------------------------------------------ a green tick (FB-21)
+    def test_every_job_that_reads_the_tick_needs_a_green_tick(self):
+        for job in self.TICK_STEPS:
+            expr = eval_if(job)
+            self.assertIn("needs.tick.result == 'success'", cond(LANES_DOC["jobs"][job]), job)
+            self.assertTrue(job_runs(expr, green_ctx()), job)  # not vacuous
+            for res in ("failure", "cancelled", "skipped", "", None):
+                for needs_ok in (True, False):  # with or without GitHub's implicit success()
+                    self.assertFalse(job_runs(expr, green_ctx(tick__result=res), needs_ok=needs_ok), (job, res))
+
+    def test_arming_needs_its_setup_as_well_as_the_marker(self):
+        setup, arm = step(LANES_DOC, "act", "setup"), step(LANES_DOC, "act", ARM_STEP)
+        self.assertEqual((setup["name"], setup["uses"]), ("Setup (read)", ENGINE_SETUP))
+        self.assertEqual(arm["if"], "!cancelled() && steps.marker.outcome == 'success' && steps.setup.outcome == 'success'")
+        keys = [step_key(s) for s in LANES_DOC["jobs"]["act"]["steps"]]
+        self.assertLess(keys.index("setup"), keys.index("proof"))
+        self.assertEqual(keys.index(ARM_STEP), keys.index("proof") + 1)
+        for marker in self.OUTCOMES:
+            for su in self.OUTCOMES:
+                ctx = {k: v for k, v in (("steps.marker.outcome", marker), ("steps.setup.outcome", su)) if v is not None}
+                want = marker == "success" and su == "success"
+                for failed in (False, True):  # a failed PROOF in between still lets a set-up job arm
+                    self.assertEqual(step_runs(arm, ctx, failed=failed), want, (marker, su, failed))
+                    self.assertFalse(step_runs(arm, ctx, failed=failed, cancelled=True), (marker, su, failed))
+        # walked with GitHub's rules: a failed Setup runs neither PROOF nor arming; a failed PROOF still arms
+        ran = simulate("act", fail_key="setup")
+        self.assertIn("setup", ran)
+        self.assertNotIn("proof", ran)
+        self.assertNotIn(ARM_STEP, ran)
+        self.assertIn(ARM_STEP, simulate("act", fail_at="nogrok_engine_proof.py"))
+        self.assertIn(ARM_STEP, simulate("act"))
+
+    # ------------------------------------------------------------------ changed and pushed (FB-19, S1, S2)
+    def test_publish_needs_changed_and_pushed_exactly_true(self):
+        expr = str(LANES_DOC["jobs"]["publish"]["if"])
+        self.assertTrue(job_runs(expr, green_ctx()))
+        for v in self.NOT_TRUE + ("TRUE-x", "false "):
+            for k in ("changed", "pushed"):
+                self.assertFalse(job_runs(expr, green_ctx(**{f"gate__outputs__{k}": v})), (k, v))
+        self.assertFalse(job_runs(expr, green_ctx(gate__outputs__changed=None, gate__outputs__pushed=None)))
+
+    def test_the_real_changed_and_pushed_maps_feed_publish_and_chain(self):
+        both = {"steps.pack.outputs.changed": "true", "steps.persist.outputs.pushed": "true"}
+        for job in ("gate", "plan", "fix"):
+            for lost in (None, "steps.pack.outputs.changed", "steps.persist.outputs.pushed"):
+                sctx = {k: v for k, v in both.items() if k != lost}
+                outs = job_outputs(job, sctx)
+                want = {"changed": "" if lost == "steps.pack.outputs.changed" else "true",
+                        "pushed": "" if lost == "steps.persist.outputs.pushed" else "true"}
+                self.assertEqual(outs, want, (job, lost))
+                # this job is the only producer of this run's work: its own outputs decide chain (and gate's, publish)
+                vals = {"gate__result": "skipped", "gate__outputs__changed": None, "gate__outputs__pushed": None,
+                        f"{job}__result": "success"}
+                vals.update({f"{job}__outputs__{k}": v for k, v in outs.items()})
+                c = green_ctx(**vals)
+                self.assertEqual(job_runs(eval_if("chain"), c), lost is None, (job, lost))
+                if job == "gate":
+                    self.assertEqual(job_runs(str(LANES_DOC["jobs"]["publish"]["if"]), c), lost is None, lost)
+
+    # ------------------------------------------------------------------ the two scans (FB-17, FB-18)
+    SCAN_LOOKALIKE = (SCAN_REC + " (x)", SCAN_REC + " rejected", SCAN_REC + "?", "note: " + SCAN_REC, "#1958: candidate",
+                      SCAN_REC.replace("PR #1958", "PR #0"), SCAN_REC.replace("PR #1958", "PR #x"),
+                      SCAN_REC.replace("abcdef12", "XYZ"), SCAN_REC.replace(REC_TIME + " ", ""),
+                      "Traceback: nogrok_final_gate: candidate", SCAN_REC.replace("nogrok_final_gate", "other_tool"))
+
+    def test_the_gate_scan_counts_only_engines_whole_candidate_records_on_stdout(self):
+        self.script("nogrok_final_gate.py", ERR_SCRIPT)
+        expr = str(LANES_DOC["jobs"]["gate"]["if"])
+        rows = [(SCAN_REC + "\n", "", 1), ("", SCAN_REC + "\n", 0), (SCAN_REC + "\n" + SCAN_REC + " (x)\n", "", 1)]
+        rows += [(line + "\n", "", 0) for line in self.SCAN_LOOKALIKE]
+        for mode in ("pass", "dry-run"):
+            for out, err, n in rows:
+                with self.subTest(mode=mode, out=out, err=err):
+                    r = self.run_named("tick", "scan", {"MODE": mode, "PR": "", "SCOPE": "repo", "FAKE_STDOUT": out,
+                                                        "FAKE_STDERR": err})
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertIn(f"scan: {n} candidate(s), ", r.stdout)
+                    want = "true" if n else "false"
+                    self.assertEqual(self.box.outputs(), {"work": want})
+                    sctx = {"steps.mode.outputs.mode": mode, "steps.ready.outputs.ok": "true",
+                            "steps.scan.outputs.work": want, "steps.busy.outputs.gate": "false"}
+                    c = TickWorkAndAct.with_tick(job_outputs("tick", sctx), admit__outputs__mode=mode)
+                    self.assertEqual(job_runs(expr, c), n > 0)
+
+    ARM_LOOKALIKE = (ARM_REC + " later", ARM_REC + "?", "note: " + ARM_REC, "#1958: ready to arm",
+                     ARM_REC.replace("PR #1958", "PR #0"), ARM_REC.replace("abcdef12", "XYZ"),
+                     REC_TIME + " engine_arm: 1 PR(s) ready to arm (list only, nothing armed)",
+                     "Traceback: engine_arm: ready to arm", ARM_REC.replace("engine_arm", "other_tool"))
+
+    def test_the_act_scan_fails_closed_and_counts_only_whole_arm_records(self):
+        self.script("nogrok_engine_proof.py", ERR_SCRIPT)
+        self.script("nogrok_engine_arm.py", ARM_SCRIPT)
+        expr = str(LANES_DOC["jobs"]["act"]["if"])
+        R = ARM_REC + "\n"
+        rows = [  # (PROOF count stdout, its exit, its stderr, arm dry run stdout, its exit, its stderr, PROOFs, arms)
+            ("0\n", "0", "", R, "0", "", 0, 1),             # positive control: a whole record from a clean dry run
+            ("1\n", "0", "", "", "0", "", 1, 0),            # positive control: a PROOF to post
+            ("0\n", "0", "", R + ARM_REC + " later\n", "0", "", 0, 1),
+            ("0\n", "0", "", R, "3", "", 0, 0),             # a record, then the dry run failed
+            ("0\n", "0", "", R, "1", "", 0, 0),
+            ("0\n", "0", "", "", "0", R, 0, 0),             # a record on the arm's stderr only (a diagnostic)
+            ("0\n", "0", R, "", "0", "", 0, 0),             # a record on the PROOF count's stderr only
+            ("2\n", "1", "", "", "0", "", 0, 0),            # a count, then the PROOF count failed
+            ("2\n", "2", "", R, "0", "", 0, 1),             # a failed count does not cancel a clean arm record
+        ] + [("0\n", "0", "", line + "\n", "0", "", 0, 0) for line in self.ARM_LOOKALIKE]
+        for pout, prc, perr, aout, arc, aerr, p, a in rows:
+            with self.subTest(pout=pout, prc=prc, perr=perr, aout=aout, arc=arc, aerr=aerr):
+                r = self.run_named("tick", "act", {"PR": "", "SCOPE": "repo", "FAKE_STDOUT": pout, "FAKE_RC": prc,
+                                                   "FAKE_STDERR": perr, "FAKE_ARM_OUT": aout, "FAKE_ARM_RC": arc,
+                                                   "FAKE_ARM_ERR": aerr})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn(f"act: {p} PR(s) need a PROOF, {a} ready to arm\n", r.stdout)
+                want = "true" if p or a else "false"
+                self.assertEqual(self.box.outputs(), {"act": want})
+                sctx = {"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true", "steps.act.outputs.act": want}
+                outs = job_outputs("tick", sctx)
+                for pub in TickWorkAndAct.PUBLISH_NOT_OK:  # PROOF zero and publication skipped: only the scan opens act
+                    self.assertEqual(job_runs(expr, TickWorkAndAct.with_tick(outs, publish__result=pub)), want == "true")
+
+    def test_plan_and_chain_start_only_on_ready_exactly_true(self):
+        # the sweep (plan.if / chain.if tick.ready): a ready tick, like act and fix
+        for job in ("plan", "chain"):
+            expr = eval_if(job)
+            self.assertTrue(job_runs(expr, green_ctx()), job)
+            for ready in self.NOT_TRUE:
+                self.assertFalse(job_runs(expr, green_ctx(tick__outputs__ready=ready)), (job, ready))
+
+    def test_chain_needs_each_stage_it_counts_green(self):
+        # the sweep (chain's producer results, its publish and act terms): a producer that wrote changed and pushed but
+        # did not succeed queues nothing, and neither does a failed or cancelled publish or act
+        expr = eval_if("chain")
+        for job in ("gate", "plan", "fix"):
+            vals = {"gate__result": "skipped", "gate__outputs__changed": None, "gate__outputs__pushed": None,
+                    f"{job}__outputs__changed": "true", f"{job}__outputs__pushed": "true"}
+            self.assertTrue(job_runs(expr, green_ctx(**dict(vals, **{f"{job}__result": "success"}))), job)
+            for res in ("failure", "cancelled", "skipped", "", None):
+                self.assertFalse(job_runs(expr, green_ctx(**dict(vals, **{f"{job}__result": res}))), (job, res))
+        for job in ("publish", "act"):
+            for res in ("success", "skipped"):
+                self.assertTrue(job_runs(expr, green_ctx(**{f"{job}__result": res})), (job, res))
+            for res in ("failure", "cancelled", "", None):
+                self.assertFalse(job_runs(expr, green_ctx(**{f"{job}__result": res})), (job, res))
+
+    def test_the_plan_scan_counts_only_a_whole_work_line(self):
+        # the sweep (sweep:sed:plan_work_no_caret / _no_dollar): plan=true opens the plan job (write token)
+        self.script("nogrok_engine_plan.py")
+        for out, want in (("work=2\n", "true"), ("work=0\n", "false"), ("xwork=2\n", "false"), ("work=2x\n", "false"),
+                          ("work=\n", "false"), ("note: work=2\n", "false"), ("work=2 \n", "false"), ("1work=2\n", "false"),
+                          ("", "false")):
+            with self.subTest(out=out):
+                r = self.run_named("tick", "plan", {"PR": "", "SCOPE": "repo", "HAS_WRITE_TOKEN": "true",
+                                                    "FAKE_STDOUT": out})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs(), {"plan": want})
+
+    def test_the_wake_count_takes_only_whole_warning_lines(self):
+        # the sweep (wake_no_caret): only Engine's own ::warning lines raise the public WAKE annotation
+        self.script("engine_state.py", ARGV_SCRIPT)
+        for out, n in (("::warning title=Engine WAKE (x)::a\n", 1), ("note ::warning title=x::y\n", 0), ("", 0)):
+            for job in ("tick", "publish", "fix"):
+                with self.subTest(job=job, out=out):
+                    wake = os.path.join(self.box.log, "wake.log")  # the step appends: a fresh log per run
+                    if os.path.exists(wake):
+                        os.remove(wake)
+                    r = self.run_named(job, "WAKE lines", {"FAKE_STDOUT": out})
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertEqual(f"::warning title=Engine WAKE ({job})::" in r.stdout, n > 0, r.stdout)
+                    if n:
+                        self.assertIn(f"::warning title=Engine WAKE ({job})::{n} alert line(s)", r.stdout)
+
+    def test_a_chained_dispatch_reads_chained_from_its_input(self):
+        # Critic S4 / Probe SOFT-1 (C4_dispatch_chained_lost): the real admit env map hands the dispatch's chained input
+        # on. A chained run with MYTHOS_ENGINE_SCHEDULE off exits without work (nothing enabled); a plain one is admitted.
+        r, gate = dispatch_admit(self.box, "pass", "", chained="true")
+        self.assertEqual((r.returncode, gate.get("enabled")), (0, None), (r.stdout, r.stderr))
+        self.assertIn("MYTHOS_ENGINE_SCHEDULE is not on; exiting without work", r.stdout)
+        for chained in ("", "false"):
+            r, gate = dispatch_admit(self.box, "pass", "", chained=chained)
+            self.assertEqual((r.returncode, gate.get("enabled"), gate.get("scope")), (0, "true", "repo"), chained)
+
+    # ------------------------------------------------------------------ the scope (FB-14)
+    def test_admit_says_the_scope_once(self):
+        self.assertEqual(LANES_DOC["jobs"]["admit"]["outputs"]["scope"], "${{ steps.gate.outputs.scope }}")
+        for mode in ("pass", "dry-run", "selftest"):
+            for pr in PrScopeHandOff.PRS:
+                r, gate = dispatch_admit(self.box, mode, pr)
+                self.assertEqual((r.returncode, gate.get("pr"), gate.get("scope")), (0, pr, "pr" if pr else "repo"),
+                                 (mode, pr, r.stdout, r.stderr))
+        live = {"MYTHOS_LANES_HOST": "writer", "MYTHOS_ENGINE_SCHEDULE": "on", "MYTHOS_ENGINE_CHAIN": "on"}
+        for kw in ({"EVENT": "schedule"}, {"EVENT": "workflow_dispatch", "MODE": "pass", "CHAINED": "true"}):
+            r, gate = self.admit(live, **kw)
+            self.assertEqual((r.returncode, gate.get("enabled"), gate.get("pr"), gate.get("scope")),
+                             (0, "true", "", "repo"), (kw, r.stdout, r.stderr))
+        r, gate = self.admit(live, EVENT="workflow_dispatch", MODE="pass", PR="12345678")  # admit's own refusal
+        self.assertEqual((r.returncode, gate.get("scope")), (1, None))
+
+    def test_the_scope_hand_off_is_pinned(self):
+        self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["scope"], "${{ steps.mode.outputs.scope }}")
+        self.assertEqual(step(LANES_DOC, "tick", "mode")["env"]["IN_SCOPE"], "${{ needs.admit.outputs.scope }}")
+        self.assertEqual(readers("needs.admit.outputs.scope"), [("tick", "mode", "env IN_SCOPE")])
+        self.assertEqual(readers("steps.mode.outputs.scope"), [
+            ("tick", self.SCOPED[0][1], "env SCOPE"), ("tick", "act", "env SCOPE"), ("tick", "plan", "env SCOPE"),
+            ("tick", "plan", "if"), ("tick", "fix", "env SCOPE"), ("tick", "Publish mythos/final-gate", "if"),
+            ("tick", "scan", "env SCOPE")])
+        self.assertEqual(readers("needs.tick.outputs.scope"), [
+            ("gate", "pass", "env SCOPE"), ("plan", None, "if"), ("publish", None, "if"), ("act", "proof", "env SCOPE"),
+            ("act", ARM_STEP, "env SCOPE"), ("fix", "round", "env SCOPE"), ("chain", None, "if")])
+        for name, n in (("needs.admit.outputs.scope", 1), ("steps.mode.outputs.scope", 8), ("needs.tick.outputs.scope", 7)):
+            self.assertEqual(len(re.findall(re.escape(name) + r"\b", LANES_TEXT)), n, name)  # readers + the output map
+        # every step that hands an Engine script the PR carries SCOPEPIN, the same text, before any Engine script runs
+        found = sorted((job, step_key(st)) for _, job, st in steps_with_block("SCOPEPIN"))
+        self.assertEqual(found, sorted((j, step_key(step(LANES_DOC, j, k))) for j, k, _ in self.SCOPED))
+        with_pr = sorted((job, step_key(st)) for job, _, st in all_steps(LANES_DOC)
+                         if job != "admit" and "PR" in (st.get("env") or {}))  # admit reads the dispatch input
+        self.assertEqual(with_pr, found)
+        self.assertEqual(sorted((job, step_key(st)) for job, _, st in all_steps(LANES_DOC)
+                                if '${PR:+--pr "$PR"}' in str(st.get("run") or "")),
+                         [f for f in found if f != ("tick", "plan")])
+        blocks = {between(st["run"], "# SCOPEPIN-BEGIN", "# SCOPEPIN-END") for _, _, st in steps_with_block("SCOPEPIN")}
+        self.assertEqual(len(blocks), 1)
+        for job, key, script in self.SCOPED:
+            st = step(LANES_DOC, job, key)
+            src = "${{ steps.mode.outputs.%s }}" if job == "tick" else "${{ needs.tick.outputs.%s }}"
+            self.assertEqual((st["env"]["PR"], st["env"]["SCOPE"]), (src % "pr", src % "scope"), (job, key))
+            run = st["run"]
+            self.assertLess(run.index("# SCOPEPIN-END"), INVOKE.search(run).start(), (job, key))
+
+    def test_the_tick_refuses_a_scope_that_does_not_match_its_pr(self):
+        self.script("engine_host.py")
+        for scope, pr in self.SCOPE_OK:
+            r = self.run_named("tick", "mode", {"IN_MODE": "pass", "IN_PR": pr, "IN_SCOPE": scope, "FAKE_STDOUT": "actions\n"})
+            self.assertEqual(r.returncode, 0, (scope, pr, r.stdout, r.stderr))
+            self.assertEqual(self.box.outputs(), {"mode": "pass", "pr": pr, "scope": scope})
+            self.assertEqual(len(self.argvs()), 1)
+        for scope, pr in self.SCOPE_BAD:
+            with self.subTest(scope=scope, pr=pr):
+                r = self.run_named("tick", "mode", {"IN_MODE": "pass", "IN_PR": pr, "IN_SCOPE": scope,
+                                                    "FAKE_STDOUT": "actions\n"})
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (1, SCOPE_ERR, ""))
+                self.assertEqual(self.box.outputs(), {})
+                self.assertEqual(self.argvs(), [])  # engine_host.py never ran
+
+    def test_every_scoped_step_refuses_a_scope_that_does_not_match_its_pr(self):
+        for _, _, script in self.SCOPED:
+            self.script(script)
+        self.script("nogrok_engine_proof.py")
+        for job, key, script in self.SCOPED:
+            for scope, pr in self.SCOPE_OK[:2]:  # controls: the step goes on to its Engine script
+                r = self.run_named(job, key, {"PR": pr, "SCOPE": scope, "FAKE_STDOUT": "0\n"})
+                self.assertEqual(r.returncode, 0, (job, key, scope, pr, r.stdout, r.stderr))
+                self.assertNotIn("title=Run scope", r.stdout)
+                self.assertEqual(any(a[0] == script for a in self.argvs()), not (key == "plan" and pr), (job, key, pr))
+            for scope, pr in self.SCOPE_BAD:
+                with self.subTest(job=job, key=key, scope=scope, pr=pr):
+                    r = self.run_named(job, key, {"PR": pr, "SCOPE": scope, "FAKE_STDOUT": "0\n"})
+                    self.assertEqual((r.returncode, r.stdout), (1, SCOPE_ERR), r.stderr)
+                    self.assertEqual(self.argvs(), [])  # no Engine script ran
+
+    def test_the_unscoped_stages_need_scope_repo_and_no_pr(self):
+        for job in ("plan", "publish", "chain"):
+            expr = eval_if(job)
+            self.assertTrue(job_runs(expr, green_ctx()), job)
+            for scope in (None, "", "pr", "all", "off", "*"):
+                self.assertFalse(job_runs(expr, green_ctx(tick__outputs__scope=scope)), (job, scope))
+            for scope in ("repo", "pr"):
+                self.assertFalse(job_runs(expr, green_ctx(tick__outputs__scope=scope, tick__outputs__pr="1958")), job)
+        for key in ("plan", "Publish mythos/final-gate"):
+            st = step(LANES_DOC, "tick", key)
+            self.assertTrue(step_runs(st, base_ctx()), key)
+            for scope in (None, "", "pr", "all", "off", "*"):
+                c = {k: v for k, v in base_ctx().items() if k != "steps.mode.outputs.scope"}
+                if scope is not None:
+                    c["steps.mode.outputs.scope"] = scope
+                self.assertFalse(step_runs(st, c), (key, scope))
+                self.assertFalse(step_runs(st, dict(c, **{"steps.mode.outputs.pr": "1958"})), (key, scope))
+
+    def test_a_lost_pr_or_scope_is_refused_from_admit_to_every_consumer(self):
+        for _, _, script in self.SCOPED:
+            self.script(script)
+        self.script("engine_host.py")
+        self.script("nogrok_engine_proof.py")
+        mode_env = step(LANES_DOC, "tick", "mode")["env"]
+        for pr in PrScopeHandOff.PRS:
+            r, gate = dispatch_admit(self.box, "pass", pr)
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            admit_outs = job_outputs("admit", {f"steps.gate.outputs.{k}": v for k, v in gate.items()})
+            self.assertEqual((admit_outs["pr"], admit_outs["scope"]), (pr, "pr" if pr else "repo"))
+            for lost in (None, "pr", "scope"):
+                # admit -> tick: GitHub resolves a lost output to ''
+                actx = {f"needs.admit.outputs.{k}": ("" if k == lost else v) for k, v in admit_outs.items()}
+                env = {k: actx.get(ref_of(v), "") for k, v in mode_env.items()}
+                r = self.run_named("tick", "mode", dict(env, FAKE_STDOUT="actions\n"))
+                refused = lost == "scope" or (lost == "pr" and pr != "")
+                with self.subTest(pr=pr, lost=lost, hop="admit->tick"):
+                    self.assertEqual(r.returncode, 1 if refused else 0, (r.stdout, r.stderr))
+                    self.assertEqual(SCOPE_ERR in r.stdout, refused)
+                if refused:
+                    self.assertEqual(self.box.outputs(), {})
+                    continue
+                tick_outs = job_outputs("tick", {f"steps.mode.outputs.{k}": v for k, v in self.box.outputs().items()})
+                self.argvs()
+                # tick -> its own steps and every job that reads it
+                for tlost in ("pr", "scope"):
+                    gone = tlost == "scope" or pr != ""
+                    sctx = dict(base_ctx(), **{f"steps.mode.outputs.{k}": ("" if k == tlost else v)
+                                               for k, v in (("pr", tick_outs["pr"]), ("scope", tick_outs["scope"]))})
+                    nctx = dict(green_ctx(), **{f"needs.tick.outputs.{k}": ("" if k == tlost else tick_outs[k])
+                                                for k in ("mode", "pr", "scope")})
+                    for job, key, script in self.SCOPED:
+                        ctx = sctx if job == "tick" else nctx
+                        st = step(LANES_DOC, job, key)
+                        extra = {n: ctx.get(ref_of(st["env"][n]), "") for n in ("PR", "SCOPE")}
+                        with self.subTest(pr=pr, lost=tlost, job=job, key=key):
+                            r = self.run_named(job, key, dict(extra, FAKE_STDOUT="0\n"))
+                            self.assertEqual((r.returncode, SCOPE_ERR in r.stdout), (1, True) if gone else (0, False),
+                                             (r.stdout, r.stderr))
+                            if gone:
+                                self.assertEqual(self.argvs(), [])
+                            self.argvs()
+                    for job in ("plan", "publish", "chain"):  # repo-wide only on a whole repo-wide hand-off
+                        self.assertEqual(job_runs(eval_if(job), nctx), not gone and pr == "", (pr, tlost, job))
+                    for key in ("plan", "Publish mythos/final-gate"):
+                        self.assertEqual(step_runs(step(LANES_DOC, "tick", key), sctx), not gone and pr == "",
+                                         (pr, tlost, key))
 
 
 if __name__ == "__main__":

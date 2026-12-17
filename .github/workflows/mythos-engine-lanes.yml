@@ -27,6 +27,12 @@ name: mythos-engine-lanes
 # A one-PR run (dispatch input pr) touches only that PR: the flow step, gate, PROOF, arm and fix get --pr; publish
 # (no PR filter in Engine), plan (issues, not PRs) and chain (would queue an unscoped run) do not run (R2 must-fix 2),
 # and neither does the tick's repo-wide plan scan (R6, Codex Critic C4).
+# Shield FB-14: admit says the run's scope once (scope=pr with the dispatch's pr, scope=repo with no pr: a scheduled or
+# chained run, or a dispatch with no pr), next to the PR. Every reader needs the two to agree (the tick's mode step, and
+# SCOPEPIN in each step that runs an Engine script on the scope); the unscoped stages need scope == 'repo' as well as an
+# empty PR. So a lost PR or a lost scope is refused, never read as repo-wide.
+# Shield FB-21: every job that reads the tick's outputs (gate, plan, publish, act, fix, chain) also needs a green tick:
+# outputs a tick wrote before it failed never start a job that holds a write credential.
 # A dry run writes and posts nothing anywhere: no engine-state, no check run, and no private log push either (its
 # full output stays on the runner; R6, Codex Shield S3).
 # R6 (Codex Shield S1): the lanes secrets reach only main. The lanes environment's deployment-branch policy is one
@@ -94,6 +100,7 @@ jobs:
       enabled: ${{ steps.gate.outputs.enabled }}
       mode: ${{ steps.gate.outputs.mode }}
       pr: ${{ steps.gate.outputs.pr }}
+      scope: ${{ steps.gate.outputs.scope }}
       chain: ${{ steps.gate.outputs.chain }}
       fix: ${{ steps.gate.outputs.fix }}
     steps:
@@ -230,6 +237,11 @@ jobs:
             echo "reject: pr" >&2
             exit 1
           fi
+          # Shield FB-14: the run's scope, said once, next to the PR it covers: pr for a dispatch with a pr, repo for every
+          # other admitted run (a scheduled or chained run, or a dispatch with no pr). Each later reader needs the scope
+          # and the PR to agree, so a lost PR (or a lost scope) is refused there, never read as repo-wide.
+          scope="repo"
+          [ -z "${PR:-}" ] || scope="pr"
           # R2 must-fix 3: the data repo is read back (full name, visibility, owner) with the data token before any job
           # checks out, reads or posts from its state or notes. Only the approved private SkyyPlayz repo admits; a
           # failed read, a public repo, another owner or another repo answering is red with nothing enabled.
@@ -246,6 +258,7 @@ jobs:
           {
             echo "mode=$MODE"
             echo "pr=${PR:-}"
+            echo "scope=$scope"
             echo "chain=$([ "$chain" = on ] && echo on || echo off)"
             echo "fix=$([ "$fix" = on ] && echo on || echo off)"
             echo "enabled=true"
@@ -268,6 +281,7 @@ jobs:
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
       pr: ${{ steps.mode.outputs.pr }}
+      scope: ${{ steps.mode.outputs.scope }}
       work: ${{ steps.scan.outputs.work }}
       changed: ${{ steps.pack.outputs.changed }}
       pushed: ${{ steps.persist.outputs.pushed }}
@@ -310,6 +324,7 @@ jobs:
           # output stops the tick instead of reaching Setup
           IN_MODE: ${{ needs.admit.outputs.mode }}
           IN_PR: ${{ needs.admit.outputs.pr }}
+          IN_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -euo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -336,6 +351,15 @@ jobs:
             pass|selftest|dry-run) ;;
             *) echo "::error title=Mode and host::lanes mode is missing or not an admitted mode; nothing runs"; exit 1 ;;
           esac
+          # Shield FB-14: admit's scope and PR must agree, exactly: repo with no PR, or pr with a PR number of 1 to 7 digits
+          # and no leading 0 (admit's own rule). A lost or unknown scope, or a pr scope whose PR is gone, stops the tick
+          # before any Engine script runs.
+          case "${IN_SCOPE-}" in
+            repo) [ -z "${IN_PR-}" ] ;;
+            pr) case "${IN_PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          echo "scope=$IN_SCOPE" >> "$GITHUB_OUTPUT"
           mode="$IN_MODE"
           pr="$IN_PR"
           host="$(/usr/bin/python3 code/scripts/engine_host.py 2>>"$LANES_LOG/mode.log")"
@@ -501,6 +525,7 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ steps.mode.outputs.pr }}
+          SCOPE: ${{ steps.mode.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -509,6 +534,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -534,6 +569,7 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ steps.mode.outputs.pr }}
+          SCOPE: ${{ steps.mode.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -542,6 +578,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -557,12 +603,19 @@ jobs:
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
           # --count has no --pr: Engine's --count ignores it and reads the flow snapshot, which is already --pr scoped (S6)
-          p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")"
-          "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >>"$LANES_LOG/act-scan.log" 2>&1 || echo "act scan: arm dry run exit $?"
-          a="$(grep -c ': ready to arm$' "$LANES_LOG/act-scan.log" || true)"
+          # Shield FB-17 / FB-18: a count is used only from a run that exited 0. Only the arm dry run's own stdout is its
+          # record file (arm-scan.log); its stderr and the PROOF count's stderr go to act-scan.log and never count. A record
+          # is Engine's whole line at ENGINE_SHA (nogrok_engine_arm.py say(): "<time> engine_arm: PR #<n> @ <sha8>: ready to
+          # arm"): a diagnostic, a longer line or a failed run never opens the act job, whatever it printed first.
+          prc=0; p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")" || prc=$?
+          arc=0; "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >"$LANES_LOG/arm-scan.log" 2>>"$LANES_LOG/act-scan.log" || arc=$?
+          a="$(grep -cE '^[^ ]+ engine_arm: PR #[1-9][0-9]* @ [0-9a-f]+: ready to arm$' "$LANES_LOG/arm-scan.log" || true)"
           case "$p" in ''|*[!0-9]*) p=0 ;; esac
+          case "$a" in ''|*[!0-9]*) a=0 ;; esac
+          if [ "$prc" -ne 0 ]; then echo "act scan: PROOF count exit $prc; nothing counted"; p=0; fi
+          if [ "$arc" -ne 0 ]; then echo "act scan: arm dry run exit $arc; nothing counted"; a=0; fi
           echo "act: $p PR(s) need a PROOF, $a ready to arm"
-          echo "act=$([ "${p:-0}" -gt 0 ] || [ "${a:-0}" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "act=$([ "$p" -gt 0 ] || [ "$a" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       # Read only, no secret value (only whether MYTHOS_WRITE_TOKEN is set): Writer issues with the ready-to-plan mark
       # that need a plan step or a packet note (scripts/nogrok_engine_plan.py scan). No work, or no token = no plan job.
@@ -570,11 +623,12 @@ jobs:
         id: plan
         if: >-
           ((steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true') || steps.mode.outputs.mode == 'dry-run') &&
-          steps.mode.outputs.pr == ''
+          steps.mode.outputs.pr == '' && steps.mode.outputs.scope == 'repo'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           HAS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN != '' }}
           PR: ${{ steps.mode.outputs.pr }}
+          SCOPE: ${{ steps.mode.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -583,6 +637,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -622,6 +686,7 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           FIX_ON: ${{ needs.admit.outputs.fix }}
           PR: ${{ steps.mode.outputs.pr }}
+          SCOPE: ${{ steps.mode.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -630,6 +695,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -718,7 +793,7 @@ jobs:
           echo "MYTHOS_GATE_APP_DIR=$RUNNER_TEMP/gate-app" >> "$GITHUB_ENV"
 
       - name: Publish mythos/final-gate
-        if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true' && steps.mode.outputs.pr == ''
+        if: steps.mode.outputs.mode == 'pass' && steps.ready.outputs.ok == 'true' && steps.mode.outputs.pr == '' && steps.mode.outputs.scope == 'repo'
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
@@ -879,6 +954,7 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ steps.mode.outputs.pr }}
+          SCOPE: ${{ steps.mode.outputs.scope }}
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
@@ -888,6 +964,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -903,8 +989,11 @@ jobs:
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
           if [ "$MODE" = selftest ]; then echo "work=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          "$PY" code/scripts/nogrok_final_gate.py scan ${PR:+--pr "$PR"} >"$LANES_LOG/scan.log" 2>&1
-          n="$(grep -c ': candidate$' "$LANES_LOG/scan.log" || true)"
+          # Shield FB-18: a candidate is Engine's whole record line at ENGINE_SHA, on stdout (nogrok_final_gate.py say():
+          # "<time> nogrok_final_gate: PR #<n> @ <sha8>: candidate"); stderr goes to scan-err.log and never counts, and a
+          # longer line or any other text never opens the gate job
+          "$PY" code/scripts/nogrok_final_gate.py scan ${PR:+--pr "$PR"} >"$LANES_LOG/scan.log" 2>>"$LANES_LOG/scan-err.log"
+          n="$(grep -cE '^[^ ]+ nogrok_final_gate: PR #[1-9][0-9]* @ [0-9a-f]+: candidate$' "$LANES_LOG/scan.log" || true)"
           w="$(grep -c ': waiting (' "$LANES_LOG/scan.log" || true)"
           echo "scan: $n candidate(s), $w waiting"
           [ "$n" -gt 0 ] || echo "no candidate ($w waiting): no gate job this tick"
@@ -1711,6 +1800,7 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ needs.tick.outputs.pr }}
+          SCOPE: ${{ needs.tick.outputs.scope }}
           MODE: ${{ needs.tick.outputs.mode }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
@@ -1721,6 +1811,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -2227,6 +2327,7 @@ jobs:
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.tick.result == 'success' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' && needs.tick.outputs.plan == 'true' &&
+      needs.tick.outputs.scope == 'repo' &&
       needs.tick.outputs.pr == '' &&
       needs.tick.outputs.plan_busy == 'false'
     runs-on: ubuntu-24.04
@@ -2931,7 +3032,8 @@ jobs:
     needs: [admit, tick, gate]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.tick.outputs.pr == '' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true'
+      !cancelled() && needs.tick.outputs.pr == '' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true' &&
+      needs.tick.result == 'success' && needs.tick.outputs.scope == 'repo'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: lanes
@@ -3429,7 +3531,8 @@ jobs:
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
-      (needs.tick.outputs.act == 'true' || needs.publish.result == 'success')
+      (needs.tick.outputs.act == 'true' || needs.publish.result == 'success') &&
+      needs.tick.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: lanes
@@ -3512,6 +3615,7 @@ jobs:
           exit 0
 
       - name: Setup (read)
+        id: setup
         uses: ./code/.github/actions/engine-setup
         with:
           kind: read
@@ -3523,9 +3627,20 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
           PR: ${{ needs.tick.outputs.pr }}
+          SCOPE: ${{ needs.tick.outputs.scope }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -3596,14 +3711,25 @@ jobs:
           echo "proof: exit $rc"; exit "$rc"
 
       - name: Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)
-        if: "!cancelled() && steps.marker.outcome == 'success'"
+        if: "!cancelled() && steps.marker.outcome == 'success' && steps.setup.outcome == 'success'"
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
           PR: ${{ needs.tick.outputs.pr }}
+          SCOPE: ${{ needs.tick.outputs.scope }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -3936,7 +4062,8 @@ jobs:
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.admit.outputs.fix == 'on' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
-      needs.tick.outputs.fix == 'true' && needs.tick.outputs.fix_busy == 'false'
+      needs.tick.outputs.fix == 'true' && needs.tick.outputs.fix_busy == 'false' &&
+      needs.tick.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     environment: lanes
@@ -4156,6 +4283,7 @@ jobs:
         env:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ needs.tick.outputs.pr }}
+          SCOPE: ${{ needs.tick.outputs.scope }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
@@ -4165,6 +4293,16 @@ jobs:
           # variable points at a file in this job's private log dir, which the Private log step saves (XPY drops it).
           export GITHUB_STEP_SUMMARY="${LANES_LOG:?}/step-summary.md"
           # SUMMARYPIN-END
+          # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
+          # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
+          # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
+          # empty PR alone is never repo-wide.
+          case "${SCOPE-}" in
+            repo) [ -z "${PR-}" ] ;;
+            pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
+            *) false ;;
+          esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
           # A fresh dir holding only links to /usr/bin/git and /usr/bin/gh goes first here, then /usr/bin, so which() and every
@@ -4768,6 +4906,7 @@ jobs:
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.admit.outputs.chain == 'on' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
+      needs.tick.result == 'success' && needs.tick.outputs.scope == 'repo' &&
       needs.tick.outputs.pr == '' &&
       contains(fromJSON('["success","skipped"]'), needs.publish.result) &&
       contains(fromJSON('["success","skipped"]'), needs.act.result) &&
