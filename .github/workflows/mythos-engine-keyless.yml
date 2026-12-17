@@ -50,6 +50,11 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN POLICY_TOKEN
           echo "result=fail" >> "$GITHUB_OUTPUT"
           if [ "$REPO" != "Sky-High-Infinite-Techwork/Mythos-Writer" ]; then
             echo "reject: repository" >&2
@@ -82,6 +87,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN POLICY_TOKEN
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -93,20 +103,45 @@ jobs:
           POLICY_TOKEN: ${{ secrets.MYTHOS_ENGINE_READ_TOKEN }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN POLICY_TOKEN
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # ENVPOLICY-BEGIN (R6, Codex Shield S1: the same text in lanes admit and keyless tests). GitHub hands the lanes
           # secrets only to a job whose ref passes the lanes environment's deployment-branch policy. It must be exactly one
@@ -137,6 +172,11 @@ jobs:
           HAS_DATA: ${{ secrets.MYTHOS_DATA_TOKEN != '' }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN POLICY_TOKEN
           miss=""
           [ "$HAS_READ" = true ] || miss="$miss MYTHOS_ENGINE_READ_TOKEN"
           [ "$HAS_DATA" = true ] || miss="$miss MYTHOS_DATA_TOKEN"
@@ -159,6 +199,11 @@ jobs:
         working-directory: code
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN POLICY_TOKEN
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -180,6 +225,15 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN POLICY_TOKEN
+          case "${LANES_MODE-}" in
+            keyless) ;;
+            *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
+          esac
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -226,19 +280,39 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
