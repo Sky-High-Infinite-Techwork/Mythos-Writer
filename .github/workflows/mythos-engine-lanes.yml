@@ -40,6 +40,12 @@ name: mythos-engine-lanes
 # and act a gate and a publish that succeeded or were skipped; no launcher puts a secret value in argv (names only); the
 # in-flight check fails closed on a failed listing or a malformed run id; the preflight checks are plain ifs (python -O
 # drops asserts).
+# Shield BLOCK at 4cd4dae7 (FB-25, FB-29..FB-34): every run block starts with SHELLPIN (inherited nocasematch, extglob,
+# nocaseglob and allexport off; data_token and control_token unset; every credential unexported, so a date, sort, grep,
+# find or Python child never inherits one); CLEANTOOLS and XPY refuse a failed or partial enumeration (compgen or
+# /proc/$$/environ) in any context; the in-flight check classifies each raw job (active, completed, or refused: every
+# stage busy, red); persist re-applies only after a clean no-match of the landed check; publish needs admit's and the
+# tick's mode exactly pass and the tick ready, checked again in the job before any checkout or credential.
 # A dry run writes and posts nothing anywhere: no engine-state, no check run, and no private log push either (its
 # full output stays on the runner; R6, Codex Shield S3).
 # R6 (Codex Shield S1): the lanes secrets reach only main. The lanes environment's deployment-branch policy is one
@@ -129,6 +135,11 @@ jobs:
           DATA_TOKEN: ${{ secrets.MYTHOS_DATA_TOKEN }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # ADMIT-BEGIN
           # The only validator of mode and pr (the tick reads these outputs). enabled is written once, at the end:
           # every exit before that leaves it empty, so no later job starts.
@@ -161,13 +172,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -325,6 +343,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -350,6 +373,11 @@ jobs:
           IN_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -422,6 +450,11 @@ jobs:
         if: steps.mode.outputs.mode == 'pass' || steps.mode.outputs.mode == 'dry-run'
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -444,6 +477,11 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           shopt -s nullglob
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -474,6 +512,11 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -520,6 +563,11 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -555,6 +603,11 @@ jobs:
           ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -605,6 +658,11 @@ jobs:
           ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -679,6 +737,11 @@ jobs:
           ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -755,6 +818,11 @@ jobs:
           ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -810,6 +878,11 @@ jobs:
           INSTALLATION_ID: ${{ vars.MYTHOS_GATE_APP_INSTALLATION_ID }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -823,13 +896,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -860,16 +940,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -897,6 +984,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -910,13 +1002,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -947,16 +1046,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -1000,6 +1106,11 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -1013,13 +1124,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -1050,16 +1168,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -1114,6 +1239,11 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1190,6 +1320,11 @@ jobs:
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -1203,13 +1338,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -1229,7 +1371,16 @@ jobs:
             exit 1
           }
           gate=false; plan=false; fix=false
-          live='select(.status=="queued" or .status=="in_progress" or .status=="waiting" or .status=="pending" or .status=="requested")'
+          # Shield FB-33: each raw job is checked before it is classified. An active status (queued, in_progress, waiting,
+          # pending, requested) holds its stage and completed does not; a jobs list that is not a list, a job that is not an
+          # object, a name that is not a string, or a missing or unknown status fails the read (a jq error), which marks
+          # every stage busy and fails the tick.
+          jobs_jq='if (.jobs | type) != "array" then error("no jobs list") else .jobs[] |
+            if type != "object" or (.name | type) != "string" or (.status | type) != "string" then error("malformed job")
+            elif .status == "completed" then empty
+            elif .status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "pending"
+              or .status == "requested" then .name
+            else error("unknown job status") end end'
           # Every live run, by status (not the newest page of all runs: a long gate run must never fall off it).
           ids=""
           wf=mythos-engine-lanes.yml
@@ -1247,19 +1398,20 @@ jobs:
           # The id list and each classification are checked, never read as "nothing in flight": a failed listing or a grep
           # error marks every stage busy and fails the tick, like a failed read above.
           lrc=0
+          # Shield FB-29: sort and grep are the system ones (SHELLPIN already unexported GH_TOKEN: gh gets it by name)
           # shellcheck disable=SC2086  # $ids is a space-separated list of numeric run ids (each checked above)
-          idlist="$(printf '%s\n' $ids | sort -u)" || lrc=$?
+          idlist="$(printf '%s\n' $ids | /usr/bin/sort -u)" || lrc=$?
           [ "$lrc" -eq 0 ] || busy_fail "cannot list the live run ids (exit $lrc)"
           for id in $idlist; do
             case "$id" in *[!0-9]*) busy_fail "run id $id is not a number" ;; esac
-            if ! names="$(gh api --paginate "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq ".jobs[]|$live|.name" \
+            if ! names="$(gh api --paginate "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq "$jobs_jq" \
                   2>>"$LANES_LOG/busy.log")"; then
               echo "::error title=In-flight check::cannot read the jobs of run $id; nothing gated, planned or fixed this run"
               { echo "gate=true"; echo "plan=true"; echo "fix=true"; } >> "$GITHUB_OUTPUT"
               exit 1
             fi
             for stage in gate plan fix; do
-              grc=0; printf '%s\n' "$names" | grep -x "$stage" >/dev/null || grc=$?
+              grc=0; printf '%s\n' "$names" | /usr/bin/grep -x "$stage" >/dev/null || grc=$?
               case "$grc" in
                 0) printf -v "$stage" true ;;
                 1) ;;
@@ -1276,6 +1428,11 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1292,6 +1449,11 @@ jobs:
         if: always() && steps.mode.outputs.mode == 'pass' && steps.state.outcome == 'success' && steps.guard.outcome == 'success'
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1324,6 +1486,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1352,13 +1519,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -1461,8 +1635,14 @@ jobs:
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
-            if printf '%s\n' "$subjects" | grep -xF -- "$msg" >/dev/null; then
+            # Shield FB-34: the match's own exit is checked. Only a clean no-match (exit 1) goes on to re-apply; any other
+            # exit (a grep error, a failed pipe) stops here, red, before another apply or push: the push may have landed.
+            sc=0; printf '%s\n' "$subjects" | /usr/bin/grep -xF -- "$msg" >/dev/null || sc=$?
+            if [ "$sc" -eq 0 ]; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
+            elif [ "$sc" -ne 1 ]; then
+              echo "::error title=Persist::cannot check $STATE_BRANCH for this push (exit $sc); the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
+              exit 1
             fi
           done
           echo "::error title=Persist::push to $STATE_BRANCH failed 5 times; this job's state was not saved"
@@ -1478,6 +1658,11 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
@@ -1540,13 +1725,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -1760,6 +1952,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -1774,6 +1971,11 @@ jobs:
           ADMIT_MODE: ${{ needs.admit.outputs.mode }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Gate mode::lanes mode is missing or not an admitted mode; nothing runs"; exit 1 ;;
@@ -1785,6 +1987,11 @@ jobs:
       - name: Job clock (the pass's TERM deadline counts from here)
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           if ! t0="$(date +%s)" || [[ ! "$t0" =~ ^[0-9]+$ ]]; then
             echo "::error title=Job clock::cannot read the clock; nothing runs this job"; exit 1
           fi
@@ -1816,6 +2023,11 @@ jobs:
           LANES_MODE: ${{ needs.tick.outputs.mode }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1847,6 +2059,11 @@ jobs:
       - name: Notes root
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
       # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
@@ -1856,6 +2073,11 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           shopt -s nullglob
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -1890,6 +2112,11 @@ jobs:
       - name: Electron for the Probe (pinned, checksum-verified; no model, no secret)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1912,6 +2139,11 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -1983,6 +2215,11 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2043,6 +2280,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2090,13 +2332,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -2135,7 +2384,7 @@ jobs:
           # login checks all come out of it), at most 330 min of pass, and -k 120 kills 2 min later: always before
           # the job's 350-min cap, so the pass gets TERM and its own cleanup instead of GitHub cancelling the job.
           # Under 20 min left = no pass this run (nothing gated; the next tick retries).
-          if ! now="$(date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
+          if ! now="$(/usr/bin/date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
             echo "::error title=Job clock::cannot read the job clock; nothing ran this job"; exit 1
           fi
           left=$(( (JOB_T0 + 335 * 60 - now) / 60 ))
@@ -2157,6 +2406,11 @@ jobs:
           BASE: ${{ steps.pass.outputs.base }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2189,6 +2443,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2217,13 +2476,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -2326,8 +2592,14 @@ jobs:
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
-            if printf '%s\n' "$subjects" | grep -xF -- "$msg" >/dev/null; then
+            # Shield FB-34: the match's own exit is checked. Only a clean no-match (exit 1) goes on to re-apply; any other
+            # exit (a grep error, a failed pipe) stops here, red, before another apply or push: the push may have landed.
+            sc=0; printf '%s\n' "$subjects" | /usr/bin/grep -xF -- "$msg" >/dev/null || sc=$?
+            if [ "$sc" -eq 0 ]; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
+            elif [ "$sc" -ne 1 ]; then
+              echo "::error title=Persist::cannot check $STATE_BRANCH for this push (exit $sc); the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
+              exit 1
             fi
           done
           echo "::error title=Persist::push to $STATE_BRANCH failed 5 times; this job's state was not saved"
@@ -2343,6 +2615,11 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
@@ -2405,13 +2682,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -2632,6 +2916,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -2641,6 +2930,11 @@ jobs:
       - name: Job clock (the pass's TERM deadline counts from here)
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           if ! t0="$(date +%s)" || [[ ! "$t0" =~ ^[0-9]+$ ]]; then
             echo "::error title=Job clock::cannot read the clock; nothing runs this job"; exit 1
           fi
@@ -2668,6 +2962,11 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2694,6 +2993,11 @@ jobs:
       - name: Notes root
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
       # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
@@ -2703,6 +3007,11 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           shopt -s nullglob
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -2735,6 +3044,11 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2793,6 +3107,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -2806,13 +3125,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -2843,16 +3169,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -2895,7 +3228,7 @@ jobs:
           echo "base=$base" >> "$GITHUB_OUTPUT"
           # TERM 55 min after the job's first step (setup and login checks come out of it), KILL 2 min later: always
           # before the job's 60-min cap, so the pass gets TERM and its own child clean-up. Under 10 min left = no pass.
-          if ! now="$(date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
+          if ! now="$(/usr/bin/date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
             echo "::error title=Job clock::cannot read the job clock; nothing ran this job"; exit 1
           fi
           left=$(( (JOB_T0 + 55 * 60 - now) / 60 ))
@@ -2919,6 +3252,11 @@ jobs:
           BASE: ${{ steps.pass.outputs.base }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2954,6 +3292,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -2982,13 +3325,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3091,8 +3441,14 @@ jobs:
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
-            if printf '%s\n' "$subjects" | grep -xF -- "$msg" >/dev/null; then
+            # Shield FB-34: the match's own exit is checked. Only a clean no-match (exit 1) goes on to re-apply; any other
+            # exit (a grep error, a failed pipe) stops here, red, before another apply or push: the push may have landed.
+            sc=0; printf '%s\n' "$subjects" | /usr/bin/grep -xF -- "$msg" >/dev/null || sc=$?
+            if [ "$sc" -eq 0 ]; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
+            elif [ "$sc" -ne 1 ]; then
+              echo "::error title=Persist::cannot check $STATE_BRANCH for this push (exit $sc); the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
+              exit 1
             fi
           done
           echo "::error title=Persist::push to $STATE_BRANCH failed 5 times; this job's state was not saved"
@@ -3108,6 +3464,11 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
@@ -3170,13 +3531,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3367,12 +3735,15 @@ jobs:
   # (gate.outputs.pushed), so the check run never reads an engine-state that lacks them.
   # #1966 audit A7 (Shield FB-22): and only after a gate job that succeeded: a persist that pushed and then failed
   # (apply exit 3), or a gate that failed or was cancelled after its push, posts nothing with the Gate App key.
+  # Shield FB-25: and only in a live pass: admit's and the tick's mode both pass and the tick ready. GitHub's == ignores
+  # case, so Mode (publish) checks the same three exactly before any checkout or credential.
     needs: [admit, tick, gate]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.tick.outputs.pr == '' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true' &&
       needs.tick.result == 'success' && needs.tick.outputs.scope == 'repo' && needs.gate.result == 'success' &&
-      needs.admit.outputs.scope == 'repo' && needs.admit.outputs.pr == ''
+      needs.admit.outputs.scope == 'repo' && needs.admit.outputs.pr == '' &&
+      needs.admit.outputs.mode == 'pass' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: lanes
@@ -3385,11 +3756,38 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
           install -d -m 0700 "$RUNNER_TEMP/lanes-log"
           echo "LANES_LOG=$RUNNER_TEMP/lanes-log" >> "$GITHUB_ENV"
+
+      # Shield FB-25: the job `if:` needs admit's and the tick's mode pass and the tick ready, but GitHub's == ignores case.
+      # The exact check runs here, before any checkout or credential: a lost, changed, case-variant or non-live mode, or a
+      # tick that is not exactly ready, stops the job red and nothing is posted.
+      - name: Mode (publish)
+        env:
+          LANES_MODE: ${{ needs.tick.outputs.mode }}
+          ADMIT_MODE: ${{ needs.admit.outputs.mode }}
+          TICK_READY: ${{ needs.tick.outputs.ready }}
+        run: |
+          set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
+          if [ "${ADMIT_MODE-}" != pass ] || [ "${LANES_MODE-}" != pass ]; then
+            echo "::error title=Publish mode::publish runs only in an admitted live pass (admit and tick mode pass); nothing posted"; exit 1
+          fi
+          if [ "${TICK_READY-}" != true ]; then
+            echo "::error title=Publish mode::the tick is not ready; nothing posted"; exit 1
+          fi
 
       - name: Code (Engine at ENGINE_SHA, read-only token)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3413,6 +3811,11 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -3434,6 +3837,11 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           shopt -s nullglob
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -3463,6 +3871,11 @@ jobs:
           INSTALLATION_ID: ${{ vars.MYTHOS_GATE_APP_INSTALLATION_ID }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -3476,13 +3889,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3513,16 +3933,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3549,6 +3976,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -3562,13 +3994,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3599,16 +4038,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3651,6 +4097,11 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -3672,6 +4123,11 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
@@ -3734,13 +4190,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -3960,6 +4423,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -3988,6 +4456,11 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -4009,6 +4482,11 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           shopt -s nullglob
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -4045,6 +4523,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
           # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
           # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
@@ -4072,13 +4555,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4109,16 +4599,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4168,6 +4665,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SCOPEPIN-BEGIN (Shield FB-14: the same text in every step that runs an Engine script on the run's PR scope).
           # admit says the scope once: repo (no PR: a scheduled or chained run, or a dispatch with no pr) or pr (one valid
           # PR). The two must agree here, so a lost PR or a lost scope stops the step before any Engine script runs: an
@@ -4195,13 +4697,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4232,16 +4741,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4289,6 +4805,11 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
@@ -4351,13 +4872,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4578,6 +5106,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -4587,6 +5120,11 @@ jobs:
       - name: Job clock (the round's TERM deadline counts from here)
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           if ! t0="$(date +%s)" || [[ ! "$t0" =~ ^[0-9]+$ ]]; then
             echo "::error title=Job clock::cannot read the clock; nothing runs this job"; exit 1
           fi
@@ -4614,6 +5152,11 @@ jobs:
         id: marker
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -4641,6 +5184,11 @@ jobs:
       - name: Notes root
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
       - name: Write token present (no model here)
@@ -4660,6 +5208,11 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           shopt -s nullglob
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -4694,6 +5247,11 @@ jobs:
         working-directory: code/scripts
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -4737,6 +5295,11 @@ jobs:
         working-directory: code/scripts
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -4785,6 +5348,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -4832,13 +5400,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4874,7 +5449,7 @@ jobs:
           echo "base=$base" >> "$GITHUB_OUTPUT"
           # TERM 125 min after the job's first step (at most 120 min of round), -k 120 kills 2 min later: the push
           # step (15 min cap), WAKE and pack still fit inside the job's 150 min. Under 30 min left = no round.
-          if ! now="$(date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
+          if ! now="$(/usr/bin/date +%s)" || [[ ! "$now" =~ ^[0-9]+$ ]] || [[ ! "${JOB_T0:-}" =~ ^[0-9]+$ ]]; then
             echo "::error title=Job clock::cannot read the job clock; nothing ran this job"; exit 1
           fi
           left=$(( (JOB_T0 + 125 * 60 - now) / 60 ))
@@ -4900,6 +5475,11 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # R6 (Codex Critic C1): only a round that exited 0 is pushed. A failed or timed-out round can still leave a
           # round.json behind; that stage is never pushed live (Round result then fails the job). The if says the same.
           if [ "${ROUND_RC:-}" != 0 ]; then
@@ -4919,13 +5499,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -4956,16 +5543,23 @@ jobs:
               [ -z "${!v+x}" ] || keep+=("$v")
             done
             [ -z "$xtok" ] || keep+=("$xtok")
-            ( for v in $(compgen -e); do
+            # Shield FB-31: as in CLEANTOOLS, a failed list or an unreadable /proc/$$/environ refuses the call, and every
+            # inherited name not kept is unexported. Shield FB-32: SHELLPIN turned nocasematch off, so the keep test is exact.
+            ( vn="$(compgen -e)" || exit 1
+              vf="$(compgen -A function)" || exit 1
+              for v in $vn; do
                 case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
               done
-              for v in $(compgen -A function); do unset -f "$v"; done
-              for v in "${keep[@]}"; do export "${v?}"; done
-              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              for v in $vf; do unset -f "$v" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' v; do
-                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
-              done < "/proc/$$/environ"
+                v="${v%%=*}"
+                if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                  case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+                else xu+=(-u "$v"); fi
+              done < "/proc/$$/environ" || exit 1
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -5009,6 +5603,11 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -5027,6 +5626,11 @@ jobs:
           BASE: ${{ steps.round.outputs.base }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -5059,6 +5663,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
           # outside XPY). Writer is public, so the runner's job summary is public: anything an Engine script or a model CLI
           # appends to $GITHUB_STEP_SUMMARY would be published past the private-log redirect. Before any of them runs, the
@@ -5087,13 +5696,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -5196,8 +5812,14 @@ jobs:
               echo "::error title=Persist::cannot read landed-push subjects from $STATE_BRANCH; the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
               exit 1
             fi
-            if printf '%s\n' "$subjects" | grep -xF -- "$msg" >/dev/null; then
+            # Shield FB-34: the match's own exit is checked. Only a clean no-match (exit 1) goes on to re-apply; any other
+            # exit (a grep error, a failed pipe) stops here, red, before another apply or push: the push may have landed.
+            sc=0; printf '%s\n' "$subjects" | /usr/bin/grep -xF -- "$msg" >/dev/null || sc=$?
+            if [ "$sc" -eq 0 ]; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"; echo "persist: pushed (apply exit $rc)"; exit "$rc"
+            elif [ "$sc" -ne 1 ]; then
+              echo "::error title=Persist::cannot check $STATE_BRANCH for this push (exit $sc); the push may have landed: check $STATE_BRANCH for \"$msg\" before re-running"
+              exit 1
             fi
           done
           echo "::error title=Persist::push to $STATE_BRANCH failed 5 times; this job's state was not saved"
@@ -5213,6 +5835,11 @@ jobs:
           RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -uo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           case "${LANES_MODE-}" in
             pass|selftest|dry-run) ;;
             *) echo "::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed"; exit 1 ;;
@@ -5275,13 +5902,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }
@@ -5495,6 +6129,11 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           test "$REPO" = "Sky-High-Infinite-Techwork/Mythos-Writer"
           test "$REF" = "refs/heads/main"
           # Full script output goes here (never the public log); the job's Private log step saves it.
@@ -5507,6 +6146,11 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited
+          # bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no
+          # credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.
+          shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token
+          export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
           # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
@@ -5520,13 +6164,20 @@ jobs:
           xenv() {
             local xkeep="$1" xv
             shift
-            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
-              for xv in $(compgen -A function); do unset -f "$xv"; done
-              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+            # Shield FB-31: each list is read on its own line and checked (errexit is off inside if, ! and ||): a failed
+            # variable or function list, or an unreadable /proc/$$/environ, refuses the call before anything runs. Every
+            # inherited name in /proc/$$/environ is unexported too, so a short variable list still leaves none behind.
+            ( xn="$(compgen -e)" || exit 1
+              xf="$(compgen -A function)" || exit 1
+              for xv in $xn; do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $xf; do unset -f "$xv" || exit 1; done
               xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
               while IFS= read -r -d '' xv; do
-                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
-              done < "/proc/$$/environ"
+                xv="${xv%%=*}"
+                if [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1
+                else xu+=(-u "$xv"); fi
+              done < "/proc/$$/environ" || exit 1
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
               exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
                 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
           }

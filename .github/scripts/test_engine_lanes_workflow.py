@@ -730,11 +730,16 @@ elif "/actions/workflows/" in url:
     wf = url.split("/actions/workflows/")[1].split("/")[0]
     if not os.path.isfile(os.path.join(os.environ["FAKE_WF_DIR"], wf)):
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
-    if "status=in_progress" in url:
+    st = url.split("status=")[1].split("&")[0] if "status=" in url else ""
+    if f"FAKE_GH_RUNS_{st}" in os.environ:  # a run listed under this one status only
+        out(f"FAKE_GH_RUNS_{st}")
+    elif "status=in_progress" in url:
         out("FAKE_GH_RUNS")
     else:
         out("FAKE_GH_NONE")
 elif "/jobs" in url:
+    if "FAKE_GH_JOBS_JSON" in os.environ:  # Shield FB-33: the step's own --jq on a raw jobs page, as gh --jq would
+        jq_on(os.environ["FAKE_GH_JOBS_JSON"])
     out("FAKE_GH_JOBS")
 elif url.count("/") == 2 and url.startswith("repos/"):  # repos/<owner>/<repo>
     if int(os.environ.get("FAKE_GH_REPO_RC", "0")):
@@ -950,12 +955,18 @@ class Box:
         return e
 
     SYS_TOOL = re.compile(r"/usr/bin/(git|gh)\b")
+    PROC_ENVIRON = None  # Shield FB-31: a path standing in for the launchers' /proc/$$/environ (unreadable on demand)
+    PROC_ENVIRON_LEAD = ""
 
     def bash(self, script, extra=None, cwd=None, flags=("-e",)):
         self.assert_no_expr(script)
         path = os.path.join(self.root, "step.sh")
+        text = self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), script)
+        if self.PROC_ENVIRON is not None:  # PROC_ENVIRON_LEAD: only the reads right after this text (one launcher)
+            lead = self.PROC_ENVIRON_LEAD
+            text = text.replace(lead + '"/proc/$$/environ"', lead + '"%s"' % self.PROC_ENVIRON)
         with open(path, "w") as f:
-            f.write(self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), script))
+            f.write(text)
         env = self.env(extra or {})
         with open(self.fake_env, "w") as f:
             fix = {k: v for k, v in env.items() if k.startswith("FAKE_")}
@@ -3665,7 +3676,7 @@ class R5KeepOut(unittest.TestCase):
         """The keep-out shell around the left= line, taken from the step as written in lanes.yml."""
         run = step(LANES_DOC, job, key)["run"]
         formula = f"left=$(( (JOB_T0 + {n} * 60 - now) / 60 ))"
-        start = run.index('if ! now="$(date +%s)"')
+        start = run.index('if ! now="$(/usr/bin/date +%s)"')  # Shield FB-29: the system date, never a PATH look-alike
         i = run.index(f'if [ "$left" -lt {thresh} ]; then', start)
         end = run.index("\nfi\n", i) + len("\nfi\n")
         block = run[start:end]
@@ -3685,7 +3696,7 @@ class R5KeepOut(unittest.TestCase):
             script = os.path.join(d, "keepout.sh")
             with open(script, "w") as f:
                 f.write("set -euo pipefail\n")
-                f.write(block)
+                f.write(block.replace("/usr/bin/date ", date + " "))  # the fake clock stands at the fixed path
                 f.write('echo "F20_DECISION=start"\necho "F20_LEFT=$left"\n')
             env = dict(os.environ)
             env.update({"PATH": d + os.pathsep + env.get("PATH", "/usr/bin:/bin"),
@@ -4524,10 +4535,11 @@ class R6DryRun(PersistFixture):
         # The same lines as #1967's new private-log copies (MODE_GUARD); keyless admits only its own fixed mode.
         for job in LOG_JOBS:
             run = step(LANES_DOC, job, "privlog")["run"]
-            self.assertTrue(run.startswith("set -uo pipefail\n" + MODE_GUARD + "# PRIVLOG-BEGIN"), job)
+            # Shield FB-32: SHELLPIN (nocasematch off) comes first, so the guard's case and its dry-run test agree
+            self.assertTrue(run.startswith("set -uo pipefail\n" + SHELLPIN_LANES + MODE_GUARD + "# PRIVLOG-BEGIN"), job)
         run = step(KEYLESS_DOC, "tests", "privlog")["run"]
-        self.assertTrue(run.startswith("set -uo pipefail\n" + MODE_GUARD.replace("pass|selftest|dry-run)", "keyless)")
-                                       + "# PRIVLOG-BEGIN"))
+        self.assertTrue(run.startswith("set -uo pipefail\n" + SHELLPIN_KEYLESS
+                                       + MODE_GUARD.replace("pass|selftest|dry-run)", "keyless)") + "# PRIVLOG-BEGIN"))
 
     def test_each_lanes_copy_takes_admits_mode(self):
         for job in LOG_JOBS:
@@ -5541,8 +5553,8 @@ class R8SummaryStatic(unittest.TestCase):
                         continue
                     n += 1
                     self.assertIn("# SUMMARYPIN-BEGIN", run)
-                    # right after the step's `set` line: nothing runs before it
-                    self.assertRegex(run, r"\Aset -[euo]+ pipefail\n# SUMMARYPIN-BEGIN")
+                    # right after the step's `set` line and SHELLPIN (Shield FB-32: builtins only): nothing runs before it
+                    self.assertRegex(run, r"\Aset -[euo]+ pipefail\n" + re.escape(shellpin_of(doc)) + "# SUMMARYPIN-BEGIN")
                     self.assertLess(run.index("# SUMMARYPIN-END"), run.index(lines[0].strip()[:40]))
                     # nothing else in the step names the variable (no re-export to the runner's file)
                     self.assertNotIn("GITHUB_STEP_SUMMARY", without_blocks(run, ("SUMMARYPIN",)))
@@ -6300,7 +6312,8 @@ class AptSetupGuards(FailClosedFixture):
         self.assertIn('case "${IN_MODE-}" in\n' + allow + "\n", run)
         self.assertLess(run.index('case "${IN_MODE-}" in'), run.index('mode="$IN_MODE"'))
         gate = step(LANES_DOC, "gate", "Mode (gate)")["run"]
-        self.assertTrue(gate.startswith("set -euo pipefail\n" + "".join(MODE_GUARD.splitlines(True)[:2])), gate)
+        self.assertTrue(gate.startswith("set -euo pipefail\n" + SHELLPIN_LANES + "".join(MODE_GUARD.splitlines(True)[:2])),
+                        gate)
         # tick mode + gate mode + each private log
         self.assertEqual(LANES_TEXT.count(allow.strip() + "\n"), 2 + len(LOG_JOBS))
 
@@ -6508,11 +6521,11 @@ class PrScopeHandOff(FailClosedFixture):
                         if field == "env PR":
                             ctx = sctx if job == "tick" else nctx
                             self.assertEqual(ctx.get(ref_of(step(LANES_DOC, job, key)["env"]["PR"])), pr, (job, key))
-                    # the unscoped stages run only without a PR (plan and chain also need pass mode)
+                    # the unscoped stages run only without a PR, and only in pass mode (Shield FB-25: publish too)
                     for job in ("plan", "publish", "chain"):
                         expr = re.sub(r"""contains\(fromJSON\('\["success","skipped"\]'\), ([\w.]+)\)""",
                                       r"(\1 == 'success' || \1 == 'skipped')", str(LANES_DOC["jobs"][job]["if"]))
-                        self.assertEqual(job_runs(expr, nctx), pr == "" and (job == "publish" or mode == "pass"), job)
+                        self.assertEqual(job_runs(expr, nctx), pr == "" and mode == "pass", job)
                     self.assertEqual(step_runs(step(LANES_DOC, "tick", "plan"), sctx),
                                      pr == "" and mode in ("pass", "dry-run"))
                     self.assertEqual(step_runs(step(LANES_DOC, "tick", "Publish mythos/final-gate"), sctx),
@@ -7458,6 +7471,10 @@ class AuditChain(FailClosedFixture):
             f.write(body)
         os.chmod(p, 0o755)
         self.addCleanup(lambda: os.path.exists(p) and os.remove(p))
+        # Shield FB-29: the in-flight check runs /usr/bin/sort and /usr/bin/grep (not a PATH lookup); the box maps that
+        # fixed path to the same stand-in, as it maps /usr/bin/git and /usr/bin/gh
+        shutil.copy(p, os.path.join(self.box.sys, tool))
+        self.box.SYS_TOOL = re.compile(r"/usr/bin/(git|gh|%s)\b" % tool)
         return p
 
     def assert_busy_red(self, r, out, msg):
@@ -7573,6 +7590,690 @@ class AuditPublishAfterGate(PersistFixture):
         r, out = self.pack_and_persist("gate")
         self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), (r.stdout, r.stderr))
         self.assertTrue(self.publish_opens(r, out))
+
+
+# ================================================================ Shield BLOCK at 4cd4dae7 (FB-25, FB-29..FB-34)
+SHELLPIN_HEAD = ("# SHELLPIN (Shield FB-29/FB-30/FB-32: the same lines at the top of every run block in this file). No inherited\n"
+                 "# bash option bends a match or exports an assignment, no inherited exported name holds a secret copy, and no\n"
+                 "# credential this file hands a step stays exported: each reaches only its own xenv or xpy call, by name.\n"
+                 "shopt -u nocasematch nocaseglob extglob; set +a; unset data_token control_token\n")
+SHELLPIN_LANES = SHELLPIN_HEAD + "export -n DATA_TOKEN CONTROL GH_TOKEN MYTHOS_WRITE_TOKEN MYTHOS_GATE_APP_PRIVATE_KEY\n"
+SHELLPIN_KEYLESS = SHELLPIN_HEAD + "export -n DATA_TOKEN POLICY_TOKEN\n"
+FB_SENT = "FBSENT"  # in every secret the rows below hand a step: a child env, argv or public stream holding it is a leak
+NOCASE = {"BASHOPTS": "nocasematch"}  # bash turns on each option this lists before it reads the step (an inherited env)
+
+
+def shellpin_of(doc):
+    return SHELLPIN_KEYLESS if doc is KEYLESS_DOC else SHELLPIN_LANES
+
+
+def map_tool_spies(box, tools, log, fail_flag=None):
+    """Shield FB-29 / FB-34: each /usr/bin/<tool> a step names becomes a recorder (the box maps the fixed path, as it does
+    for git and gh; the step text is unchanged) that logs its argv and whole env, then runs the real tool. With
+    fail_flag, a `grep -xF` call exits 2 while that file exists (the landed check's classifier failing)."""
+    for tool in tools:
+        p = os.path.join(box.sys, tool)
+        with open(p, "w") as f:
+            f.write(f'#!/bin/sh\n{{ echo "== {tool} $*"; /usr/bin/env; echo "== end"; }} >> {log}\n')
+            if fail_flag:
+                f.write(f'if [ -e {fail_flag} ]; then for a in "$@"; do [ "$a" = -xF ] && exit 2; done; fi\n')
+            f.write(f'exec /usr/bin/{tool} "$@"\n')
+        os.chmod(p, 0o755)
+    box.SYS_TOOL = re.compile(r"/usr/bin/(git|gh|" + "|".join(tools) + r")\b")
+
+
+def plant_tools(root, tools, log):
+    """A dir of PATH look-alikes: each logs that it ran (argv and whole env), then runs the real tool."""
+    d = os.path.join(root, "planted-bin")
+    os.makedirs(d, exist_ok=True)
+    for tool in tools:
+        p = os.path.join(d, tool)
+        with open(p, "w") as f:
+            f.write(f'#!/bin/sh\n{{ echo "== planted {tool} $*"; /usr/bin/env; echo "== end"; }} >> {log}\n'
+                    f'exec /usr/bin/{tool} "$@"\n')
+        os.chmod(p, 0o755)
+    return d
+
+
+def read_and_clear(path):
+    if not os.path.exists(path):
+        return ""
+    with open(path, errors="replace") as f:
+        text = f.read()
+    os.remove(path)
+    return text
+
+
+def compgen_failing(where, opt, partial_ok=False):
+    """Shield FB-31: an inherited exported function named compgen (bash runs it instead of the builtin). Inside `where`
+    (xenv or xpy_run) a `compgen <opt>` call lists only PATH and fails, or (partial_ok) reports success."""
+    body = ('() { if [ "${FUNCNAME[1]-}" = %s ] && [ "$1" = %s ]; then echo PATH; return %d; fi; builtin compgen "$@"; }'
+            % (where, opt, 0 if partial_ok else 1))
+    return {"BASH_FUNC_compgen%%": body}
+
+
+def busy_step(box, fake):
+    env = {"REPO": WRITER, "RUN_ID": "100", "GH_TOKEN": "x", "MODE": "pass"}
+    env.update(fake)
+    open(box.out, "w").close()
+    return box.run_step(step(LANES_DOC, "tick", "busy"), env), box.outputs()
+
+
+def job_step_text(job, name):
+    """(start, end) of one job's step whose name starts with name, in the lanes text (for offset-free pins)."""
+    j = LANES_TEXT.index(f"\n  {job}:\n")
+    s0 = LANES_TEXT.index("      - name: " + name, j)
+    s1 = LANES_TEXT.find("\n      - name: ", s0 + 1)
+    return LANES_TEXT[s0:(len(LANES_TEXT) if s1 < 0 else s1)]
+
+
+class ShieldShellPin(unittest.TestCase):
+    """Shield FB-29 / FB-30 / FB-32 (static, beside the behaviour rows below): every run block starts with its file's
+    one SHELLPIN text, and SHELLPIN unexports every credential any step of that file holds."""
+
+    BUILTINS_ONLY = ("Write token present (no model here)",)  # holds MYTHOS_WRITE_TOKEN for one [ -n ] test, no child
+
+    def test_every_run_block_starts_with_its_files_shellpin(self):
+        n = 0
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            for job, _, st in all_steps(doc):
+                run = str(st.get("run") or "")
+                if not run.startswith("set -"):
+                    continue
+                n += 1
+                first, rest = run.split("\n", 1)
+                self.assertRegex(first, r"\Aset -[euo]+ pipefail\Z", (job, st.get("name")))
+                self.assertTrue(rest.startswith(shellpin_of(doc)), (job, st.get("name")))
+                self.assertEqual(run.count("# SHELLPIN"), 1, (job, st.get("name")))
+        self.assertEqual(n, 72 + 6)
+
+    def test_shellpin_unexports_every_credential_a_step_holds(self):
+        for doc in (LANES_DOC, KEYLESS_DOC):
+            names = set(shellpin_of(doc).splitlines()[-1].split()[2:])
+            for job, _, st in all_steps(doc):
+                held = {k for k, v in (st.get("env") or {}).items()
+                        if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)}
+                if not held or not st.get("run"):
+                    continue
+                with self.subTest(job=job, step=st.get("name")):
+                    if st.get("name") in self.BUILTINS_ONLY:
+                        self.assertFalse(re.search(r"\$\(|\|", st["run"]), st["run"])
+                        continue
+                    self.assertTrue(st["run"].startswith("set -"), st.get("name"))
+                    self.assertLessEqual(held, names, (job, st.get("name"), sorted(held - names)))
+
+
+class ShieldFB29AuxTools(FailClosedFixture):
+    """Shield FB-29: no auxiliary process a credential step starts (the pass clocks' date, the in-flight check's sort and
+    grep) inherits a credential, and each is the system tool, never a look-alike first on PATH. The real steps run with a
+    distinct sentinel per secret; /usr/bin/date, sort and grep record their whole env, and a planted PATH copy of each
+    records that it ran (W_plan_clock_token, W_busy_sort_token, W_busy_grep_token)."""
+
+    CLOCKS = (("gate", "pass", "nogrok_final_gate.py"), ("plan", "pass", "nogrok_engine_plan.py"),
+              ("fix", "round", "nogrok_autofix.py"))
+
+    def setUp(self):
+        super().setUp()
+        self.spylog = os.path.join(self.box.root, "spy-log")
+        self.planted_log = os.path.join(self.box.root, "planted-log")
+
+    def test_fb29_the_pass_clocks_run_the_system_date_and_it_holds_no_credential(self):
+        map_tool_spies(self.box, ("date", "mktemp", "ln"), self.spylog)  # mktemp: CLEANTOOLS' clean HOME, ln: xpy_model
+        planted = plant_tools(self.box.root, ("date",), self.planted_log)
+        for job, key, script in self.CLOCKS:
+            with self.subTest(job=job):
+                self.script(script)
+                env = {"PATH": os.pathsep.join((planted, self.box.env({})["PATH"]))}
+                for name in step(LANES_DOC, job, key).get("env") or {}:
+                    if name in ("CONTROL", "MYTHOS_WRITE_TOKEN"):
+                        env[name] = f"{name.lower()}-{FB_SENT}"
+                # Shield FB-30: inherited exported copy holders never carry the control token past HOSTCHECK either
+                env.update({"control_token": "inherited", "data_token": "inherited"})
+                r = self.run_named(job, key, env)
+                self.assertEqual(r.returncode, 0, (job, r.stdout, r.stderr))
+                got = read_and_clear(self.spylog)
+                self.assertIn("== date +%s\n", got, job)  # not vacuous: the clock ran, through the recorder
+                self.assertIn("== mktemp -d ", got, job)  # and so did CLEANTOOLS' clean-HOME mktemp, before any token use
+                self.assertNotIn(FB_SENT, got, job)
+                self.assertEqual(read_and_clear(self.planted_log), "", job)
+                self.assertNotIn(FB_SENT, r.stdout + r.stderr)
+                self.assertTrue([a for a in self.argvs() if a[0] == script], job)  # and the pass itself ran
+
+    def test_fb29_the_in_flight_check_sorts_and_classifies_with_system_tools_that_hold_no_token(self):
+        map_tool_spies(self.box, ("sort", "grep", "mktemp"), self.spylog)
+        planted = plant_tools(self.box.root, ("sort", "grep"), self.planted_log)
+        open(self.box.rec_on, "w").close()
+        jobs = {"total_count": 2, "jobs": [{"name": "tick", "status": "completed"}, {"name": "gate", "status": "in_progress"}]}
+        r, out = busy_step(self.box, {"PATH": os.pathsep.join((planted, self.box.env({})["PATH"])),
+                                      "GH_TOKEN": f"gh-{FB_SENT}", "FAKE_GH_RUNS": "78\n77\n",
+                                      "FAKE_GH_JOBS_JSON": json.dumps(jobs)})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual((out["gate"], out["plan"], out["fix"]), ("true", "false", "false"))
+        got = read_and_clear(self.spylog)
+        self.assertIn("== sort -u\n", got)
+        self.assertIn("== mktemp -d ", got)
+        for stage in ("gate", "plan", "fix"):
+            self.assertIn(f"== grep -x {stage}\n", got)
+        self.assertNotIn(FB_SENT, got)
+        self.assertEqual(read_and_clear(self.planted_log), "")
+        calls = self.box.tool_calls()
+        self.assertTrue(calls)
+        for tool, argv, env in calls:  # the token reached only its own authorized gh calls, under its own name
+            self.assertEqual(tool, "gh", argv)
+            self.assertEqual(sorted(k for k, v in env.items() if FB_SENT in v), ["GH_TOKEN"], argv)
+        self.assertNotIn(FB_SENT, r.stdout + r.stderr)
+
+
+class ShieldFB30CopyHolders(PersistFixture):
+    """Shield FB-30: bash keeps the export flag of an inherited exported name it assigns. data_token and control_token
+    (each step's copies of DATA_TOKEN and CONTROL) arrive exported from an earlier step, or an inherited allexport exports
+    every assignment; SHELLPIN unsets both names and turns allexport off first. Every persist and private-log copy
+    (keyless's too) runs with a sentinel per secret: no Python, find, grep, sort or date child sees one, and git and gh
+    get each only under its own name (W_data_token_export_collision, W_control_token_export_collision)."""
+
+    INHERITED = {"data_token": "inherited", "control_token": "inherited"}
+    ALLEXPORT = {"SHELLOPTS": "allexport"}
+
+    def setUp(self):
+        super().setUp()
+        self.site = os.path.join(self.box.root, "site")
+        os.makedirs(self.site)
+        with open(os.path.join(self.site, "sitecustomize.py"), "w") as f:
+            f.write(SITECUSTOMIZE)
+        self.envlog = os.path.join(self.box.root, "env-log")
+        self.planted_log = os.path.join(self.box.root, "planted-log")
+
+    def py_seen(self):
+        rows = [l.split() for l in read_and_clear(self.envlog).splitlines()]
+        return [r for r in rows if r[0] != "gh"]  # the gh stub gets its token on purpose
+
+    def assert_own_names_only(self, label, want):
+        carried = set()
+        for tool, argv, env in self.box.tool_calls():
+            names = {k for k, v in env.items() if FB_SENT in v}
+            self.assertLessEqual(names, {"GH_TOKEN" if tool == "gh" else "DATA_TOKEN"}, (label, tool, argv, names))
+            carried |= names
+        self.assertEqual(carried, want, label)  # not vacuous: each token reached its own call
+
+    def test_fb30_no_persist_child_sees_a_secret_through_an_inherited_name_or_allexport(self):
+        for extra in (self.INHERITED, self.ALLEXPORT):
+            for job in STATE_JOBS:
+                with self.subTest(job=job, extra=sorted(extra)):
+                    self.box.git("fetch", "-q", "origin", cwd=self.state)
+                    self.box.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                    self.write(job, name=f"fb30-{sorted(extra)[0]}.json")
+                    open(self.box.rec_on, "w").close()
+                    env = {"PYTHONPATH": self.site, "FAKE_ENV_LOG": self.envlog,
+                           "DATA_TOKEN": f"data-SENTINEL-{FB_SENT}", "CONTROL": f"ctl-SENTINEL-{FB_SENT}"}
+                    env.update(extra)
+                    r, out = self.pack_and_persist(job, env)
+                    self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), (r.stdout, r.stderr))
+                    rows = self.py_seen()
+                    self.assertTrue({"engine_state.py"} <= {x[0] for x in rows}, rows)  # apply and list ran
+                    self.assertEqual([x for x in rows if x[1] != "clean"], [], rows)
+                    self.assert_own_names_only(job, {"GH_TOKEN", "DATA_TOKEN"})
+                    self.assertNotIn(FB_SENT, r.stdout + r.stderr)
+
+    def test_fb30_no_private_log_child_sees_the_data_token_through_an_inherited_name_or_allexport(self):
+        planted = plant_tools(self.box.root, ("find", "grep", "sort", "date"), self.planted_log)
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("::error title=Engine problem::x\n")
+        for extra in (self.INHERITED, self.ALLEXPORT):
+            for i, (job, doc) in enumerate(R5IsolatedGit.privlog_steps(self)):
+                with self.subTest(job=job, extra=sorted(extra)):
+                    open(self.box.rec_on, "w").close()
+                    env = {"PATH": os.pathsep.join((planted, self.box.env({})["PATH"])), "PYTHONPATH": self.site,
+                           "FAKE_ENV_LOG": self.envlog, "DATA_TOKEN": f"data-SENTINEL-{FB_SENT}"}
+                    env.update(extra)
+                    r = R5IsolatedGit.privlog(self, job, doc, f"fb30-{i}-{sorted(extra)[0]}", **env)
+                    self.assertEqual(r.returncode, 0, (job, r.stdout, r.stderr))
+                    self.assertIn("private log: saved", r.stdout)
+                    rows = self.py_seen()
+                    self.assertTrue(rows, "the copy ran under Python")
+                    self.assertEqual([x for x in rows if x[1] != "clean"], [], rows)
+                    seen = read_and_clear(self.planted_log)
+                    for tool in ("find", "grep", "sort", "date"):  # not vacuous: each ran outside CLEANTOOLS
+                        self.assertIn(f"== planted {tool} ", seen, tool)
+                    self.assertNotIn(FB_SENT, seen)
+                    self.assert_own_names_only(job, {"GH_TOKEN", "DATA_TOKEN"})
+                    self.assertNotIn(FB_SENT, r.stdout + r.stderr)
+
+
+class ShieldFB31CleanTools(PersistFixture):
+    """Shield FB-31: CLEANTOOLS reads compgen -e, compgen -A function and /proc/$$/environ each on its own line and checks
+    it in any context. Every CLEANTOOLS copy (R6CleanTools.runs: 23 runs) with bash's compgen replaced inside xenv by an
+    inherited function that fails (W_compgen_env_failure, W_compgen_function_failure), or with /proc/$$/environ unreadable
+    (W_proc_environ_failure): the step is red, no git or gh ran, and no sentinel is public. A short list that reports
+    success still leaves no inherited name in the child (each inherited name is unexported from /proc/$$/environ too)."""
+
+    SENT = {"GH_TOKEN": f"gh-{FB_SENT}", "DATA_TOKEN": f"data-{FB_SENT}", "CONTROL": f"ctl-{FB_SENT}",
+            "POLICY_TOKEN": f"pol-{FB_SENT}"}
+
+    def refused_everywhere(self, extra):
+        self.extra = dict(self.SENT, **extra)
+        open(self.box.rec_on, "w").close()
+        n = 0
+        for label, run in R6CleanTools.runs(self):
+            with self.subTest(step=label):
+                n += 1
+                r = run()
+                self.assertNotEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                self.assertEqual(self.box.tool_calls(), [], label)  # no git or gh ran, with or without a token
+                self.assertNotIn(FB_SENT, r.stdout + r.stderr, label)
+                self.assertNotIn(FB_SENT, self.box.logs_text(), label)
+        self.assertEqual(n, 23)
+
+    def test_fb31_a_failed_variable_list_refuses_every_cleantools_copy(self):
+        self.refused_everywhere(compgen_failing("xenv", "-e"))
+
+    def test_fb31_a_failed_function_list_refuses_every_cleantools_copy(self):
+        self.refused_everywhere(compgen_failing("xenv", "-A"))
+
+    def test_fb31_an_unreadable_inherited_env_refuses_every_cleantools_copy(self):
+        self.box.PROC_ENVIRON = os.path.join(self.box.root, "no-proc", "environ")
+        self.refused_everywhere({})
+
+    def test_fb31_a_short_variable_list_still_leaves_no_inherited_name_in_a_git_or_gh_child(self):
+        self.extra = dict(self.SENT, FB31_INHERITED=f"inh-{FB_SENT}", **compgen_failing("xenv", "-e", partial_ok=True))
+        open(self.box.rec_on, "w").close()
+        n = 0
+        for label, run in R6CleanTools.runs(self):
+            with self.subTest(step=label):
+                n += 1
+                r = run()
+                self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                calls = self.box.tool_calls()
+                self.assertTrue(calls, label)
+                for tool, argv, env in calls:
+                    self.assertNotIn("FB31_INHERITED", env, (label, tool, argv))
+                    names = {k for k, v in env.items() if FB_SENT in v}
+                    self.assertLessEqual(names, {"GH_TOKEN" if tool == "gh" else "DATA_TOKEN"}, (label, tool, names))
+        self.assertEqual(n, 23)
+
+
+class ShieldFB31Xpy(FailClosedFixture):
+    """Shield FB-31, XPY: every XPY site with compgen failing inside xpy_run (variables or functions), or /proc/$$/environ
+    unreadable: no Engine script ran, the step is not green and no sentinel is public. A short list that reports success
+    still leaves no inherited name in the Engine child."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.box.tmp, "fix-stage"))
+        open(os.path.join(self.box.tmp, "fix-stage", "round.json"), "w").close()
+        self.child_log = os.path.join(self.box.root, "child-log")
+
+    def run_site(self, job, key, script, tok, extra):
+        self.script(script, R7_CHILD)
+        env = {"FAKE_CHILD_LOG": self.child_log}
+        for name in step(LANES_DOC, job, key).get("env") or {}:
+            if name in ("CONTROL", "DATA_TOKEN"):
+                env[name] = f"{name.lower()}-SENTINEL-{FB_SENT}"
+        if tok:
+            env[tok] = f"{tok.lower()}-SENTINEL-{FB_SENT}"
+        env.update(extra)
+        return self.run_named(job, key, env)
+
+    def children(self):
+        return [json.loads(l) for l in read_and_clear(self.child_log).splitlines()]
+
+    def assert_refused(self, label, r):
+        self.assertEqual(self.children(), [], label)  # no Engine script ran
+        self.assertTrue(r.returncode != 0 or self.box.outputs().get("rc") not in (None, "0"), (label, r.stdout, r.stderr))
+        self.assertNotIn(FB_SENT, r.stdout + r.stderr, label)
+
+    def test_fb31_a_failed_list_in_xpy_refuses_every_site(self):
+        for opt in ("-e", "-A"):
+            for job, key, script, tok in XPY_SITES:
+                with self.subTest(opt=opt, job=job, key=key):
+                    r = self.run_site(job, key, script, tok, compgen_failing("xpy_run", opt))
+                    self.assert_refused((opt, job, key), r)
+
+    def test_fb31_an_unreadable_inherited_env_refuses_every_xpy_site(self):
+        # only XPY's read is unreadable (CLEANTOOLS' still works, so HOSTCHECK passes): XPY's own check must refuse, in
+        # the sites that call xpy inside || (errexit off there) as well as the Gate App key steps
+        self.box.PROC_ENVIRON = os.path.join(self.box.root, "no-proc", "environ")
+        self.box.PROC_ENVIRON_LEAD = '"$v"); fi\n    done < '
+        for job, key, script, tok in XPY_SITES:
+            with self.subTest(job=job, key=key):
+                r = self.run_site(job, key, script, tok, {})
+                self.assert_refused((job, key), r)
+                if key == "Gate App key":
+                    self.assertNotEqual(r.returncode, 0)
+
+    def test_fb31_a_short_list_still_leaves_no_inherited_name_in_an_engine_child(self):
+        for job, key, script, tok in XPY_SITES:
+            with self.subTest(job=job, key=key):
+                r = self.run_site(job, key, script, tok, dict(FB31_INHERITED="inh-SENTINEL-31",
+                                                              **compgen_failing("xpy_run", "-e", partial_ok=True)))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                rows = self.children()
+                self.assertEqual([x["script"] for x in rows], [script], (job, key))
+                self.assertNotIn("FB31_INHERITED", rows[0]["env"])
+                self.assertEqual(rows[0]["sentinels"], [tok] if tok else [])
+
+
+class ShieldFB32Guards(FailClosedFixture):
+    """Shield FB-32: an inherited nocasematch (BASHOPTS) never bends a security match. The real admit, tick mode, gate
+    mode, every SCOPEPIN step and every XPY site run with nocasematch on and mixed-case modes, scopes and names: each
+    refuses as it does with exact text, and XPY keeps no case variant of a kept name (W_xpy_nocasematch)."""
+
+    def admit_nocase(self, mode):
+        st = step(LANES_DOC, "admit", "gate")
+        ctx = dispatch_ctx(mode, "")
+        env = {k: ctx.get(ref_of(v), "") if ref_of(v) else str(v) for k, v in st["env"].items()}
+        env.update({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]]), "FAKE_GH_VARS_RC": "0"}, **NOCASE)
+        open(self.box.out, "w").close()
+        return self.box.run_step(st, env), self.box.outputs()
+
+    def test_fb32_admit_admits_only_an_exact_mode(self):
+        for mode in ("PASS", "Pass", "DRY-RUN", "Dry-Run", "SELFTEST"):
+            with self.subTest(mode=mode):
+                r, out = self.admit_nocase(mode)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("reject: mode", r.stderr)
+                self.assertNotIn("enabled", out)
+        for mode in ("pass", "dry-run", "selftest"):  # control: nocasematch on, the exact modes still admit
+            with self.subTest(mode=mode):
+                r, out = self.admit_nocase(mode)
+                self.assertEqual((r.returncode, out.get("mode"), out.get("enabled")), (0, mode, "true"), (r.stdout, r.stderr))
+
+    def test_fb32_the_tick_mode_step_takes_only_exact_modes_and_scopes(self):
+        self.script("engine_host.py", 'print("actions")\n')
+        for vals in ({"IN_MODE": "PASS", "IN_PR": "", "IN_SCOPE": "repo"},
+                     {"IN_MODE": "Dry-Run", "IN_PR": "", "IN_SCOPE": "repo"},
+                     {"IN_MODE": "pass", "IN_PR": "", "IN_SCOPE": "REPO"},
+                     {"IN_MODE": "pass", "IN_PR": "1958", "IN_SCOPE": "PR"}):
+            with self.subTest(vals=vals):
+                r = self.run_named("tick", "mode", dict(vals, **NOCASE))
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs(), {})
+        for vals in ({"IN_MODE": "pass", "IN_PR": "", "IN_SCOPE": "repo"},
+                     {"IN_MODE": "dry-run", "IN_PR": "1958", "IN_SCOPE": "pr"}):
+            with self.subTest(vals=vals):
+                r = self.run_named("tick", "mode", dict(vals, **NOCASE))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs().get("mode"), vals["IN_MODE"])
+
+    def test_fb32_the_gate_mode_step_takes_only_an_exact_mode(self):
+        for lm, am in (("PASS", "PASS"), ("Dry-Run", "Dry-Run"), ("SELFTEST", "SELFTEST"), ("Pass", "pass")):
+            with self.subTest(tick=lm, admit=am):
+                r = self.run_named("gate", "Mode (gate)", dict({"LANES_MODE": lm, "ADMIT_MODE": am}, **NOCASE))
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("::error title=Gate mode::", r.stdout)
+        r = self.run_named("gate", "Mode (gate)", dict({"LANES_MODE": "pass", "ADMIT_MODE": "pass"}, **NOCASE))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+
+    def test_fb32_every_scopepin_step_takes_only_an_exact_scope(self):
+        scripts = os.path.join(self.box.root, "code", "scripts")
+        for rel in os.listdir(scripts):
+            if rel.endswith(".py"):
+                self.script(rel)
+        n = 0
+        for doc, job, st in steps_with_block("SCOPEPIN"):
+            for vals in ({"SCOPE": "REPO", "ADMIT_SCOPE": "REPO", "PR": "", "ADMIT_PR": ""},
+                         {"SCOPE": "Pr", "ADMIT_SCOPE": "Pr", "PR": "1958", "ADMIT_PR": "1958"}):
+                with self.subTest(job=job, step=st.get("name"), vals=vals):
+                    open(self.box.out, "w").close()
+                    env = {"MYTHOS_DATA_ROOT": os.path.join(self.box.root, "state"), "JOB_T0": str(int(time.time())),
+                           "MODE": "pass", "FIX_ON": "on", "FAKE_ARGV_LOG": self.argv_log, "ROUND_RC": "0"}
+                    env.update(vals, **NOCASE)
+                    r = self.box.run_step(st, env, doc["jobs"][job].get("env"))
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn(SCOPE_ERR, r.stdout)
+                    self.assertEqual(self.argvs(), [])  # no Engine script ran
+            n += 1
+        self.assertEqual(n, 9)
+
+    def test_fb32_xpy_keeps_no_case_variant_of_a_kept_name(self):
+        os.makedirs(os.path.join(self.box.tmp, "fix-stage"))
+        open(os.path.join(self.box.tmp, "fix-stage", "round.json"), "w").close()
+        child_log = os.path.join(self.box.root, "child-log")
+        for job, key, script, tok in XPY_SITES:
+            with self.subTest(job=job, key=key):
+                self.script(script, R7_CHILD)
+                extra = {"FAKE_CHILD_LOG": child_log, "runner_temp": "xpy-SENTINEL-32", "Mythos_Data_Root": "xpy-SENTINEL-32"}
+                extra.update(NOCASE)
+                if tok:
+                    extra[tok] = f"{tok.lower()}-SENTINEL-32"
+                r = self.run_named(job, key, extra)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                rows = [json.loads(l) for l in read_and_clear(child_log).splitlines()]
+                self.assertEqual([x["script"] for x in rows], [script])
+                self.assertFalse({"runner_temp", "Mythos_Data_Root"} & set(rows[0]["env"]), rows[0]["env"])
+                self.assertEqual(rows[0]["sentinels"], [tok] if tok else [])
+
+
+class ShieldFB32PrivateLog(PersistFixture):
+    """Shield FB-32: a case-variant mode never passes the private log's mode guard under an inherited nocasematch (where
+    DRY-RUN would pass the case and miss the dry-run test, then push). Every lanes copy and keyless's (W_privlog_nocasematch)."""
+
+    def test_fb32_a_case_variant_mode_never_reaches_the_private_log_push(self):
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("x\n")
+        for i, (job, doc) in enumerate(R5IsolatedGit.privlog_steps(self)):
+            for mode in (("KEYLESS", "Keyless") if doc is KEYLESS_DOC else ("DRY-RUN", "Dry-Run", "PASS")):
+                with self.subTest(job=job, mode=mode):
+                    r = R5IsolatedGit.privlog(self, job, doc, f"fb32-{i}-{mode}", LANES_MODE=mode, **NOCASE)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("::error title=Private log::lanes mode is missing or not an admitted mode; nothing pushed",
+                                  r.stdout)
+                    self.assertIsNone(R5IsolatedGit.log_tree(self))
+        for i, job in enumerate(LOG_JOBS):  # control: the exact dry-run mode, nocasematch on, still pushes nothing
+            with self.subTest(job=job, mode="dry-run"):
+                r = R5IsolatedGit.privlog(self, job, LANES_DOC, f"fb32-c{i}", LANES_MODE="dry-run", **NOCASE)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("private log: dry run, nothing pushed", r.stdout)
+                self.assertIsNone(R5IsolatedGit.log_tree(self))
+
+
+class ShieldFB25PublishLive(FailClosedFixture):
+    """Shield FB-25: publish (the Gate App key, nogrok_gate_publish.py --live) runs only in a live pass: admit's and the
+    tick's mode exactly pass and the tick exactly ready. Rows resolve admit's and the tick's real output maps from the
+    step outputs, evaluate publish's real `if:` with the rest green, and run the real Mode (publish) step whenever the
+    `if:` opens (GitHub's == ignores case) (W_publish_mode_missing, W_publish_admit_mode_missing, W_publish_ready_missing)."""
+
+    BAD_MODES = (None, "", "dry-run", "selftest", "off", "PASS", "Pass", "pass ", "x-unknown")
+    BAD_READY = (None, "", "false", "TRUE", "True", "yes", "1", "true ")
+
+    def posts(self, admit_mode, tick_mode, ready):
+        """(publish's `if:` opens, the Mode (publish) step's result or None) for these step outputs (None = never written)."""
+        a = {} if admit_mode is None else {"steps.gate.outputs.mode": admit_mode}
+        t = {k: v for k, v in (("steps.mode.outputs.mode", tick_mode), ("steps.ready.outputs.ok", ready)) if v is not None}
+        vals = {"admit__outputs__mode": job_outputs("admit", a)["mode"]}
+        touts = job_outputs("tick", t)
+        vals.update({"tick__outputs__mode": touts["mode"], "tick__outputs__ready": touts["ready"]})
+        ctx = green_ctx(**vals)
+        if not job_runs(eval_if("publish"), ctx):
+            return False, None
+        st = step(LANES_DOC, "publish", "Mode (publish)")
+        open(self.box.out, "w").close()
+        return True, self.box.run_step(st, {k: ctx.get(ref_of(v), "") for k, v in st["env"].items()})
+
+    def assert_never_posts(self, label, opens, r, exact_differs):
+        if opens:
+            self.assertFalse(exact_differs, (label, "the job if: alone must hold"))
+            self.assertEqual(r.returncode, 1, (label, r.stdout, r.stderr))
+            self.assertIn("::error title=Publish mode::", r.stdout, label)
+
+    def test_fb25_control_a_live_ready_pass_posts(self):
+        opens, r = self.posts("pass", "pass", "true")
+        self.assertTrue(opens)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+
+    def test_fb25_publish_needs_admit_and_tick_mode_exactly_pass(self):
+        for v in self.BAD_MODES:
+            for which in ("admit", "tick", "both"):
+                with self.subTest(mode=v, which=which):
+                    a = v if which in ("admit", "both") else "pass"
+                    t = v if which in ("tick", "both") else "pass"
+                    opens, r = self.posts(a, t, "true")
+                    self.assert_never_posts((v, which), opens, r, (v or "").lower() != "pass")
+        for a, t in (("pass", "dry-run"), ("dry-run", "pass"), ("selftest", "pass"), ("pass", "off"), ("dry-run", "dry-run"),
+                     ("selftest", "selftest")):
+            with self.subTest(admit=a, tick=t):
+                self.assertFalse(self.posts(a, t, "true")[0])
+
+    def test_fb25_publish_needs_a_tick_exactly_ready(self):
+        for v in self.BAD_READY:
+            with self.subTest(ready=v):
+                opens, r = self.posts("pass", "pass", v)
+                self.assert_never_posts(v, opens, r, (v or "").lower() != "true")
+
+    def test_fb25_the_mode_check_runs_before_any_checkout_or_credential(self):
+        steps = LANES_DOC["jobs"]["publish"]["steps"]
+        names = [s.get("name") for s in steps]
+        i = names.index("Mode (publish)")
+        self.assertEqual(names[:i], ["Confirm the trusted ref before checkout"])
+        ran = simulate("publish", fail_key="Mode (publish)")
+        for s in steps[i + 1:]:
+            if s.get("uses") or re.search(r"secrets\.", str(s.get("env"))) or "XPY-BEGIN" in str(s.get("run")):
+                if s.get("id") != "privlog":  # always(): its own guard reads admit's mode; it holds no Gate App key
+                    self.assertNotIn(step_key(s), ran, s.get("name"))
+
+
+class ShieldFB33RawJobs(Sandboxed):
+    """Shield FB-33: the in-flight check classifies each raw job object (the step's own --jq on a raw jobs page): an active
+    status holds its stage, completed does not, and a malformed object or a missing or unknown status marks every stage
+    busy and fails the tick (W_busy_unknown_status, W_busy_missing_status)."""
+
+    ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
+    MALFORMED = (
+        {"jobs": [{"name": "gate"}]},                                    # no status
+        {"jobs": [{"name": "gate", "status": None}]},
+        {"jobs": [{"name": "gate", "status": 3}]},
+        {"jobs": [{"name": "gate", "status": ""}]},
+        {"jobs": [{"name": "gate", "status": "mystery"}]},
+        {"jobs": [{"name": "gate", "status": "COMPLETED"}]},
+        {"jobs": [{"name": "gate", "status": "In_Progress"}]},
+        {"jobs": [{"name": "tick", "status": "completed"}, {"name": "plan", "status": "paused"}]},
+        {"jobs": [{"name": "tick", "status": "completed"}, {"name": "fix"}]},
+        {"jobs": [{"status": "in_progress"}]},                           # no name
+        {"jobs": [{"name": 5, "status": "in_progress"}]},
+        {"jobs": [{"name": None, "status": "completed"}]},
+        {"jobs": ["gate"]},
+        {"jobs": [None]},
+        {"jobs": {"a": {"name": "gate", "status": "in_progress"}}},     # not a list
+        {"jobs": None}, {}, [], None,
+    )
+
+    def busy(self, page):
+        return busy_step(self.box, {"FAKE_GH_RUNS": "77\n", "FAKE_GH_JOBS_JSON": json.dumps(page)})
+
+    def test_fb33_each_active_status_holds_its_stage(self):
+        for status in self.ACTIVE:
+            for stage in ("gate", "plan", "fix"):
+                with self.subTest(status=status, stage=stage):
+                    r, out = self.busy({"total_count": 2, "jobs": [{"name": "tick", "status": "completed"},
+                                                                   {"name": stage, "status": status}]})
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertEqual({k: out[k] for k in ("gate", "plan", "fix")},
+                                     {s: "true" if s == stage else "false" for s in ("gate", "plan", "fix")})
+
+    def test_fb33_completed_jobs_and_an_empty_page_hold_nothing(self):
+        for page in ({"jobs": [{"name": s, "status": "completed"} for s in ("tick", "gate", "plan", "fix")]},
+                     {"total_count": 0, "jobs": []}):
+            with self.subTest(page=page):
+                r, out = self.busy(page)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual((out["gate"], out["plan"], out["fix"]), ("false", "false", "false"))
+
+    def test_fb33_a_malformed_job_or_an_unknown_status_marks_every_stage_busy_and_fails(self):
+        for page in self.MALFORMED:
+            with self.subTest(page=page):
+                r, out = self.busy(page)
+                self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn("::error title=In-flight check::cannot read the jobs of run 77", r.stdout)
+                self.assertEqual((out.get("gate"), out.get("plan"), out.get("fix")), ("true", "true", "true"))
+                outs = job_outputs("tick", tick_green(busy__gate=out["gate"], busy__plan=out["plan"], busy__fix=out["fix"]))
+                for job in ("gate", "plan", "fix"):
+                    self.assertFalse(job_runs(str(LANES_DOC["jobs"][job]["if"]), TickWorkAndAct.with_tick(outs)), job)
+
+
+class ShieldFB34LandedCheck(PersistFixture):
+    """Shield FB-34: the push lands but reports failure, then the landed check's classifier (grep -xF) exits 2. Every
+    persist copy stops red before another apply or push (W_persist_grep_error, W_persist_classifier_failure_retry); a
+    clean no-match (exit 1) still re-applies onto the newest state (W_persist_landed_check_removed: the lied push alone)."""
+
+    def setUp(self):
+        super().setUp()
+        self.spylog = os.path.join(self.box.root, "spy-log")
+        self.fail = os.path.join(self.box.root, "classifier-fails")
+        map_tool_spies(self.box, ("grep",), self.spylog, fail_flag=self.fail)
+
+    def origin_msgs(self):
+        return subprocess.run(["git", "--git-dir", self.bare, "log", "--format=%s", "engine-state"], capture_output=True,
+                              text=True, env=self.box.env({})).stdout.splitlines()
+
+    def origin_text(self, rel):
+        return subprocess.run(["git", "--git-dir", self.bare, "show", f"engine-state:{rel}"], capture_output=True,
+                              text=True, env=self.box.env({})).stdout
+
+    def test_fb34_a_failed_landed_check_after_a_lied_push_stops_before_another_apply(self):
+        open(self.fail, "w").close()
+        real = self.box.netgit
+        wrapper = os.path.join(self.box.bin, "git")
+        self.addCleanup(lambda: os.path.exists(wrapper) and os.unlink(wrapper))
+        for job in STATE_JOBS:
+            with self.subTest(job=job):
+                flag = os.path.join(self.box.root, f"push-lied-{job}")
+                with open(wrapper, "w") as f:
+                    f.write(f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = push ] && [ ! -e {flag} ]; then\n'
+                            f'    : > {flag}; {real} "$@"; echo "timed out" >&2; exit 1\n  fi\ndone\nexec {real} "$@"\n')
+                os.chmod(wrapper, 0o755)
+                self.write(job, "rows.jsonl", '{"a": 1}\n')  # an append row: a re-apply would double it
+                r, out = self.pack_and_persist(job)
+                os.unlink(wrapper)
+                self.assertTrue(os.path.exists(flag))
+                msg = f"engine: {job} state (https://example.invalid/run/1)"
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn(f'::error title=Persist::cannot check engine-state for this push (exit 2); the push may have '
+                              f'landed: check engine-state for "{msg}" before re-running', r.stdout)
+                self.assertIn(f"== grep -xF -- {msg}\n", read_and_clear(self.spylog))  # the classifier ran, and failed
+                self.assertNotEqual(out.get("pushed"), "true")
+                self.assertEqual(self.origin_msgs().count(msg), 1)
+                self.assertEqual(self.origin_text(f"data/{job}/rows.jsonl"), '{"a": 1}\n')
+                self.box.git("fetch", "-q", "origin", "engine-state", cwd=self.state)
+                self.box.git("reset", "-q", "--hard", "FETCH_HEAD", cwd=self.state)
+
+    def test_fb34_control_a_clean_no_match_re_applies_onto_the_newest_state(self):
+        self.hook(reject=1)  # the first push is refused (it did not land): the classifier finds no match, exit 1
+        for job in STATE_JOBS:
+            with self.subTest(job=job):
+                if os.path.exists(os.path.join(self.box.root, "push-count")):
+                    os.remove(os.path.join(self.box.root, "push-count"))
+                self.box.git("fetch", "-q", "origin", cwd=self.state)
+                self.box.git("reset", "-q", "--hard", "origin/engine-state", cwd=self.state)
+                self.write(job, name="fb34.json")
+                r, out = self.pack_and_persist(job)
+                self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), (r.stdout, r.stderr))
+                self.assertIn(f"== grep -xF -- engine: {job} state", read_and_clear(self.spylog))
+                self.assertTrue(self.origin_has(f"data/{job}/fb34.json"))
+
+
+class ShieldSpecRows(FailClosedFixture):
+    """Shield's frozen-head spec mutants that the existing rows did not reach (W_busy_drop_waiting, W_plan_token_missing):
+    real steps, one failure at a time."""
+
+    def test_spec_a_run_listed_under_any_one_live_status_holds_its_stage(self):
+        page = json.dumps({"jobs": [{"name": "gate", "status": "in_progress"}]})
+        for st in ("in_progress", "queued", "waiting", "pending", "requested"):
+            with self.subTest(status=st):
+                r, out = busy_step(self.box, {"FAKE_GH_RUNS": "", f"FAKE_GH_RUNS_{st}": "77\n", "FAKE_GH_JOBS_JSON": page})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual((out["gate"], out["plan"], out["fix"]), ("true", "false", "false"), st)
+
+    def test_spec_a_plan_scan_without_an_exactly_true_token_flag_opens_no_plan(self):
+        self.script("nogrok_engine_plan.py")
+        for flag in ("", "TRUE", "yes", "false"):  # GitHub always sets it (true or false); unset fails under set -u
+            with self.subTest(flag=flag):
+                r = self.run_named("tick", "plan", {"MODE": "pass", "PR": "", "SCOPE": "repo", "FAKE_STDOUT": "work=3\n",
+                                                    "HAS_WRITE_TOKEN": flag})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs().get("plan"), "false", flag)
+                self.assertIn("::notice title=Plan lane off::", r.stdout)
+        r = self.run_named("tick", "plan", {"MODE": "pass", "PR": "", "SCOPE": "repo", "FAKE_STDOUT": "work=3\n",
+                                            "HAS_WRITE_TOKEN": "true"})
+        self.assertEqual(self.box.outputs().get("plan"), "true", (r.stdout, r.stderr))  # control
 
 
 if __name__ == "__main__":
