@@ -4906,6 +4906,7 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          export -n CONTROL 2>/dev/null || true  # FB-11: the control token stays a shell variable, never exported to find/grep/sort/mktemp
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -5363,10 +5364,11 @@ jobs:
           if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
             echo "::error title=No write token::write.token already exists; nothing claimed"; exit 1
           fi
-          ( set -o noclobber; printf '%s\n' "$write_token" > "$cfg/write.token" )
+          ( set -o noclobber; : > "$cfg/write.token" )  # exclusive create: fails if the path exists
+          echo "created=true" >> "$GITHUB_OUTPUT"  # owned from here, so cleanup removes it even if the write below fails partway
+          printf '%s\n' "$write_token" > "$cfg/write.token"
           unset write_token
           /usr/bin/chmod 0600 "$cfg/write.token"
-          echo "created=true" >> "$GITHUB_OUTPUT"  # cleanup removes the file only when this job created it
           {
             echo "NOGROK_ENABLE_FILE_TOKEN=1"
             echo "NOGROK_WT_ROOT=$RUNNER_TEMP/nogrok-wt"
@@ -5472,6 +5474,7 @@ jobs:
           CREATED: ${{ steps.cred.outputs.created }}
         run: |
           set -uo pipefail
+          echo "NOGROK_ENABLE_FILE_TOKEN=" >> "$GITHUB_ENV"  # the file backend is off before anything else, on every exit path
           cfg="$HOME/.config/mythos-bot"
           if [ -L "$HOME/.config" ] || [ -L "$cfg" ]; then
             echo "::error title=Write credential::the config dir is a link; nothing removed"; exit 1
@@ -5484,11 +5487,11 @@ jobs:
           if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
             echo "::error title=Write credential::write.token is still present"; exit 1
           fi
-          echo "NOGROK_ENABLE_FILE_TOKEN=" >> "$GITHUB_ENV"  # the file backend is off for every later step
+          echo "NOGROK_ENABLE_FILE_TOKEN=" >> "$GITHUB_ENV"  # and off again at the end
           echo "write credential: removed (if this job created it); file token off"
 
       - name: Worker log (the box's start / exit lines; private log only)
-        if: always() && steps.build.outputs.base != ''
+        if: always() && steps.rmcred.outcome == 'success' && steps.build.outputs.base != ''
         run: |
           for f in state/logs/watch/cron-nogrok-build-*.log; do
             [ -f "$f" ] && [ ! -L "$f" ] && { echo "== ${f#state/}"; cat -- "$f"; }
@@ -5687,7 +5690,7 @@ jobs:
 
       - name: Private log (full output to the data repo; public shows only a summary)
         id: privlog
-        if: always()
+        if: always() && steps.rmcred.outcome == 'success'
         env:
           JOB: build
           LANES_MODE: ${{ needs.admit.outputs.mode }}
@@ -5696,6 +5699,7 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          export -n CONTROL 2>/dev/null || true  # FB-11: the control token stays a shell variable, never exported to find/grep/sort/mktemp
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
@@ -6333,6 +6337,7 @@ jobs:
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
+          export -n CONTROL 2>/dev/null || true  # FB-11: the control token stays a shell variable, never exported to find/grep/sort/mktemp
           # PRIVLOG-BEGIN (the same text in every job that runs engine scripts; only JOB differs)
           # Public: the titles of the scripts' own ::error / ::warning lines (short fixed names, nothing else) and
           # pass or fail. Private: every $LANES_LOG file, at most 5 MiB each (the tail), on the data repo branch
