@@ -5,9 +5,10 @@ PyYAML is required: without it this file fails (exit 2), it never skips.
 Behaviour tests run the workflows' own step scripts under bash with a stub `gh`, fake engine scripts and local git
 remotes (a `git` on PATH that adds url.insteadOf on the command line for every git call except a get-url query, so
 the workflows' own rewrite checks still see clean config), so nothing here reaches the network or needs a token.
-R6: the workflows run git and gh as /usr/bin/git and /usr/bin/gh under `env -i` (CLEANTOOLS). Box.bash points those
-two fixed paths at the box's own shims (sys/git: the local-remote map; sys/gh: the stub, which reads its fixture
-from a file because env -i drops every FAKE_* variable). Nothing else in a step's text is rewritten.
+R6: the workflows run git and gh as /usr/bin/git and /usr/bin/gh in a scrubbed env (CLEANTOOLS; #1966 audit A9: names
+only, never a value in argv). Box.bash points those two fixed paths at the box's own shims (sys/git: the local-remote
+map; sys/gh: the stub, which reads its fixture from a file because the scrub drops every FAKE_* variable). Nothing
+else in a step's text is rewritten (the A9 argv rows also map /usr/bin/env, to a recorder that execs the real one).
 """
 from __future__ import annotations
 
@@ -999,6 +1000,11 @@ class Box:
             if v in self.SCOPE_REFS and k not in (extra or {}):
                 env[k] = "pr" if (extra or {}).get("IN_PR" if k == "IN_SCOPE" else "PR") else "repo"
         env.update(extra or {})
+        # #1966 audit A6: SCOPEPIN compares the step's PR and scope with admit's own (ADMIT_PR, ADMIT_SCOPE). Unless a row
+        # sets them, admit's are the row's own: the row models a hand-off that kept both. AuditChain's rows set them.
+        for k, src in (("ADMIT_PR", "PR"), ("ADMIT_SCOPE", "SCOPE")):
+            if k in (st.get("env") or {}) and k not in (extra or {}):
+                env[k] = env.get(src)
         env = {k: v for k, v in env.items() if v is not None}
         cwd = os.path.join(self.root, st["working-directory"]) if st.get("working-directory") else self.root
         flags = ("-eo", "pipefail") if st.get("shell") == "bash" else ("-e",)
@@ -1317,7 +1323,8 @@ class Wiring(unittest.TestCase):
         for stage in ("gate", "plan", "fix"):
             self.assertIn(stage, self.jobs)
             self.assertNotIn("name", self.jobs[stage])  # the API job name is the id the check greps
-            self.assertIn(f"grep -x {stage} >/dev/null", run)
+            self.assertIn('grep -x "$stage" >/dev/null', run)  # #1966 audit A10: one loop, each rc checked
+        self.assertIn("for stage in gate plan fix; do", run)
         self.assertNotIn("persist-tick", run)
 
     def test_pack_and_persist_share_one_delta_dir_per_job(self):
@@ -1806,7 +1813,8 @@ class StageConditions(Sandboxed):
         ctx = {"needs.admit.result": "success", "needs.admit.outputs.enabled": "true", "needs.admit.outputs.fix": "on",
                "github.ref": "refs/heads/main", "needs.tick.result": "success" if tick_ok else "failure",
                # admit's mode: the tick's, except off (only a pass is turned off, on a host that is not actions)
-               "needs.admit.outputs.mode": outs.get("mode") if outs.get("mode") in ("dry-run", "selftest") else "pass"}
+               "needs.admit.outputs.mode": outs.get("mode") if outs.get("mode") in ("dry-run", "selftest") else "pass",
+               "needs.admit.outputs.scope": "repo", "needs.admit.outputs.pr": ""}  # A6: a repo-wide tick, as admitted
         ctx.update({f"needs.tick.outputs.{k}": v for k, v in outs.items()})
         return job_runs(str(LANES_DOC["jobs"][job]["if"]), ctx, needs_ok=tick_ok)
 
@@ -1847,9 +1855,9 @@ class StageConditions(Sandboxed):
             self.assertFalse(self.runs("plan", outs, False), mode)
 
     def test_a_tick_that_fails_before_the_busy_step_keeps_fix_closed(self):
-        # HARD-I: the header's claim. fix's own `if:` has !cancelled() and no tick-success term, so this holds only because
-        # the busy step is skipped after an earlier failure (fix_busy stays empty). A status function on it would
-        # run it anyway, write all false and open fix after a red tick.
+        # HARD-I: the header's claim. fix's own `if:` needs a green tick (Shield FB-21); on top of that, the busy step is
+        # skipped after an earlier failure (fix_busy stays empty), so fix stays closed even without that term. A status
+        # function on the busy step would run it anyway and write all false: this row keeps that second guard honest.
         busy_if = str(step(LANES_DOC, "tick", "busy")["if"])
         self.assertNotRegex(busy_if, _STATUS_FN, "the busy step must keep the implicit success()")
         self.assertIsNone(step(LANES_DOC, "tick", "busy").get("continue-on-error"))
@@ -1950,7 +1958,8 @@ def base_ctx():
            "needs.admit.outputs.fix": "on", "needs.admit.outputs.mode": "pass", "needs.tick.result": "success", "needs.gate.result": "success",
            "needs.publish.result": "success", "needs.gate.outputs.changed": "true", "needs.gate.outputs.pushed": "true",
            "steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true",
-           "needs.tick.outputs.scope": "repo", "steps.mode.outputs.scope": "repo"}  # FB-14: a repo-wide run
+           "needs.tick.outputs.scope": "repo", "steps.mode.outputs.scope": "repo",  # FB-14: a repo-wide run
+           "needs.admit.outputs.scope": "repo", "needs.admit.outputs.pr": ""}  # A6: admit's own, re-checked downstream
     for k in ("mode", "ready", "act", "plan", "fix", "work"):
         ctx[f"needs.tick.outputs.{k}"] = "pass" if k == "mode" else "true"
     for k in ("gate_busy", "plan_busy", "fix_busy"):
@@ -2113,6 +2122,7 @@ class StaticPins(unittest.TestCase):
         # with admit green and with every other admit result it must not run on.
         base = {"needs.admit.result": "success", "needs.admit.outputs.enabled": "true",
                 "needs.admit.outputs.fix": "on", "needs.admit.outputs.chain": "on", "github.ref": "refs/heads/main",
+                "needs.admit.outputs.scope": "repo", "needs.admit.outputs.pr": "",  # #1966 audit A6
                 "needs.admit.outputs.mode": "pass", "needs.tick.result": "success", "needs.tick.outputs.mode": "pass", "needs.tick.outputs.ready": "true",
                 "needs.tick.outputs.work": "true", "needs.tick.outputs.plan": "true", "needs.tick.outputs.fix": "true",
                 "needs.tick.outputs.act": "true", "needs.tick.outputs.pr": "", "needs.tick.outputs.scope": "repo",
@@ -3192,12 +3202,13 @@ class FailClosedBehaviour(FailClosedFixture):
         gate = step(LANES_DOC, "gate", "Preflight")["run"]
         tick = step(LANES_DOC, "tick", "Selftest")["run"]
         fix = step(LANES_DOC, "fix", "Preflight")["run"]
+        # #1966 audit A11 (Shield FB-28): the gate and fix preflight checks are plain ifs now (python -O strips asserts);
+        # AuditChain.test_a11_* runs those heredocs for real, under PYTHONOPTIMIZE. No assert is left in either step.
+        for run in (gate, fix):
+            self.assertNotRegex(run, r"(?m)^[ \t]*assert ")
         pins = (
-            (gate, r'ok or not cfg\["parallel"\], "parallel mode needs Linux >= 6\.9 group pidfd signals; nothing gated"$'),
-            (gate, r'ok, "Probe sandbox boundary: " \+ "; "\.join\(fails\[:8\]\)$'),
             (tick, r'isinstance\(pulls, list\), f"gh_ro read failed \(\{gh_ro\.LAST_ERROR\[0\]\}\)"$'),
             (tick, r"tok, why$"),
-            (fix, r'E\.launch_ok\(run=True\), "nogrok_exec sandbox selftest failed; no fix round"$'),
         )
         for run, tail in pins:
             with self.subTest(tail=tail):
@@ -4756,13 +4767,46 @@ class R6CleanTools(PersistFixture):
                 self.assertEqual(self.evil_refs(), "", label)
         self.assertEqual(n, 11)
 
+    def test_fb26_no_token_value_is_ever_an_argument(self):
+        # #1966 audit A9 (Shield FB-26): every step that hands git or gh a token, run with a distinct sentinel per secret.
+        # Each /usr/bin/env call is names only (no value in argv); each child gets its own token under its own name only
+        # (gh GH_TOKEN, git DATA_TOKEN), and no sentinel reaches the step's output or its private logs.
+        b = self.box
+        read = map_env_recorder(b, os.path.join(b.root, "env-argv.log"))
+        sent = {"GH_TOKEN": "gh-A9SENT", "DATA_TOKEN": "data-A9SENT", "CONTROL": "ctl-A9SENT", "POLICY_TOKEN": "pol-A9SENT"}
+        # an inherited entry whose name bash cannot hold passes through bash untouched: env -u must drop it by name
+        self.extra = dict(sent, **{"A9.ODD-NAME": "odd-A9SENT"})
+        open(b.rec_on, "w").close()
+        n = 0
+        for label, run in self.runs():
+            with self.subTest(step=label):
+                n += 1
+                r = run()
+                self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                calls = b.tool_calls()
+                assert_names_only(self, read(), label, ("A9SENT",))
+                carried = set()
+                for tool, argv, env in calls:
+                    self.assertNotIn("A9SENT", argv, (label, tool))
+                    names = sorted(k for k, v in env.items() if "A9SENT" in v)
+                    self.assertLessEqual(set(names), {"GH_TOKEN" if tool == "gh" else "DATA_TOKEN"}, (label, tool, names))
+                    carried |= set(names)
+                    self.assertNotIn("A9.ODD-NAME", env, (label, tool))
+                self.assertTrue(carried, label)  # not vacuous: a token reached a child, under its own name
+                self.assertNotIn("A9SENT", r.stdout + r.stderr, label)
+                self.assertNotIn("A9SENT", b.logs_text(), label)
+        self.assertEqual(n, 23)
+
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
         self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
         self.assertEqual(len(found), 26)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
-        for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
-                       'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
+        for needle in ('exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1',
+                       "GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0", 'git() { xenv DATA_TOKEN /usr/bin/git "$@"; }',
+                       'gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }', 'export -n "${xv?}"'):
             self.assertIn(needle, CLEAN_BLOCK)
+        self.assertNotIn("env -i", CLEAN_BLOCK)  # #1966 audit A9: env -i needs every value in argv
+        self.assertNotRegex(CLEAN_BLOCK, r'xenv [^\n]*=\$')  # no NAME=$value argument to the launcher
         for doc in (LANES_DOC, KEYLESS_DOC):
             for name, _, st in all_steps(doc):
                 run = str(st.get("run") or "")
@@ -4776,6 +4820,47 @@ class R6CleanTools(PersistFixture):
                     head = [l for l in run[:run.index("# CLEANTOOLS-BEGIN")].splitlines() if not l.lstrip().startswith("#")]
                     self.assertFalse([l for l in head if re.search(r"(?:^|[\s;(&|!])(?:git|gh) [a-z-]", l)],
                                      (name, st.get("name")))
+
+
+def map_env_recorder(box, log):
+    """#1966 audit A9: the step's /usr/bin/env becomes a recorder (Python: it adds no variable of its own) that logs
+    its argv as one JSON line and execs the real /usr/bin/env. Returns a reader of the recorded argvs (each read
+    empties the log)."""
+    wrap = os.path.join(box.sys, "env")
+    with open(wrap, "w") as f:
+        f.write(f"#!{sys.executable}\nimport json, os, sys\nwith open({log!r}, 'a') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\nos.execv('/usr/bin/env', ['/usr/bin/env'] + sys.argv[1:])\n")
+    os.chmod(wrap, 0o755)
+    box.SYS_TOOL = re.compile(r"/usr/bin/(git|gh|env)\b")
+
+    def read():
+        if not os.path.exists(log):
+            return []
+        got = [json.loads(l) for l in open(log).read().splitlines()]
+        os.remove(log)
+        return got
+    return read
+
+
+# the fixed non-secret settings CLEANTOOLS and XPY pass to /usr/bin/env as arguments (#1966 audit A9); nothing else
+FIXED_SETTINGS = re.compile(r"\A(PATH|HOME|LANG|GIT_CONFIG_NOSYSTEM|GIT_CONFIG_GLOBAL|GIT_NO_LAZY_FETCH|GIT_TERMINAL_PROMPT)=")
+
+
+def assert_names_only(case, argvs, label, secrets):
+    """Every recorded /usr/bin/env call is `-u _`, the fixed settings, then the command: no secret value, no other
+    NAME=value argument."""
+    case.assertTrue(argvs, label)  # not vacuous: the launcher ran
+    for a in argvs:
+        case.assertEqual(a[:2], ["-u", "_"], (label, a))
+        i = 2
+        while i + 1 < len(a) and a[i] == "-u":  # names only: inherited entries bash cannot hold, dropped by name
+            case.assertNotIn("=", a[i + 1], (label, a))
+            i += 2
+        while i < len(a) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", a[i]):
+            case.assertRegex(a[i], FIXED_SETTINGS, (label, a))
+            i += 1
+        case.assertTrue(i < len(a), (label, a))  # then the command
+        case.assertEqual([x for x in a if any(s in x for s in secrets)], [], (label, a))
 
 
 CLOCK_IN_ARITH = re.compile(r"""
@@ -5093,7 +5178,8 @@ class R7EngineChildTools(FailClosedFixture):
     def run_planted(self, job, key, extra=None):
         env = {"PATH": os.pathsep.join((self.cli, self.box.env({})["PATH"])), "FAKE_CHILD_LOG": self.child_log,
                "GH_CONFIG_DIR": "/evil-gh", "GIT_EXEC_PATH": "/evil-git", "GIT_CONFIG_PARAMETERS": "'core.pager=evil'",
-               "R7_INHERITED": "earlier-step", "GITHUB_STEP_SUMMARY": os.path.join(self.box.root, "runner-summary.md")}
+               "R7_INHERITED": "earlier-step", "GITHUB_STEP_SUMMARY": os.path.join(self.box.root, "runner-summary.md"),
+               "R7.ODD-NAME": "earlier-step"}  # #1966 audit A9: a name bash cannot hold still never reaches the child
         names = step(LANES_DOC, job, key).get("env") or {}
         for name, value in (("CONTROL", "ctl-SENTINEL-7"), ("DATA_TOKEN", "data-SENTINEL-7")):
             if name in names:  # the step's own secrets only (a sentinel the step never holds proves nothing)
@@ -5215,8 +5301,9 @@ class R7EngineChildStatic(unittest.TestCase):
             self.assertEqual(len(found), count, tag)
             self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
         xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
-        for needle in ('/usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 '
-                       'GIT_CONFIG_GLOBAL=/dev/null', "GIT_TERMINAL_PROMPT=0", 'xpy() { xpy_run /usr/bin:/bin "$@"; }',
+        for needle in ('exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1',
+                       'GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )', 'xpy() { xpy_run /usr/bin:/bin "$@"; }',
+                       '[ -z "${!v+x}" ] || keep+=("$v")', '[ -z "$xtok" ] || export "$xtok=${!xtok-}"',
                        'xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"',
                        '/usr/bin/ln -s /usr/bin/git "$xlink/git"', '/usr/bin/ln -s /usr/bin/gh "$xlink/gh"'):
             self.assertIn(needle, " ".join(logical_lines(xpy)))
@@ -5242,17 +5329,18 @@ class R7EngineChildStatic(unittest.TestCase):
                 toks = self.secret_env(st)
                 # a token the step's shell unsets before its first Engine script (HOSTCHECK's CONTROL, persist's
                 # DATA_TOKEN) is not held there; every other one is
-                first = min(run.index(l.strip()[:40]) for l in py)
+                first = min(run.index(l.strip()[:40].split("  ")[0]) for l in py)  # the first physical line's text
                 held = [k for k in toks if not re.search(rf"(?m)^\s*[a-z_]+=\"\${{{k}:-}}\"; unset {k}$", run[:first])]
                 if held or "# XPY-BEGIN" in run:  # held tokens need XPY; an XPY step wraps every Engine call
                     self.assertIn("# XPY-BEGIN", run, (name, st.get("name")))
                     for l in py:
-                        m = re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s+((?:[A-Z_]+=\S+\s+)*)(?:timeout -s TERM -k 120 \"\$\{left\}m\" )?\"\$PY\" ", l)
+                        # #1966 audit A9: the first argument names the call's one token (- for none), never NAME=value
+                        m = re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s+(-|[A-Z_]+)\s+(?:timeout -s TERM -k 120 \"\$\{left\}m\" )?\"\$PY\" ", l)
                         self.assertTrue(m, (name, st.get("name"), l))
-                        passed = re.findall(r"([A-Z_]+)=", m.group(1))
+                        passed = [] if m.group(1) == "-" else [m.group(1)]
                         self.assertTrue(set(passed) <= set(held) and "CONTROL" not in passed, (st.get("name"), passed))
                         self.assertEqual(set(passed), set(held), (st.get("name"), passed, held))
-                        self.assertEqual(m.group(1).strip(), " ".join(f'{k}="${{{k}:-}}"' for k in passed))
+                        self.assertNotRegex(l, r"[A-Z_]+=\"?\$")
                     n += 1
                 else:
                     self.assertIn("# PATHPIN-BEGIN", run, (name, st.get("name")))
@@ -5657,7 +5745,7 @@ class R8SelftestUnderXpy(FailClosedFixture):
         run = step(LANES_DOC, "tick", "Selftest")["run"]
         self.assertIn("# XPY-BEGIN", run)
         self.assertNotIn("# PATHPIN-BEGIN", run)
-        self.assertRegex(run, r"(?m)^xpy \"\$PY\" - <<'EOF'$")
+        self.assertRegex(run, r"(?m)^xpy - \"\$PY\" - <<'EOF'$")  # #1966 audit A9: - = no token
 
 
 # ================================================================ R9 (Probe HARD-1, Critic soft 1, fold 24)
@@ -5769,6 +5857,26 @@ class R9XpyKeepList(FailClosedFixture):
                     # nothing outside the keep list rode along because the test set it
                     self.assertEqual([k for k in row["env"] if k.startswith("R9-")], [])
                 self.assertNotIn("SENTINEL", r.stdout + r.stderr)
+                n += 1
+        self.assertEqual(n, 9)
+
+    def test_fb26_no_token_or_setting_value_is_an_argument_at_any_xpy_site(self):
+        # #1966 audit A9 (Shield FB-26): XPY passes the kept settings and the call's token by name. Every /usr/bin/env
+        # call is `-u _`, the fixed settings, then the command; neither the token nor any kept value is an argument, and
+        # the child holds the token under its own name only.
+        n = 0
+        read = map_env_recorder(self.box, os.path.join(self.box.root, "env-argv.log"))
+        for job, key, script, tok in R9_SITES:
+            with self.subTest(job=job, key=key):
+                read()
+                r, rows, want = self.run_site(job, key, script, tok)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                # no NAME=value argument but the fixed settings, so no kept value either; the token nowhere in argv
+                assert_names_only(self, read(), (job, key), ("SENTINEL",))
+                self.assertTrue(rows, (job, key))
+                for row in rows:
+                    self.assertEqual(sorted(k for k, v in row["env"].items() if "SENTINEL" in v), [tok] if tok else [])
+                self.assertNotIn("SENTINEL", r.stdout + r.stderr + self.box.logs_text())
                 n += 1
         self.assertEqual(n, 9)
 
@@ -6079,6 +6187,31 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(calls, ["apt-get update -q"])
         self.assertIn("apt-get update: ok (try 1)", r.stdout)
 
+    def test_a_symlinked_or_special_main_sources_list_is_never_read_or_edited(self):
+        # #1966 audit S-d (Shield LOW-1): /etc/apt/sources.list is grepped and edited only as a regular file. sed -i on a
+        # symlink would replace the link with a copy (and print the success line); a FIFO would block grep (the watcher
+        # sees the read attempt and feeds a Microsoft line instead of hanging); a directory is left alone.
+        r, calls, apt = self.run_step({"main-target.list": self.UB_LIST + self.MAIN_MS},
+                                      symlink=("sources.list", "main-target.list"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.islink(os.path.join(apt, "sources.list")))
+        with open(os.path.join(apt, "main-target.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + self.MAIN_MS)
+        self.assertNotIn("commented out", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+        r, calls, apt = self.run_step({}, fifos=("sources.list",))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.fifo_reads, [])
+        self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(apt, "sources.list")).st_mode))
+        self.assertNotIn("commented out", r.stdout)
+        r, calls, apt = self.run_step({}, dirs=("sources.list",))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.isdir(os.path.join(apt, "sources.list")))
+        self.assertEqual(calls, ["apt-get update -q"])
+        # control: the same Microsoft line in a regular sources.list is commented out (the rows above are not vacuous)
+        r, calls, apt = self.run_step({"sources.list": self.UB_LIST + self.MAIN_MS})
+        self.assertIn("apt: commented out the Microsoft line in sources.list", r.stdout)
+
     def test_failed_updates_retry_three_times_with_backoff_and_still_exit_0(self):
         r, calls, apt = self.run_step({}, apt_fail_times=99)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6261,6 +6394,17 @@ def dispatch_admit(box, mode, pr, chained=""):
     return r, box.outputs()
 
 
+def ADMIT_READERS(var):
+    """#1966 audit A6: admit's own PR or scope, read by every SCOPEPIN step (ADMIT_<var>) and the unscoped stages' ifs."""
+    tick = [("tick", "Flow step (trio-wake rows for green non-draft PRs)"), ("tick", "act"), ("tick", "plan"),
+            ("tick", "fix"), ("tick", "scan")]
+    rest = [("gate", "pass"), ("plan", None), ("publish", None), ("act", "proof"),
+            ("act", "Arm auto-merge (gate-green, non-protected Writer PRs; scripts/nogrok_engine_arm.py)"),
+            ("fix", "round"), ("chain", None)]
+    return [(j, k, f"env ADMIT_{var}") for j, k in tick] + [(j, k, "if" if k is None else f"env ADMIT_{var}")
+                                                         for j, k in rest]
+
+
 def readers(name):
     """(job, step id or name, field) for every place in the lanes workflow that reads `name`."""
     got = []
@@ -6315,10 +6459,10 @@ class PrScopeHandOff(FailClosedFixture):
         self.assertEqual(LANES_DOC["jobs"]["admit"]["outputs"]["pr"], "${{ steps.gate.outputs.pr }}")
         self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["pr"], "${{ steps.mode.outputs.pr }}")
         self.assertEqual(step(LANES_DOC, "tick", "mode")["env"]["IN_PR"], "${{ needs.admit.outputs.pr }}")
-        self.assertEqual(readers("needs.admit.outputs.pr"), [("tick", "mode", "env IN_PR")])
+        self.assertEqual(readers("needs.admit.outputs.pr"), [("tick", "mode", "env IN_PR")] + ADMIT_READERS("PR"))
         self.assertEqual(readers("steps.mode.outputs.pr"), self.TICK_PR)
         self.assertEqual(readers("needs.tick.outputs.pr"), self.NEEDS_PR)
-        for name, n in (("needs.admit.outputs.pr", 1), ("steps.mode.outputs.pr", 8), ("needs.tick.outputs.pr", 7)):
+        for name, n in (("needs.admit.outputs.pr", 13), ("steps.mode.outputs.pr", 8), ("needs.tick.outputs.pr", 7)):
             self.assertEqual(len(re.findall(re.escape(name) + r"\b", LANES_TEXT)), n, name)  # no reader outside a step
         for job, key, field in self.TICK_PR + self.NEEDS_PR:
             if field == "env PR":
@@ -6564,9 +6708,11 @@ class TickWorkAndAct(FailClosedFixture):
     def test_the_act_job_needs_act_true_or_a_successful_publication(self):
         act = LANES_DOC["jobs"]["act"]
         expr = str(act["if"])
-        self.assertIn("(needs.tick.outputs.act == 'true' || needs.publish.result == 'success')", cond(act))
+        self.assertIn("(needs.tick.outputs.act == 'true' || (needs.publish.result == 'success' && needs.gate.result == 'success'))",
+                      cond(act))
         for pub in self.PUBLISH_NOT_OK:
-            self.assertTrue(job_runs(expr, self.ctx(tick__outputs__act="true", publish__result=pub)), pub)
+            # #1966 audit A8 (Shield FB-23): a failed or cancelled publish (or none) opens no act job; only a skipped one
+            self.assertEqual(job_runs(expr, self.ctx(tick__outputs__act="true", publish__result=pub)), pub == "skipped", pub)
             for a in self.NOT_TRUE:
                 self.assertFalse(job_runs(expr, self.ctx(tick__outputs__act=a, publish__result=pub)), (pub, a))
         for a in self.NOT_TRUE + ("true",):  # the publication route is the other opener
@@ -6596,9 +6742,10 @@ class TickWorkAndAct(FailClosedFixture):
             self.assertEqual(outs.get("act"), want)
             for pub in self.PUBLISH_NOT_OK + ("success",):
                 with self.subTest(proof=proof, arm=arm, pub=pub):
-                    # positive controls: act=true with publication skipped; act=false with publication success
+                    # positive controls: act=true with publication skipped; act=false with publication success.
+                    # #1966 audit A8: a failed or cancelled publish (or none) opens nothing, whatever act says
                     self.assertEqual(job_runs(expr, self.with_tick(outs, publish__result=pub)),
-                                     want == "true" or pub == "success")
+                                     (want == "true" and pub == "skipped") or pub == "success")
         # a lost act scan output resolves to '' and only a successful publication opens the act job
         outs = job_outputs("tick", {"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true"})
         self.assertEqual(outs.get("act"), "")
@@ -6813,7 +6960,9 @@ class HandOffChain(FailClosedFixture):
                 sctx = {"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true", "steps.act.outputs.act": want}
                 outs = job_outputs("tick", sctx)
                 for pub in TickWorkAndAct.PUBLISH_NOT_OK:  # PROOF zero and publication skipped: only the scan opens act
-                    self.assertEqual(job_runs(expr, TickWorkAndAct.with_tick(outs, publish__result=pub)), want == "true")
+                    # #1966 audit A8: and only past a publish that was skipped (a failed or cancelled one opens nothing)
+                    self.assertEqual(job_runs(expr, TickWorkAndAct.with_tick(outs, publish__result=pub)),
+                                     want == "true" and pub == "skipped")
 
     def test_plan_and_chain_start_only_on_ready_exactly_true(self):
         # the sweep (plan.if / chain.if tick.ready): a ready tick, like act and fix
@@ -6895,7 +7044,7 @@ class HandOffChain(FailClosedFixture):
     def test_the_scope_hand_off_is_pinned(self):
         self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["scope"], "${{ steps.mode.outputs.scope }}")
         self.assertEqual(step(LANES_DOC, "tick", "mode")["env"]["IN_SCOPE"], "${{ needs.admit.outputs.scope }}")
-        self.assertEqual(readers("needs.admit.outputs.scope"), [("tick", "mode", "env IN_SCOPE")])
+        self.assertEqual(readers("needs.admit.outputs.scope"), [("tick", "mode", "env IN_SCOPE")] + ADMIT_READERS("SCOPE"))
         self.assertEqual(readers("steps.mode.outputs.scope"), [
             ("tick", self.SCOPED[0][1], "env SCOPE"), ("tick", "act", "env SCOPE"), ("tick", "plan", "env SCOPE"),
             ("tick", "plan", "if"), ("tick", "fix", "env SCOPE"), ("tick", "Publish mythos/final-gate", "if"),
@@ -6903,7 +7052,7 @@ class HandOffChain(FailClosedFixture):
         self.assertEqual(readers("needs.tick.outputs.scope"), [
             ("gate", "pass", "env SCOPE"), ("plan", None, "if"), ("publish", None, "if"), ("act", "proof", "env SCOPE"),
             ("act", ARM_STEP, "env SCOPE"), ("fix", "round", "env SCOPE"), ("chain", None, "if")])
-        for name, n in (("needs.admit.outputs.scope", 1), ("steps.mode.outputs.scope", 8), ("needs.tick.outputs.scope", 7)):
+        for name, n in (("needs.admit.outputs.scope", 13), ("steps.mode.outputs.scope", 8), ("needs.tick.outputs.scope", 7)):
             self.assertEqual(len(re.findall(re.escape(name) + r"\b", LANES_TEXT)), n, name)  # readers + the output map
         # every step that hands an Engine script the PR carries SCOPEPIN, the same text, before any Engine script runs
         found = sorted((job, step_key(st)) for _, job, st in steps_with_block("SCOPEPIN"))
@@ -6920,6 +7069,8 @@ class HandOffChain(FailClosedFixture):
             st = step(LANES_DOC, job, key)
             src = "${{ steps.mode.outputs.%s }}" if job == "tick" else "${{ needs.tick.outputs.%s }}"
             self.assertEqual((st["env"]["PR"], st["env"]["SCOPE"]), (src % "pr", src % "scope"), (job, key))
+            self.assertEqual((st["env"]["ADMIT_PR"], st["env"]["ADMIT_SCOPE"]),
+                             ("${{ needs.admit.outputs.pr }}", "${{ needs.admit.outputs.scope }}"), (job, key))  # A6
             run = st["run"]
             self.assertLess(run.index("# SCOPEPIN-END"), INVOKE.search(run).start(), (job, key))
 
@@ -7020,6 +7171,408 @@ class HandOffChain(FailClosedFixture):
                     for key in ("plan", "Publish mythos/final-gate"):
                         self.assertEqual(step_runs(step(LANES_DOC, "tick", key), sctx), not gone and pr == "",
                                          (pr, tlost, key))
+
+
+# ================================================================ #1966 audit round (r66h AUDIT.md A1-A11, S-a..S-d)
+# Engine's record times at ENGINE_SHA are isoformat(timespec=seconds) with the offset; its shas are head[:8].
+TIMES_OK = ("2026-12-17T01:02:03-07:00", "2026-12-17T01:02:03+05:30", "2026-01-01T00:00:00+00:00")
+TIMES_BAD = ("2026-12-17T01:02:03", "2026-12-17T01:02:03Z", "2026-12-17", "junk", "2026-12-17T01:02:03+0700",
+             "2026-12-17T01:02:03.123456-07:00", "2026-12-17T1:02:03-07:00", "26-12-17T01:02:03-07:00",
+             "2026-12-17T01:02:03-07", "x2026-12-17T01:02:03-07:00", "2026-12-17 01:02:03-07:00")
+SHAS_BAD = ("abcdef1", "abcdef123", "abcdef12" * 5, "ABCDEF12", "abcdeg12", "")
+ID_ERR = "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs\n"
+# prints FAKE_GONE_OUT, then replaces the step's record file $LANES_LOG/$FAKE_GONE with a directory: grep exits 2 on it
+GONE_SCRIPT = r"""import os, sys
+sys.stdout.write(os.environ.get("FAKE_GONE_OUT", ""))
+sys.stdout.flush()
+p = os.path.join(os.environ["LANES_LOG"], os.environ["FAKE_GONE"])
+os.unlink(p)
+os.mkdir(p)
+sys.exit(0)
+"""
+PRE_STUBS = {  # A11: the preflight heredocs' imports, failing on demand
+    "nogrok_exec.py": ("import os, sys\ndef launch_ok(run=False):\n    return os.environ.get('FAKE_LAUNCH_OK') == '1'\n"
+                       "if __name__ == '__main__':\n    print('selftest')\n    sys.exit(int(os.environ.get('FAKE_EXEC_RC', '0')))\n"),
+    "nogrok_final_gate.py": ("import os\ndef config():\n    return {'parallel': os.environ.get('FAKE_PARALLEL') == '1', "
+                             "'max_concurrent': 2}\ndef group_pidfd_ok():\n    return os.environ.get('FAKE_PIDFD') == '1'\n"),
+    "nogrok_probe_tools.py": ("import os\ndef claude_bin():\n    return 'claude'\ndef preflight(root, home, cbin, tag):\n"
+                              "    return os.environ.get('FAKE_PT_OK') == '1', ['boundary-x']\n"),
+}
+
+
+def tick_green(**outs):
+    """The step context of a green repo-wide pass tick with work of every kind and nothing busy; each
+    steps.<id>.outputs.<name> given as id__name=value replaced (None = the step never wrote it)."""
+    sctx = {"steps.mode.outputs.mode": "pass", "steps.mode.outputs.pr": "", "steps.mode.outputs.scope": "repo",
+            "steps.ready.outputs.ok": "true", "steps.scan.outputs.work": "true", "steps.act.outputs.act": "true",
+            "steps.plan.outputs.plan": "true", "steps.fix.outputs.fix": "true", "steps.busy.outputs.gate": "false",
+            "steps.busy.outputs.plan": "false", "steps.busy.outputs.fix": "false"}
+    for k, v in outs.items():
+        name = "steps." + k.replace("__", ".outputs.", 1)
+        sctx.pop(name, None)
+        if v is not None:
+            sctx[name] = v
+    return sctx
+
+
+def through_tick(sctx, **vals):
+    """green_ctx(**vals) whose needs.tick.outputs.* are exactly what the tick's real output map resolves sctx to."""
+    c = {k: v for k, v in green_ctx(**vals).items() if not k.startswith("needs.tick.outputs.")}
+    c.update({f"needs.tick.outputs.{k}": v for k, v in job_outputs("tick", sctx).items()})
+    return c
+
+
+class AuditChain(FailClosedFixture):
+    """#1966 audit round (r66h AUDIT.md): the whole hand-off admit -> tick -> gate -> plan -> publish -> act -> fix -> chain.
+    A1 plan=true only (Critic H6); A2 / A3 the plan scan's failed exit and its stdout-only, exactly-one work line
+    (Critic H3 / H4, Shield FB-24); A4 / A5 the gate and act scans' exit, grep errors and exact records (Critic H5 / S2,
+    Shield FB-17 / FB-18); A6 admit's own PR and scope at every scoped step and unscoped stage (Shield FB-14); A7 publish
+    needs a green gate (FB-22); A8 act needs gate and publish each succeeded or skipped (FB-23); A10 the busy enumeration
+    fails closed (FB-27); A11 the preflight checks hold under python -O (FB-28); S-b the tick scope is written after the
+    host call; S-c admit's fix / chain switches and act / chain mode. Every row runs the real step or the real `if:`."""
+    admit = AdmitBehaviour.admit
+    BASE = AdmitBehaviour.BASE
+
+    # ------------------------------------------------------------------ A1
+    def test_a1_the_plan_job_starts_only_on_plan_exactly_true_through_the_tick_map(self):
+        self.assertEqual(LANES_DOC["jobs"]["tick"]["outputs"]["plan"], "${{ steps.plan.outputs.plan }}")
+        expr = eval_if("plan")
+        self.assertTrue(job_runs(expr, through_tick(tick_green())))  # control: plan=true from the plan scan step
+        # never 'true' (GitHub's == ignores case, so TRUE would pass: the plan scan writes only true or false, A2 rows)
+        for v in TickWorkAndAct.NOT_TRUE + ("TRUE-x", "false ", "2"):
+            with self.subTest(plan=v):
+                self.assertFalse(job_runs(expr, through_tick(tick_green(plan__plan=v))))
+
+    # ------------------------------------------------------------------ A2 / A3
+    PLAN_ROWS = (  # (stdout, stderr, exit, plan, the warning it prints or None)
+        ("work=2\n", "", "0", "true", None),
+        ("work=2\n", "", "3", "false", "::warning title=Plan scan::failed (exit 3); no plan job this tick"),
+        ("work=2\n", "", "1", "false", "::warning title=Plan scan::failed (exit 1); no plan job this tick"),
+        ("", "work=2\n", "0", "false", "::warning title=Plan scan::0 work lines, not exactly one; no plan job this tick"),
+        ("work=0\n", "work=2\n", "0", "false", None),
+        ("work=2\nwork=2\n", "", "0", "false", "::warning title=Plan scan::2 work lines, not exactly one"),
+        ("work=0\nwork=2\n", "", "0", "false", "::warning title=Plan scan::2 work lines, not exactly one"),
+        ("work=2\nwork=0\n", "", "0", "false", "::warning title=Plan scan::2 work lines, not exactly one"),
+        ("work=0\n", "", "0", "false", None),
+        ("", "", "0", "false", "::warning title=Plan scan::0 work lines, not exactly one"),
+        ("note: 1 issue\nwork=3\n", "work=9\n", "0", "true", None),
+        # one whole work line beside lookalikes: only the whole line is read (the sed's own ^ and $ anchors)
+        ("xwork=5\nwork=2\n", "", "0", "true", None), ("work=2\nwork=7x\n", "", "0", "true", None),
+        ("xwork=5\nwork=0\n", "", "0", "false", None),
+    )
+
+    def test_a2_a3_the_plan_scan_takes_one_work_line_from_the_stdout_of_a_clean_run(self):
+        self.script("nogrok_engine_plan.py", ERR_SCRIPT)
+        expr = eval_if("plan")
+        for out, err, rc, want, warn in self.PLAN_ROWS:
+            with self.subTest(out=out, err=err, rc=rc):
+                r = self.run_named("tick", "plan", {"PR": "", "SCOPE": "repo", "HAS_WRITE_TOKEN": "true",
+                                                    "FAKE_STDOUT": out, "FAKE_STDERR": err, "FAKE_RC": rc})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(self.box.outputs(), {"plan": want})
+                self.assertEqual("::warning title=Plan scan::" in r.stdout, warn is not None, r.stdout)
+                if warn:
+                    self.assertIn(warn, r.stdout)
+                self.assertEqual(job_runs(expr, through_tick(tick_green(plan__plan=self.box.outputs()["plan"]))),
+                                 want == "true")
+        # the scan's stderr is kept in the private log and never parsed
+        with open(os.path.join(self.box.log, "plan-scan-err.log")) as f:
+            self.assertIn("work=9", f.read())
+
+    def test_a3_an_unreadable_plan_scan_log_is_no_plan_job(self):
+        self.script("nogrok_engine_plan.py", GONE_SCRIPT)
+        r = self.run_named("tick", "plan", {"PR": "", "SCOPE": "repo", "HAS_WRITE_TOKEN": "true",
+                                            "FAKE_GONE": "plan-scan.log", "FAKE_GONE_OUT": "work=2\n"})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.box.outputs(), {"plan": "false"})
+        self.assertIn("::warning title=Plan scan::its output cannot be read (grep exit 2); no plan job this tick", r.stdout)
+
+    # ------------------------------------------------------------------ A4 / A5 (gate scan)
+    def gate_opens(self, mode, outs_written):
+        sctx = {"steps.mode.outputs.mode": mode, "steps.ready.outputs.ok": "true", "steps.busy.outputs.gate": "false"}
+        sctx.update({f"steps.scan.outputs.{k}": v for k, v in outs_written.items()})
+        c = TickWorkAndAct.with_tick(job_outputs("tick", sctx), admit__outputs__mode=mode)
+        return job_runs(str(LANES_DOC["jobs"]["gate"]["if"]), c)
+
+    def test_a4_a_failed_gate_scan_fails_the_step_and_opens_no_gate(self):
+        self.script("nogrok_final_gate.py", ERR_SCRIPT)
+        for mode in ("pass", "dry-run"):
+            for rc in ("0", "1", "3"):
+                with self.subTest(mode=mode, rc=rc):
+                    r = self.run_named("tick", "scan", {"MODE": mode, "PR": "", "SCOPE": "repo",
+                                                        "FAKE_STDOUT": SCAN_REC + "\n", "FAKE_RC": rc})
+                    if rc == "0":  # control: the same record from a clean run opens the gate job
+                        self.assertEqual((r.returncode, self.box.outputs()), (0, {"work": "true"}), (r.stdout, r.stderr))
+                        self.assertTrue(self.gate_opens(mode, self.box.outputs()))
+                        continue
+                    self.assertEqual((r.returncode, self.box.outputs()), (1, {}), (r.stdout, r.stderr))
+                    self.assertIn(f"::error title=Scan::the final-gate scan exited {rc}; nothing counted, no gate job "
+                                  "this tick", r.stdout)
+                    self.assertNotIn("candidate(s)", r.stdout)
+                    self.assertFalse(self.gate_opens(mode, self.box.outputs()))
+
+    def test_a4_an_unreadable_gate_scan_record_file_fails_the_step(self):
+        self.script("nogrok_final_gate.py", GONE_SCRIPT)
+        r = self.run_named("tick", "scan", {"MODE": "pass", "PR": "", "SCOPE": "repo", "FAKE_GONE": "scan.log",
+                                            "FAKE_GONE_OUT": SCAN_REC + "\n"})
+        self.assertEqual((r.returncode, self.box.outputs()), (1, {}), (r.stdout, r.stderr))
+        self.assertIn("::error title=Scan::cannot read the scan's record file (grep exit 2, 2); no gate job this tick",
+                      r.stdout)
+        self.assertFalse(self.gate_opens("pass", self.box.outputs()))
+
+    @staticmethod
+    def record_rows(make):
+        """(scope, PR, record line, whether it counts) for one record shape: make(time, pr, sha) -> line."""
+        rows = [("repo", "", make(REC_TIME, "1958", "abcdef12"), True), ("repo", "", make(REC_TIME, "1959", "abcdef12"), True),
+                ("repo", "", make(REC_TIME, "1234567", "0123abcd"), True), ("repo", "", make(REC_TIME, "1", "abcdef12"), True),
+                ("repo", "", make(REC_TIME, "12345678", "abcdef12"), False), ("repo", "", make(REC_TIME, "0", "abcdef12"), False),
+                ("repo", "", make(REC_TIME, "01958", "abcdef12"), False),
+                ("pr", "1958", make(REC_TIME, "1958", "abcdef12"), True), ("pr", "1958", make(REC_TIME, "1959", "abcdef12"), False),
+                ("pr", "1958", make(REC_TIME, "195", "abcdef12"), False), ("pr", "1958", make(REC_TIME, "19580", "abcdef12"), False),
+                ("pr", "1958", make(REC_TIME, "1", "abcdef12"), False),
+                ("pr", "1234567", make(REC_TIME, "1234567", "abcdef12"), True),
+                ("pr", "1234567", make(REC_TIME, "123456", "abcdef12"), False)]
+        rows += [("repo", "", make(t, "1958", "abcdef12"), True) for t in TIMES_OK]
+        rows += [(s, p, make(t, p or "1958", "abcdef12"), False) for t in TIMES_BAD for s, p in (("repo", ""), ("pr", "1958"))]
+        rows += [(s, p, make(REC_TIME, p or "1958", sha), False) for sha in SHAS_BAD for s, p in (("repo", ""), ("pr", "1958"))]
+        return rows
+
+    def test_a5_the_gate_scan_counts_only_engines_exact_record(self):
+        self.script("nogrok_final_gate.py", ERR_SCRIPT)
+        for scope, pr, line, counts in self.record_rows(lambda t, p, s: f"{t} nogrok_final_gate: PR #{p} @ {s}: candidate"):
+            with self.subTest(scope=scope, pr=pr, line=line):
+                r = self.run_named("tick", "scan", {"MODE": "pass", "PR": pr, "SCOPE": scope, "FAKE_STDOUT": line + "\n"})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn(f"scan: {1 if counts else 0} candidate(s), ", r.stdout)
+                self.assertEqual(self.box.outputs(), {"work": "true" if counts else "false"})
+                self.assertEqual(self.gate_opens("pass", self.box.outputs()), counts)
+
+    # ------------------------------------------------------------------ A4 / A5 (act scan)
+    def act_opens(self, outs_written):
+        sctx = {"steps.mode.outputs.mode": "pass", "steps.ready.outputs.ok": "true"}
+        sctx.update({f"steps.act.outputs.{k}": v for k, v in outs_written.items()})
+        # every other act opener off: no publication (publish and gate skipped)
+        c = TickWorkAndAct.with_tick(job_outputs("tick", sctx), publish__result="skipped", gate__result="skipped")
+        return job_runs(eval_if("act"), c)
+
+    def test_a5_the_act_scan_counts_only_engines_exact_arm_record(self):
+        self.script("nogrok_engine_proof.py", ERR_SCRIPT)
+        self.script("nogrok_engine_arm.py", ARM_SCRIPT)
+        for scope, pr, line, counts in self.record_rows(lambda t, p, s: f"{t} engine_arm: PR #{p} @ {s}: ready to arm"):
+            with self.subTest(scope=scope, pr=pr, line=line):
+                r = self.run_named("tick", "act", {"PR": pr, "SCOPE": scope, "FAKE_STDOUT": "0\n", "FAKE_ARM_OUT": line + "\n"})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertIn(f"act: 0 PR(s) need a PROOF, {1 if counts else 0} ready to arm\n", r.stdout)
+                self.assertEqual(self.box.outputs(), {"act": "true" if counts else "false"})
+                self.assertEqual(self.act_opens(self.box.outputs()), counts)
+
+    def test_a4_an_unreadable_arm_record_file_fails_the_act_scan(self):
+        self.script("nogrok_engine_proof.py", ERR_SCRIPT)
+        self.script("nogrok_engine_arm.py", GONE_SCRIPT)
+        r = self.run_named("tick", "act", {"PR": "", "SCOPE": "repo", "FAKE_STDOUT": "0\n", "FAKE_GONE": "arm-scan.log",
+                                           "FAKE_GONE_OUT": ARM_REC + "\n"})
+        self.assertEqual((r.returncode, self.box.outputs()), (1, {}), (r.stdout, r.stderr))
+        self.assertIn("::error title=Act scan::cannot read the arm dry run's record file (grep exit 2); nothing counted",
+                      r.stdout)
+        self.assertFalse(self.act_opens(self.box.outputs()))
+
+    # ------------------------------------------------------------------ A6
+    ID_CASES = (  # (admit scope, admit PR, the step's scope, the step's PR, refused); None = admit's output is missing
+        ("pr", "1958", "pr", "1958", False), ("repo", "", "repo", "", False), ("pr", "1234567", "pr", "1234567", False),
+        ("pr", "1958", "pr", "1959", True),        # another valid PR number
+        ("pr", "1958", "pr", "195", True),         # cut down
+        ("pr", "1234567", "pr", "123456", True),
+        ("pr", "1958", "repo", "", True),          # the scope swapped to repo, the PR dropped
+        ("repo", "", "pr", "1958", True),          # a PR that admit never admitted
+        (None, None, "pr", "1958", True), (None, None, "repo", "", True), ("", "", "repo", "", True),
+        ("pr", None, "pr", "1958", True), (None, "1958", "pr", "1958", True), ("repo", "1958", "repo", "", True),
+    )
+
+    @staticmethod
+    def id_ctx(a_scope, a_pr, t_scope, t_pr):
+        ctx = {f"needs.admit.outputs.{k}": v for k, v in (("scope", a_scope), ("pr", a_pr)) if v is not None}
+        ctx.update({"steps.mode.outputs.scope": t_scope, "steps.mode.outputs.pr": t_pr,
+                    "needs.tick.outputs.scope": t_scope, "needs.tick.outputs.pr": t_pr})
+        return ctx
+
+    def test_a6_every_scoped_step_refuses_a_pr_or_scope_that_is_not_admits(self):
+        for _, _, script in HandOffChain.SCOPED:
+            self.script(script)
+        self.script("nogrok_engine_proof.py")
+        for a_scope, a_pr, t_scope, t_pr, refused in self.ID_CASES:
+            ctx = self.id_ctx(a_scope, a_pr, t_scope, t_pr)
+            for job, key, script in HandOffChain.SCOPED:
+                st = step(LANES_DOC, job, key)
+                # each value from the step's own env map (a lost output resolves to '', as on GitHub)
+                extra = {n: ctx.get(ref_of(st["env"][n]), "") for n in ("PR", "SCOPE", "ADMIT_PR", "ADMIT_SCOPE")}
+                with self.subTest(admit=(a_scope, a_pr), step=(t_scope, t_pr), job=job, key=key):
+                    r = self.run_named(job, key, dict(extra, FAKE_STDOUT="0\n"))
+                    if refused:
+                        self.assertEqual((r.returncode, r.stdout), (1, ID_ERR), r.stderr)
+                        self.assertEqual(self.argvs(), [])  # no Engine script ran
+                    else:
+                        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                        self.assertNotIn("title=Run scope", r.stdout)
+                        self.assertEqual(any(a[0] == script for a in self.argvs()), not (key == "plan" and t_pr))
+
+    def test_a6_the_unscoped_stages_need_admits_own_repo_scope(self):
+        for a_scope, a_pr, t_scope, t_pr, _ in self.ID_CASES:
+            want = a_scope == "repo" and not a_pr and t_scope == "repo" and t_pr == ""
+            c = green_ctx(admit__outputs__scope=a_scope, admit__outputs__pr=a_pr, tick__outputs__scope=t_scope,
+                          tick__outputs__pr=t_pr)
+            for job in ("plan", "publish", "chain"):
+                self.assertEqual(job_runs(eval_if(job), c), want, (job, a_scope, a_pr, t_scope, t_pr))
+
+    # ------------------------------------------------------------------ A7
+    def test_a7_publish_needs_a_gate_that_succeeded(self):
+        expr = eval_if("publish")
+        self.assertIn("needs.gate.result == 'success'", cond(LANES_DOC["jobs"]["publish"]))
+        self.assertTrue(job_runs(expr, green_ctx()))  # control: changed and pushed true, gate green
+        for res in ("failure", "cancelled", "skipped", "", None):
+            for needs_ok in (True, False):
+                with self.subTest(gate=res, needs_ok=needs_ok):
+                    self.assertFalse(job_runs(expr, green_ctx(gate__result=res), needs_ok=needs_ok))
+
+    # ------------------------------------------------------------------ A8
+    def test_a8_act_needs_gate_and_publish_each_succeeded_or_skipped(self):
+        expr = eval_if("act")
+        ok, bad = ("success", "skipped"), ("failure", "cancelled", "", None)
+        n = 0
+        for g in ok + bad:
+            for p in ok + bad:
+                for a in ("true", "false"):  # each act opener on its own: the act scan, or a publication
+                    want = g in ok and p in ok and (a == "true" or (p == "success" and g == "success"))
+                    n += want
+                    with self.subTest(gate=g, publish=p, act=a):
+                        self.assertEqual(job_runs(expr, green_ctx(gate__result=g, publish__result=p, tick__outputs__act=a)),
+                                         want)
+        self.assertEqual(n, 5)  # not vacuous: act=true past any green or skipped pair, act=false past two greens
+
+    # ------------------------------------------------------------------ A10
+    def busy(self, **fake):
+        return BusyBehaviour.busy(self, **fake)
+
+    def plant(self, tool, body):
+        p = os.path.join(self.box.bin, tool)
+        with open(p, "w") as f:
+            f.write(body)
+        os.chmod(p, 0o755)
+        self.addCleanup(lambda: os.path.exists(p) and os.remove(p))
+        return p
+
+    def assert_busy_red(self, r, out, msg):
+        self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn(f"::error title=In-flight check::{msg}; nothing gated, planned or fixed this run", r.stdout)
+        self.assertEqual((out.get("gate"), out.get("plan"), out.get("fix")), ("true", "true", "true"))
+        outs = job_outputs("tick", tick_green(busy__gate=out["gate"], busy__plan=out["plan"], busy__fix=out["fix"]))
+        for job in ("gate", "plan", "fix"):  # even past a job condition that forgot tick success
+            self.assertFalse(job_runs(str(LANES_DOC["jobs"][job]["if"]), TickWorkAndAct.with_tick(outs)), job)
+
+    def test_a10_an_empty_successful_listing_is_not_busy(self):
+        r, out = self.busy(FAKE_GH_RUNS="", FAKE_GH_JOBS="")
+        self.assertEqual((r.returncode, out), (0, {"gate": "false", "plan": "false", "fix": "false"}), (r.stdout, r.stderr))
+
+    def test_a10_a_malformed_run_id_marks_every_stage_busy_and_fails(self):
+        for runs in ("77\nx9\n", "-1\n", "7 7\n", "1e3\n", "*\n", "77\n../1\n"):
+            with self.subTest(runs=runs):
+                r, out = self.busy(FAKE_GH_RUNS=runs, FAKE_GH_JOBS="")
+                self.assert_busy_red(r, out, "a run id in the in_progress listing is not a number")
+
+    def test_a10_a_failed_id_listing_marks_every_stage_busy_and_fails(self):
+        # partial output, then the listing pipeline fails
+        self.plant("sort", "#!/bin/sh\necho 77\nexit 1\n")
+        r, out = self.busy(FAKE_GH_RUNS="77\n", FAKE_GH_JOBS="")
+        self.assert_busy_red(r, out, "cannot list the live run ids (exit 1)")
+
+    def test_a10_a_failed_classification_marks_every_stage_busy_and_fails(self):
+        self.plant("grep", "#!/bin/sh\nexit 2\n")
+        r, out = self.busy(FAKE_GH_RUNS="77\n", FAKE_GH_JOBS="tick\n")
+        self.assert_busy_red(r, out, "cannot classify the jobs of run 77 (grep exit 2)")
+
+    def test_a10_a_live_stage_is_still_found_by_its_whole_job_name(self):
+        for jobs, want in (("gate\n", ("true", "false", "false")), ("plan\nfix\n", ("false", "true", "true")),
+                           ("gates\nxplan\nfix x\n", ("false", "false", "false"))):
+            r, out = self.busy(FAKE_GH_RUNS="77\n78\n", FAKE_GH_JOBS=jobs)
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            self.assertEqual((out["gate"], out["plan"], out["fix"]), want, jobs)
+
+    # ------------------------------------------------------------------ A11
+    def test_a11_preflight_checks_hold_under_python_O(self):
+        # the rows are only meaningful if -O strips asserts on this interpreter
+        self.assertEqual(subprocess.run([sys.executable, "-O", "-c", "assert False"]).returncode, 0)
+        for rel, body in PRE_STUBS.items():
+            self.script(rel, body)
+        log = os.path.join(self.box.log, "preflight.log")
+        gate_rows = (({"FAKE_PARALLEL": "1", "FAKE_PIDFD": "1", "FAKE_PT_OK": "1"}, True),
+                     ({"FAKE_PARALLEL": "0", "FAKE_PIDFD": "0", "FAKE_PT_OK": "1"}, True),
+                     ({"FAKE_PARALLEL": "1", "FAKE_PIDFD": "0", "FAKE_PT_OK": "1"}, False),  # pidfd needed, missing
+                     ({"FAKE_PARALLEL": "0", "FAKE_PIDFD": "1", "FAKE_PT_OK": "0"}, False))  # Probe boundary fails
+        fix_rows = (({"FAKE_LAUNCH_OK": "1"}, True), ({"FAKE_LAUNCH_OK": "0"}, False))
+        for opt in (None, "1"):
+            for job, rows, done in (("gate", gate_rows, "Probe sandbox boundary: OK"), ("fix", fix_rows, "sandbox selftest: pass")):
+                for fake, ok in rows:
+                    with self.subTest(opt=opt, job=job, fake=fake):
+                        if os.path.exists(log):
+                            os.remove(log)
+                        env = dict(fake, PY=self.box.py, PYTHONOPTIMIZE=opt, NOGROK_HOME=self.box.root,
+                                   MYTHOS_DATA_ROOT=os.path.join(self.box.tmp, "pre"))
+                        r = self.run_named(job, "Preflight", env)
+                        self.assertEqual(r.returncode == 0, ok, (r.stdout, r.stderr, open(log).read()))
+                        text = open(log).read()
+                        self.assertEqual(done in text, ok, text)
+
+    # ------------------------------------------------------------------ S-b
+    def test_sb_the_tick_writes_its_scope_only_after_the_host_call(self):
+        self.script("engine_host.py")
+        r = self.run_named("tick", "mode", {"IN_MODE": "pass", "IN_PR": "", "IN_SCOPE": "repo", "FAKE_RC": "1"})
+        self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.box.outputs(), {})  # nothing at all: no scope without the mode and pr beside it
+        r = self.run_named("tick", "mode", {"IN_MODE": "pass", "IN_PR": "1958", "IN_SCOPE": "pr", "FAKE_STDOUT": "actions\n"})
+        self.assertEqual((r.returncode, self.box.outputs()), (0, {"mode": "pass", "pr": "1958", "scope": "pr"}))
+
+    # ------------------------------------------------------------------ S-c
+    def test_sc_admits_fix_and_chain_switches_open_and_close_their_jobs(self):
+        for var, job in (("MYTHOS_ENGINE_FIX", "fix"), ("MYTHOS_ENGINE_CHAIN", "chain")):
+            for val in ("on", "off", "", "ON", "yes", None):
+                with self.subTest(var=var, val=val):
+                    live = dict(AdmitBehaviour.LIVE, **({var: val} if val is not None else {}))
+                    r, gate = self.admit(live)
+                    self.assertEqual((r.returncode, gate.get("enabled")), (0, "true"), (r.stdout, r.stderr))
+                    admit_outs = job_outputs("admit", {f"steps.gate.outputs.{k}": v for k, v in gate.items()})
+                    self.assertEqual(admit_outs[job], "on" if val == "on" else "off")
+                    c = green_ctx(**{f"admit__outputs__{k}": v for k, v in admit_outs.items()})
+                    self.assertEqual(job_runs(eval_if(job), c), val == "on")
+
+    def test_sc_act_and_chain_need_the_tick_mode_pass(self):
+        for job in ("act", "chain"):
+            self.assertTrue(job_runs(eval_if(job), through_tick(tick_green())), job)
+            for mode in (None, "", "dry-run", "selftest", "off", "keyless", "pass ", " pass", "PASS-x", "passx", "pass|off"):
+                with self.subTest(job=job, mode=mode):
+                    self.assertFalse(job_runs(eval_if(job), through_tick(tick_green(mode__mode=mode))))
+
+
+class AuditPublishAfterGate(PersistFixture):
+    """#1966 audit A7 (Shield FB-22), behaviour: the gate's real persist step pushes and then exits 3 (apply exit 3). Its
+    outputs say changed and pushed, but the gate job failed: publish (the Gate App key) stays closed."""
+
+    def publish_opens(self, r, out):
+        gate_outs = job_outputs("gate", {"steps.pack.outputs.changed": "true", "steps.persist.outputs.pushed": out.get("pushed", "")})
+        res = "success" if r.returncode == 0 else "failure"
+        return job_runs(eval_if("publish"), green_ctx(gate__result=res, **{f"gate__outputs__{k}": v
+                                                                          for k, v in gate_outs.items()}))
+
+    def test_a7_a_persist_that_pushed_then_failed_publishes_nothing(self):
+        self.write("gate")
+        r, out = self.pack_and_persist("gate", {"FAKE_APPLY_RC": "3"})
+        self.assertEqual((r.returncode, out.get("pushed")), (3, "true"))
+        self.assertTrue(self.origin_has("data/gate/new.json"))
+        self.assertFalse(self.publish_opens(r, out))
+
+    def test_a7_control_a_clean_persist_opens_publish(self):
+        self.write("gate")
+        r, out = self.pack_and_persist("gate")
+        self.assertEqual((r.returncode, out.get("pushed")), (0, "true"), (r.stdout, r.stderr))
+        self.assertTrue(self.publish_opens(r, out))
 
 
 if __name__ == "__main__":

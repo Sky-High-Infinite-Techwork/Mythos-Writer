@@ -33,6 +33,13 @@ name: mythos-engine-lanes
 # empty PR. So a lost PR or a lost scope is refused, never read as repo-wide.
 # Shield FB-21: every job that reads the tick's outputs (gate, plan, publish, act, fix, chain) also needs a green tick:
 # outputs a tick wrote before it failed never start a job that holds a write credential.
+# #1966 audit (A1-A11): plan=true needs exactly one whole work=<n> line on the plan scan's stdout from a run that exited
+# 0; the gate scan fails the tick on a failed exit or an unreadable record file; the act and gate scans take only
+# Engine's exact record (an ISO-8601 seconds time with its offset, an 8-hex sha, and on a one-PR run that PR); every
+# scoped step and the unscoped stages re-check the PR and scope against admit's own outputs; publish needs a green gate,
+# and act a gate and a publish that succeeded or were skipped; no launcher puts a secret value in argv (names only); the
+# in-flight check fails closed on a failed listing or a malformed run id; the preflight checks are plain ifs (python -O
+# drops asserts).
 # A dry run writes and posts nothing anywhere: no engine-state, no check run, and no private log push either (its
 # full output stays on the runner; R6, Codex Shield S3).
 # R6 (Codex Shield S1): the lanes secrets reach only main. The lanes environment's deployment-branch policy is one
@@ -41,10 +48,13 @@ name: mythos-engine-lanes
 # R6 (Codex Shield S2): every git and gh this file's own shell runs with a token is /usr/bin/git or /usr/bin/gh in a
 # scrubbed env with no system or global git config and a fresh HOME (CLEANTOOLS).
 # R7 (Critic HARD-1, Shield F1): Engine scripts look gh and git up on PATH while they hold a token. Every step that hands
-# a token to an Engine script (Gate App key, publish, plan pass, PROOF, arm, fix push) runs "$PY" in env -i with PATH
+# a token to an Engine script (Gate App key, publish, plan pass, PROOF, arm, fix push) runs "$PY" in a scrubbed env with PATH
 # /usr/bin:/bin (the plan pass adds /usr/local/bin after them for node), a fresh HOME, no system or global git config,
 # a fixed list of non-secret settings and only that call's token (XPY). Every other step that runs Engine code holds no
 # token in its env when it does, and puts a dir of links to /usr/bin/git and /usr/bin/gh first on PATH (PATHPIN).
+# Shield FB-26 (#1966 audit A9): CLEANTOOLS and XPY pass every value by name, never in argv (any process on the runner
+# can read argv): a subshell stops exporting every name it does not keep, then execs the command through env -u _ (only
+# the fixed non-secret settings, PATH, HOME, LANG and git's, are arguments).
 # Either way an Engine script's gh and git are the system ones, never a tool in a dir an earlier step put on PATH.
 # R8 (Shield gate must-fix 1): Writer is public, so its job summaries are public. Every step that runs Engine code or a
 # model CLI outside XPY points GITHUB_STEP_SUMMARY at a file in its private log dir before any of them runs
@@ -139,19 +149,32 @@ jobs:
             exit 1
           fi
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # ENVPOLICY-BEGIN (R6, Codex Shield S1: the same text in lanes admit and keyless tests). GitHub hands the lanes
           # secrets only to a job whose ref passes the lanes environment's deployment-branch policy. It must be exactly one
@@ -359,7 +382,6 @@ jobs:
             pr) case "${IN_PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
-          echo "scope=$IN_SCOPE" >> "$GITHUB_OUTPUT"
           mode="$IN_MODE"
           pr="$IN_PR"
           host="$(/usr/bin/python3 code/scripts/engine_host.py 2>>"$LANES_LOG/mode.log")"
@@ -367,8 +389,11 @@ jobs:
             echo "::notice title=Engine host is $host::scripts/data/engine_host.json; this run gates and posts nothing"
             mode=off
           fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          {
+            echo "mode=$mode"
+            echo "pr=$pr"
+            echo "scope=$IN_SCOPE"
+          } >> "$GITHUB_OUTPUT"
 
       - name: State (engine-state branch)
         id: state
@@ -426,7 +451,7 @@ jobs:
               sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
             fi
           done
-          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
             sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
           fi
           for i in 1 2 3; do
@@ -526,6 +551,8 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ steps.mode.outputs.pr }}
           SCOPE: ${{ steps.mode.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -543,6 +570,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -570,6 +601,8 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ steps.mode.outputs.pr }}
           SCOPE: ${{ steps.mode.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -587,6 +620,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -607,9 +644,18 @@ jobs:
           # record file (arm-scan.log); its stderr and the PROOF count's stderr go to act-scan.log and never count. A record
           # is Engine's whole line at ENGINE_SHA (nogrok_engine_arm.py say(): "<time> engine_arm: PR #<n> @ <sha8>: ready to
           # arm"): a diagnostic, a longer line or a failed run never opens the act job, whatever it printed first.
+          # #1966 audit A4 / A5: the record is exact: an ISO-8601 seconds time with its offset, an 8-hex sha, and on a
+          # one-PR run (scope pr) that PR; any PR of 1 to 7 digits on a repo-wide run. A grep that cannot read the record
+          # file (exit 2 or more) fails the step: no act output, so no act job from this scan.
           prc=0; p="$("$PY" code/scripts/nogrok_engine_proof.py --count 2>>"$LANES_LOG/act-scan.log")" || prc=$?
           arc=0; "$PY" -u code/scripts/nogrok_engine_arm.py ${PR:+--pr "$PR"} >"$LANES_LOG/arm-scan.log" 2>>"$LANES_LOG/act-scan.log" || arc=$?
-          a="$(grep -cE '^[^ ]+ engine_arm: PR #[1-9][0-9]* @ [0-9a-f]+: ready to arm$' "$LANES_LOG/arm-scan.log" || true)"
+          tre='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}'
+          recpr='[1-9][0-9]{0,6}'
+          [ "${SCOPE-}" != pr ] || recpr="$PR"
+          grc=0; a="$(grep -cE "^$tre engine_arm: PR #$recpr @ [0-9a-f]{8}: ready to arm\$" "$LANES_LOG/arm-scan.log")" || grc=$?
+          if [ "$grc" -gt 1 ]; then
+            echo "::error title=Act scan::cannot read the arm dry run's record file (grep exit $grc); nothing counted"; exit 1
+          fi
           case "$p" in ''|*[!0-9]*) p=0 ;; esac
           case "$a" in ''|*[!0-9]*) a=0 ;; esac
           if [ "$prc" -ne 0 ]; then echo "act scan: PROOF count exit $prc; nothing counted"; p=0; fi
@@ -629,6 +675,8 @@ jobs:
           HAS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN != '' }}
           PR: ${{ steps.mode.outputs.pr }}
           SCOPE: ${{ steps.mode.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -646,6 +694,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -666,16 +718,28 @@ jobs:
           if [ -n "${PR:-}" ]; then
             echo "plan scan: one-PR run, not scanned"; echo "plan=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          # #1966 audit A2 / A3 (Critic H3 / H4, Shield FB-24): plan=true opens a job that holds the write token, so the
+          # count fails closed. Only the scan's stdout is parsed (plan-scan.log; its stderr goes to plan-scan-err.log, never
+          # read), only from a run that exited 0, and only when that stdout holds exactly one whole work=<n> line: a failed
+          # run, an unreadable log, no work line, or two of them (duplicate or conflicting) is no plan job.
           rc=0
-          "$PY" code/scripts/nogrok_engine_plan.py scan >"$LANES_LOG/plan-scan.log" 2>&1 || rc=$?
-          k="$(sed -n 's/^work=\([0-9][0-9]*\)$/\1/p' "$LANES_LOG/plan-scan.log" | tail -n 1)"
-          echo "plan scan: exit $rc, ${k:-0} issue(s) with work"
+          "$PY" code/scripts/nogrok_engine_plan.py scan >"$LANES_LOG/plan-scan.log" 2>>"$LANES_LOG/plan-scan-err.log" || rc=$?
+          grc=0; nw="$(grep -cE '^work=[0-9]+$' "$LANES_LOG/plan-scan.log")" || grc=$?
+          k=0
+          if [ "$rc" -eq 0 ] && [ "$grc" -eq 0 ] && [ "$nw" = 1 ]; then
+            k="$(sed -n 's/^work=\([0-9][0-9]*\)$/\1/p' "$LANES_LOG/plan-scan.log")"
+          fi
+          echo "plan scan: exit $rc, $k issue(s) with work"
           if [ "$rc" -ne 0 ]; then
             echo "::warning title=Plan scan::failed (exit $rc); no plan job this tick"; k=0
-          elif [ "${k:-0}" -gt 0 ] && [ "$HAS_WRITE_TOKEN" != true ]; then
+          elif [ "$grc" -gt 1 ]; then
+            echo "::warning title=Plan scan::its output cannot be read (grep exit $grc); no plan job this tick"; k=0
+          elif [ "$nw" != 1 ]; then
+            echo "::warning title=Plan scan::$nw work lines, not exactly one; no plan job this tick"; k=0
+          elif [ "$k" -gt 0 ] && [ "$HAS_WRITE_TOKEN" != true ]; then
             echo "::notice title=Plan lane off::MYTHOS_WRITE_TOKEN is not set: $k ready-to-plan issue(s) wait (drafts and grades post on the issue)"; k=0
           fi
-          echo "plan=$([ "${k:-0}" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "plan=$([ "$k" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       # Read only, no secret: is a Writer PR due an engine fix round (scripts/nogrok_autofix.py --count)? With the
       # autofix flag off (as shipped) it reads nothing and prints 0, so the fix job never starts.
@@ -687,6 +751,8 @@ jobs:
           FIX_ON: ${{ needs.admit.outputs.fix }}
           PR: ${{ steps.mode.outputs.pr }}
           SCOPE: ${{ steps.mode.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
         run: |
           set -uo pipefail
           # SUMMARYPIN-BEGIN (R8, Shield gate must-fix 1: the same text in every step that runs Engine code or a model CLI
@@ -704,6 +770,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -741,39 +811,67 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -787,7 +885,7 @@ jobs:
             xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
           }
           # XPY-END
-          xpy MYTHOS_GATE_APP_PRIVATE_KEY="${MYTHOS_GATE_APP_PRIVATE_KEY:-}" \
+          xpy MYTHOS_GATE_APP_PRIVATE_KEY \
             "$PY" code/scripts/actions_runtime.py gate-app --dir "$RUNNER_TEMP/gate-app" --app-id "$GATE_APP_ID" \
               --installation-id "$INSTALLATION_ID" >>"$LANES_LOG/gate-app.log" 2>&1
           echo "MYTHOS_GATE_APP_DIR=$RUNNER_TEMP/gate-app" >> "$GITHUB_ENV"
@@ -800,39 +898,67 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -864,7 +990,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; xpy "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
+          rc=0; xpy - "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
           echo "publish: exit $rc"; exit "$rc"
 
       - name: Selftest (reads, App token exchange; no write)
@@ -875,39 +1001,67 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -930,7 +1084,7 @@ jobs:
           # failed check would be masked by a later passing one (R2 must-fix 1). Its exit code is the step's.
           set +e
           ( set -e
-          xpy "$PY" - <<'EOF'
+          xpy - "$PY" - <<'EOF'
           import gh_ro, nogrok_gate_publish as P
           pulls = gh_ro.get(f"repos/{P.REPO}/pulls?state=open&per_page=100", paginate=True)
           assert isinstance(pulls, list), f"gh_ro read failed ({gh_ro.LAST_ERROR[0]})"
@@ -955,6 +1109,8 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ steps.mode.outputs.pr }}
           SCOPE: ${{ steps.mode.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
           MODE: ${{ steps.mode.outputs.mode }}
         run: |
           set -euo pipefail
@@ -973,6 +1129,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -992,9 +1152,22 @@ jobs:
           # Shield FB-18: a candidate is Engine's whole record line at ENGINE_SHA, on stdout (nogrok_final_gate.py say():
           # "<time> nogrok_final_gate: PR #<n> @ <sha8>: candidate"); stderr goes to scan-err.log and never counts, and a
           # longer line or any other text never opens the gate job
-          "$PY" code/scripts/nogrok_final_gate.py scan ${PR:+--pr "$PR"} >"$LANES_LOG/scan.log" 2>>"$LANES_LOG/scan-err.log"
-          n="$(grep -cE '^[^ ]+ nogrok_final_gate: PR #[1-9][0-9]* @ [0-9a-f]+: candidate$' "$LANES_LOG/scan.log" || true)"
-          w="$(grep -c ': waiting (' "$LANES_LOG/scan.log" || true)"
+          # #1966 audit A4 / A5: a scan that exits non-zero fails the step (no work output, whatever it printed first);
+          # the record is exact (an ISO-8601 seconds time with its offset, an 8-hex sha, and on a one-PR run that PR); a
+          # grep that cannot read the record file (exit 2 or more) fails the step too.
+          rc=0
+          "$PY" code/scripts/nogrok_final_gate.py scan ${PR:+--pr "$PR"} >"$LANES_LOG/scan.log" 2>>"$LANES_LOG/scan-err.log" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Scan::the final-gate scan exited $rc; nothing counted, no gate job this tick"; exit 1
+          fi
+          tre='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}'
+          recpr='[1-9][0-9]{0,6}'
+          [ "${SCOPE-}" != pr ] || recpr="$PR"
+          grc=0; n="$(grep -cE "^$tre nogrok_final_gate: PR #$recpr @ [0-9a-f]{8}: candidate\$" "$LANES_LOG/scan.log")" || grc=$?
+          wrc=0; w="$(grep -c ': waiting (' "$LANES_LOG/scan.log")" || wrc=$?
+          if [ "$grc" -gt 1 ] || [ "$wrc" -gt 1 ]; then
+            echo "::error title=Scan::cannot read the scan's record file (grep exit $grc, $wrc); no gate job this tick"; exit 1
+          fi
           echo "scan: $n candidate(s), $w waiting"
           [ "$n" -gt 0 ] || echo "no candidate ($w waiting): no gate job this tick"
           echo "work=$([ "$n" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
@@ -1018,25 +1191,43 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           if [ "$MODE" != pass ]; then
             echo "in flight elsewhere: not checked (mode $MODE writes no state)"
             { echo "gate=false"; echo "plan=false"; echo "fix=false"; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          busy_fail() {
+            echo "::error title=In-flight check::$1; nothing gated, planned or fixed this run"
+            { echo "gate=true"; echo "plan=true"; echo "fix=true"; } >> "$GITHUB_OUTPUT"
+            exit 1
+          }
           gate=false; plan=false; fix=false
           live='select(.status=="queued" or .status=="in_progress" or .status=="waiting" or .status=="pending" or .status=="requested")'
           # Every live run, by status (not the newest page of all runs: a long gate run must never fall off it).
@@ -1049,19 +1240,32 @@ jobs:
               { echo "gate=true"; echo "plan=true"; echo "fix=true"; } >> "$GITHUB_OUTPUT"
               exit 1
             fi
+            # Shield FB-27 (#1966 audit A10): a run id is digits only; anything else marks every stage busy (red)
+            case "$got" in *[!0-9$'\n']*) busy_fail "a run id in the $st listing is not a number" ;; esac
             ids="$ids $got"
           done
-          # shellcheck disable=SC2086  # $ids is a space-separated list of numeric run ids
-          for id in $(printf '%s\n' $ids | sort -u); do
+          # The id list and each classification are checked, never read as "nothing in flight": a failed listing or a grep
+          # error marks every stage busy and fails the tick, like a failed read above.
+          lrc=0
+          # shellcheck disable=SC2086  # $ids is a space-separated list of numeric run ids (each checked above)
+          idlist="$(printf '%s\n' $ids | sort -u)" || lrc=$?
+          [ "$lrc" -eq 0 ] || busy_fail "cannot list the live run ids (exit $lrc)"
+          for id in $idlist; do
+            case "$id" in *[!0-9]*) busy_fail "run id $id is not a number" ;; esac
             if ! names="$(gh api --paginate "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq ".jobs[]|$live|.name" \
                   2>>"$LANES_LOG/busy.log")"; then
               echo "::error title=In-flight check::cannot read the jobs of run $id; nothing gated, planned or fixed this run"
               { echo "gate=true"; echo "plan=true"; echo "fix=true"; } >> "$GITHUB_OUTPUT"
               exit 1
             fi
-            if printf '%s\n' "$names" | grep -x gate >/dev/null; then gate=true; fi
-            if printf '%s\n' "$names" | grep -x plan >/dev/null; then plan=true; fi
-            if printf '%s\n' "$names" | grep -x fix >/dev/null; then fix=true; fi
+            for stage in gate plan fix; do
+              grc=0; printf '%s\n' "$names" | grep -x "$stage" >/dev/null || grc=$?
+              case "$grc" in
+                0) printf -v "$stage" true ;;
+                1) ;;
+                *) busy_fail "cannot classify the jobs of run $id (grep exit $grc)" ;;
+              esac
+            done
           done
           echo "in flight elsewhere: gate=$gate plan=$plan fix=$fix"
           { echo "gate=$gate"; echo "plan=$plan"; echo "fix=$fix"; } >> "$GITHUB_OUTPUT"
@@ -1136,19 +1340,32 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
@@ -1311,19 +1528,32 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
@@ -1633,7 +1863,7 @@ jobs:
               sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
             fi
           done
-          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
             sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
           fi
           for i in 1 2 3; do
@@ -1712,15 +1942,19 @@ jobs:
           # runner fault: fail the job instead (nothing gated).
           "$PY" nogrok_exec.py --selftest
           "$PY" - <<'EOF'
+          import sys
           import nogrok_final_gate as F
           cfg, ok = F.config(), F.group_pidfd_ok()
           print(f"final_gate.json parallel={cfg['parallel']} max_concurrent={cfg['max_concurrent']}; group pidfd ok={ok}")
-          assert ok or not cfg["parallel"], "parallel mode needs Linux >= 6.9 group pidfd signals; nothing gated"
+          # #1966 audit A11 (Shield FB-28): an if, not an assert (python -O or PYTHONOPTIMIZE strips asserts)
+          if not (ok or not cfg["parallel"]):
+              print("parallel mode needs Linux >= 6.9 group pidfd signals; nothing gated", file=sys.stderr)
+              sys.exit(1)
           EOF
           # The sandboxed Probe's own boundary check (no model), on a dummy tip: a runner fault fails the job here
           # instead of writing a high-risk Probe BLOCK (sandbox-failed) during a live pass.
           "$PY" - <<'EOF'
-          import os, tempfile
+          import os, sys, tempfile
           import nogrok_probe_tools as PT
           root = tempfile.mkdtemp(prefix="ngp-pre-")
           os.mkdir(os.path.join(root, "tip"), 0o755)
@@ -1731,7 +1965,9 @@ jobs:
                   f.write(data)
           ok, fails = PT.preflight(root, os.path.realpath(os.environ["NOGROK_HOME"]), PT.claude_bin(),
                                    "fg-actions-preflight")
-          assert ok, "Probe sandbox boundary: " + "; ".join(fails[:8])
+          if not ok:  # not an assert (A11): python -O strips those
+              print("Probe sandbox boundary: " + "; ".join(fails[:8]), file=sys.stderr)
+              sys.exit(1)
           print("Probe sandbox boundary: OK")
           EOF
           ) >>"$LANES_LOG/preflight.log" 2>&1
@@ -1801,6 +2037,8 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ needs.tick.outputs.pr }}
           SCOPE: ${{ needs.tick.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
           MODE: ${{ needs.tick.outputs.mode }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
@@ -1820,6 +2058,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -1836,19 +2078,32 @@ jobs:
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
@@ -1950,19 +2205,32 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
@@ -2125,19 +2393,32 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
@@ -2329,6 +2610,7 @@ jobs:
       !cancelled() && needs.tick.result == 'success' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' && needs.tick.outputs.plan == 'true' &&
       needs.tick.outputs.scope == 'repo' &&
       needs.tick.outputs.pr == '' &&
+      needs.admit.outputs.scope == 'repo' && needs.admit.outputs.pr == '' &&
       needs.tick.outputs.plan_busy == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -2428,7 +2710,7 @@ jobs:
               sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
             fi
           done
-          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
             sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
           fi
           for i in 1 2 3; do
@@ -2512,39 +2794,67 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -2596,7 +2906,7 @@ jobs:
           notes=""
           [ "${PLAN_CLAUDE_LOGIN:-}" != failed ] || notes=--notes-only
           rc=0
-          xpy_model MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" \
+          xpy_model MYTHOS_WRITE_TOKEN \
             timeout -s TERM -k 120 "${left}m" "$PY" -u code/scripts/nogrok_engine_plan.py run --live $notes \
             >>"$LANES_LOG/plan-pass.log" 2>&1 || rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
@@ -2660,19 +2970,32 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
@@ -2835,19 +3158,32 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
@@ -3029,11 +3365,14 @@ jobs:
   publish:
   # Posts mythos/final-gate for this run's gate verdicts, only after the gate job pushed them to engine-state
   # (gate.outputs.pushed), so the check run never reads an engine-state that lacks them.
+  # #1966 audit A7 (Shield FB-22): and only after a gate job that succeeded: a persist that pushed and then failed
+  # (apply exit 3), or a gate that failed or was cancelled after its push, posts nothing with the Gate App key.
     needs: [admit, tick, gate]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.tick.outputs.pr == '' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true' &&
-      needs.tick.result == 'success' && needs.tick.outputs.scope == 'repo'
+      needs.tick.result == 'success' && needs.tick.outputs.scope == 'repo' && needs.gate.result == 'success' &&
+      needs.admit.outputs.scope == 'repo' && needs.admit.outputs.pr == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: lanes
@@ -3102,7 +3441,7 @@ jobs:
               sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
             fi
           done
-          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
             sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
           fi
           for i in 1 2 3; do
@@ -3125,39 +3464,67 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -3171,7 +3538,7 @@ jobs:
             xpy_run "$xlink:/usr/bin:/bin:/usr/local/bin" "$@"
           }
           # XPY-END
-          xpy MYTHOS_GATE_APP_PRIVATE_KEY="${MYTHOS_GATE_APP_PRIVATE_KEY:-}" \
+          xpy MYTHOS_GATE_APP_PRIVATE_KEY \
             "$PY" code/scripts/actions_runtime.py gate-app --dir "$RUNNER_TEMP/gate-app" --app-id "$GATE_APP_ID" \
               --installation-id "$INSTALLATION_ID" >>"$LANES_LOG/gate-app.log" 2>&1
           echo "MYTHOS_GATE_APP_DIR=$RUNNER_TEMP/gate-app" >> "$GITHUB_ENV"
@@ -3183,39 +3550,67 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -3247,7 +3642,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; xpy "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
+          rc=0; xpy - "$PY" -u code/scripts/nogrok_gate_publish.py --live >>"$LANES_LOG/publish.log" 2>&1 || rc=$?
           echo "publish: exit $rc"; exit "$rc"
 
       - name: WAKE lines (annotations only; the next tick's publish persists its alert record)
@@ -3327,19 +3722,32 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
@@ -3525,13 +3933,17 @@ jobs:
   # contents: read, no model, no other secret, writes nothing to engine-state: GitHub holds the state (a PROOF comment
   # on the tip; auto_merge on the PR). Runs after the gate job (which persists its own state in-job) and publish, so
   # it reads the newest engine-state and the check run publish just posted. Same host / ready gate as every live step.
+  # #1966 audit A8 (Shield FB-23): a gate or publish that failed or was cancelled (or has no result) opens no act job,
+  # by either route; the publication route also needs a gate that succeeded.
 
 
     needs: [admit, tick, gate, publish]
     if: >-
       needs.admit.result == 'success' && needs.admit.outputs.enabled == 'true' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
-      (needs.tick.outputs.act == 'true' || needs.publish.result == 'success') &&
+      (needs.gate.result == 'success' || needs.gate.result == 'skipped') &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      (needs.tick.outputs.act == 'true' || (needs.publish.result == 'success' && needs.gate.result == 'success')) &&
       needs.tick.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -3604,7 +4016,7 @@ jobs:
               sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
             fi
           done
-          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
             sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
           fi
           for i in 1 2 3; do
@@ -3628,6 +4040,8 @@ jobs:
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
           PR: ${{ needs.tick.outputs.pr }}
           SCOPE: ${{ needs.tick.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
@@ -3640,41 +4054,73 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -3706,7 +4152,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_engine_proof.py --post ${PR:+--pr "$PR"} \
+          rc=0; xpy MYTHOS_WRITE_TOKEN "$PY" -u code/scripts/nogrok_engine_proof.py --post ${PR:+--pr "$PR"} \
             >>"$LANES_LOG/proof.log" 2>&1 || rc=$?
           echo "proof: exit $rc"; exit "$rc"
 
@@ -3717,6 +4163,8 @@ jobs:
           MYTHOS_WRITE_TOKEN: ${{ secrets.MYTHOS_WRITE_TOKEN }}
           PR: ${{ needs.tick.outputs.pr }}
           SCOPE: ${{ needs.tick.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
@@ -3729,41 +4177,73 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -3795,7 +4275,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} \
+          rc=0; xpy MYTHOS_WRITE_TOKEN "$PY" -u code/scripts/nogrok_engine_arm.py --live ${PR:+--pr "$PR"} \
             >>"$LANES_LOG/arm.log" 2>&1 || rc=$?
           echo "arm: exit $rc"; exit "$rc"
 
@@ -3859,19 +4339,32 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
@@ -4174,7 +4667,7 @@ jobs:
               sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"
             fi
           done
-          if grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
             sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"
           fi
           for i in 1 2 3; do
@@ -4227,8 +4720,11 @@ jobs:
           ( set -e
           uname -r
           "$PY" - <<'EOF'
+          import sys
           import nogrok_exec as E
-          assert E.launch_ok(run=True), "nogrok_exec sandbox selftest failed; no fix round"
+          if not E.launch_ok(run=True):  # #1966 audit A11 (Shield FB-28): not an assert (python -O strips those)
+              print("nogrok_exec sandbox selftest failed; no fix round", file=sys.stderr)
+              sys.exit(1)
           print("sandbox selftest: pass")
           EOF
           ) >>"$LANES_LOG/preflight.log" 2>&1
@@ -4284,6 +4780,8 @@ jobs:
           MYTHOS_DATA_ROOT: ${{ github.workspace }}/state
           PR: ${{ needs.tick.outputs.pr }}
           SCOPE: ${{ needs.tick.outputs.scope }}
+          ADMIT_PR: ${{ needs.admit.outputs.pr }}
+          ADMIT_SCOPE: ${{ needs.admit.outputs.scope }}
           CONTROL: ${{ secrets.MYTHOS_CONTROL_READ_TOKEN }}
         run: |
           set -uo pipefail
@@ -4302,6 +4800,10 @@ jobs:
             pr) case "${PR-}" in ''|0*|*[!0-9]*|????????*) false ;; esac ;;
             *) false ;;
           esac || { echo "::error title=Run scope::the run scope is missing or does not match its PR; nothing runs"; exit 1; }
+          # #1966 audit A6 (Shield FB-14 downstream): and both are admit's own, exactly (ADMIT_PR and ADMIT_SCOPE are admit's
+          # job outputs): another valid PR number, a cut-down one, or a scope swapped to repo on the way is refused.
+          [ "${SCOPE-}" = "${ADMIT_SCOPE-}" ] && [ "${PR-}" = "${ADMIT_PR-}" ] \
+            || { echo "::error title=Run scope::the PR or scope is not the one admit admitted; nothing runs"; exit 1; }
           # SCOPEPIN-END
           # PATHPIN-BEGIN (R7, Critic HARD-1 / Shield F1: the same text in every step that runs Engine code with no token).
           # Engine scripts look gh and git up on PATH, and engine-setup (fix kind) puts the cached npm bin dir first on PATH.
@@ -4318,19 +4820,32 @@ jobs:
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
@@ -4392,39 +4907,67 @@ jobs:
           fi
           if [ ! -f "$RUNNER_TEMP/fix-stage/round.json" ]; then echo "no staged round: nothing to push"; exit 0; fi
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in a scrubbed env: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
           # config, the non-secret Engine settings below when set, and only the one token the call names.
+          # Shield FB-26: every value passes by name, never in argv: the first argument names the call's token (- for none);
+          # a subshell stops exporting every name it does not keep and every function, exports the kept names and the token
+          # (empty when unset), and execs the command through env -u _ with the fixed non-secret settings.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
-            local xpath="$1" v
+            local xpath="$1" xtok="$2" v
             local keep=()
-            shift
+            shift 2
+            [ "$xtok" != - ] || xtok=""
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
                 CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
-              [ -z "${!v+x}" ] || keep+=("$v=${!v}")
+              [ -z "${!v+x}" ] || keep+=("$v")
             done
-            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-              GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
+            [ -z "$xtok" ] || keep+=("$xtok")
+            ( for v in $(compgen -e); do
+                case " ${keep[*]} " in *" $v "*) ;; *) export -n "${v?}" || exit 1 ;; esac
+              done
+              for v in $(compgen -A function); do unset -f "$v"; done
+              for v in "${keep[@]}"; do export "${v?}"; done
+              [ -z "$xtok" ] || export "$xtok=${!xtok-}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' v; do
+                v="${v%%=*}"; [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$v")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 "$@" )
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
           xpy() { xpy_run /usr/bin:/bin "$@"; }
@@ -4456,7 +4999,7 @@ jobs:
           }
           # HOSTCHECK-END
           still_writer || exit 0
-          rc=0; xpy MYTHOS_WRITE_TOKEN="${MYTHOS_WRITE_TOKEN:-}" "$PY" -u code/scripts/nogrok_autofix.py --push "$RUNNER_TEMP/fix-stage" \
+          rc=0; xpy MYTHOS_WRITE_TOKEN "$PY" -u code/scripts/nogrok_autofix.py --push "$RUNNER_TEMP/fix-stage" \
             >>"$LANES_LOG/fix-push.log" 2>&1 || rc=$?
           echo "fix push: exit $rc"; exit "$rc"
 
@@ -4532,19 +5075,32 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # HOSTCHECK-BEGIN (R6, Codex Critic C2: the same text before every pass, state push, publish, PROOF, arm and fix
           # push). A rollback (MYTHOS_LANES_HOST back to engine) can land while this run is in flight (a gate runs for hours):
@@ -4707,19 +5263,32 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           # The data repo must be a private SkyyPlayz repo, read back with the data token (full name, visibility, owner),
           # before anything private is pushed to it. A failed read, a public repo or another owner stops the step.
@@ -4908,6 +5477,7 @@ jobs:
       !cancelled() && needs.admit.outputs.chain == 'on' && needs.tick.outputs.mode == 'pass' && needs.tick.outputs.ready == 'true' &&
       needs.tick.result == 'success' && needs.tick.outputs.scope == 'repo' &&
       needs.tick.outputs.pr == '' &&
+      needs.admit.outputs.scope == 'repo' && needs.admit.outputs.pr == '' &&
       contains(fromJSON('["success","skipped"]'), needs.publish.result) &&
       contains(fromJSON('["success","skipped"]'), needs.act.result) &&
       ((needs.gate.result == 'success' && needs.gate.outputs.changed == 'true' && needs.gate.outputs.pushed == 'true') ||
@@ -4938,19 +5508,32 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
+          # Shield FB-26: by name, never by value (argv is readable by any process on the runner): a subshell stops
+          # exporting every other name and every function, then execs the tool via env -u _ with the fixed settings.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
+          xenv() {
+            local xkeep="$1" xv
+            shift
+            ( for xv in $(compgen -e); do [ "$xv" = "$xkeep" ] || export -n "${xv?}" || exit 1; done
+              for xv in $(compgen -A function); do unset -f "$xv"; done
+              [ -z "${!xkeep+x}" ] || export "${xkeep?}"
+              xu=()  # an inherited entry whose name bash cannot hold (a.b, x-y) still passes through bash: env -u drops it
+              while IFS= read -r -d '' xv; do
+                xv="${xv%%=*}"; [[ $xv =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || xu+=(-u "$xv")
+              done < "/proc/$$/environ"
+              exec /usr/bin/env -u _ "${xu[@]}" PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+                GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@" )
+          }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
-          git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
+          git() { xenv DATA_TOKEN /usr/bin/git "$@"; }
           # shellcheck disable=SC2329
-          gh() { xenv ${GH_TOKEN+"GH_TOKEN=$GH_TOKEN"} /usr/bin/gh "$@"; }
+          gh() { xenv GH_TOKEN /usr/bin/gh "$@"; }
           # CLEANTOOLS-END
           gh workflow run mythos-engine-lanes.yml --repo "$REPO" --ref main -f mode=pass -f chained=true
 
