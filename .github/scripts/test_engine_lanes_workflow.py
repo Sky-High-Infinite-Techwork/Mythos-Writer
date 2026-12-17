@@ -18,10 +18,12 @@ import py_compile
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import warnings
@@ -1559,6 +1561,38 @@ class AdmitBehaviour(Sandboxed):
         self.assertEqual((out.get("chain"), out.get("fix")), ("off", "off"))
         r, out = self.admit(dict(self.LIVE, MYTHOS_ENGINE_CHAIN="on", MYTHOS_ENGINE_FIX="on"))
         self.assertEqual((out.get("chain"), out.get("fix")), ("on", "on"))
+
+    def test_repo_and_ref_must_match_exactly_not_by_prefix(self):
+        # Shield FB-2 (W_repo_prefix / W_ref_prefix): a name that only starts with the Writer repo or main is refused
+        # before any token is used; everything else here is valid, so a prefix match would admit.
+        for kw, why in (({"REPO": WRITER + "-extra"}, "reject: repository"), ({"REPO": WRITER + "2"}, "reject: repository"),
+                        ({"REF": "refs/heads/main-extra"}, "reject: ref is not main"),
+                        ({"REF": "refs/heads/main/x"}, "reject: ref is not main")):
+            with self.subTest(**kw):
+                open(self.box.ghlog, "w").close()
+                r, out = self.admit(self.LIVE, **kw)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn(why, r.stderr)
+                self.assertNotIn("enabled", out)
+                self.assertEqual(open(self.box.ghlog).read(), "")  # no gh call (and no token) before the refusal
+        r, out = self.admit(self.LIVE)  # the exact values admit
+        self.assertEqual((r.returncode, out.get("enabled")), (0, "true"))
+
+    def test_lanes_host_must_be_exactly_writer(self):
+        # Shield FB-3 (W_host_prefix): plain values that only start with writer (or differ in case) are a green no-op
+        # that never reaches the data-repo check; exactly writer admits and reads the data repo.
+        for host in ("writer-old", "writer2", "writer.", "Writer", "WRITER"):
+            with self.subTest(host=host):
+                open(self.box.ghlog, "w").close()
+                r, out = self.admit(dict(self.LIVE, MYTHOS_LANES_HOST=host))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertNotIn("enabled", out)
+                self.assertIn(f"MYTHOS_LANES_HOST is {host}, not writer", r.stdout)
+                self.assertNotIn(f"repos/{OPS}", open(self.box.ghlog).read())
+        open(self.box.ghlog, "w").close()
+        r, out = self.admit(self.LIVE)
+        self.assertEqual((r.returncode, out.get("enabled")), (0, "true"))
+        self.assertIn(f"api repos/{OPS} --jq", open(self.box.ghlog).read())
 
     def test_keyless_admit_rejects_other_repo_ref_event(self):
         st = step(KEYLESS_DOC, "admit", "gate")
@@ -5743,7 +5777,14 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         return runs.pop()
 
-    def run_step(self, files, apt_fail_times=0, symlink=None):
+    # apt-get's own output can carry mirror URLs, proxy details and paths: the stub prints these markers on both
+    # streams on every try, and no row may see them in the step's (public) output (Shield FB-8).
+    APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
+
+    def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False):
+        """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
+        end only once something has opened it for reading (a non-blocking open fails until then), records that, and
+        feeds it a Microsoft line, so a read attempt is seen and never hangs the row (self.fifo_reads)."""
         root = tempfile.mkdtemp(prefix="apt-step-")
         self.addCleanup(shutil.rmtree, root, True)
         apt = os.path.join(root, "apt")
@@ -5753,16 +5794,23 @@ class AptSourcesStepTests(unittest.TestCase):
                 f.write(content)
         if symlink:
             os.symlink(os.path.join(apt, symlink[1]), os.path.join(apt, symlink[0]))
+        for rel in dirs:
+            os.makedirs(os.path.join(apt, rel))
+        for rel in fifos:
+            os.mkfifo(os.path.join(apt, rel))
         binn = os.path.join(root, "bin")
         os.makedirs(binn)
         log = os.path.join(root, "calls.log")
         stubs = {
             "sudo": '#!/bin/bash\nexec "$@"\n',
             "apt-get": ('#!/bin/bash\necho "apt-get $*" >> "$APT_CALLS"\n'
+                        f'echo "{self.APT_OUT_MARK}"\necho "{self.APT_ERR_MARK}" >&2\n'
                         'n=$(grep -c "^apt-get" "$APT_CALLS")\n'
                         'if [ "$n" -le "$' + '{APT_FAIL_TIMES:-0}" ]; then echo "E: 403" >&2; exit 100; fi\nexit 0\n'),
             "sleep": '#!/bin/bash\necho "sleep $*" >> "$APT_CALLS"\nexit 0\n',
         }
+        if fail_sed:
+            stubs["sed"] = '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\nexit 4\n'
         for name, text in stubs.items():
             p = os.path.join(binn, name)
             with open(p, "w") as f:
@@ -5772,10 +5820,37 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn("/etc/apt", script)
         env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log,
                "APT_FAIL_TIMES": str(apt_fail_times)}
-        # GitHub's default run shell is bash -e {0}; pipefail is added by the step's own set line.
-        r = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
-                           env=env, capture_output=True, text=True, timeout=60)
+        self.fifo_reads, done = [], threading.Event()
+
+        def watch():
+            while not done.is_set():
+                for rel in fifos:
+                    if rel in self.fifo_reads:
+                        continue
+                    try:
+                        fd = os.open(os.path.join(apt, rel), os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:  # ENXIO: no reader yet; ENOENT: moved away
+                        continue
+                    self.fifo_reads.append(rel)
+                    try:
+                        os.write(fd, self.MS_LIST.encode())
+                    except OSError:
+                        pass
+                    os.close(fd)
+                done.wait(0.01)
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            # GitHub's default run shell is bash -e {0}; pipefail is added by the step's own set line.
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                               env=env, capture_output=True, text=True, timeout=60)
+        finally:
+            done.set()
+            watcher.join(5)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
+        for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
+            self.assertNotIn(mark, r.stdout + r.stderr)
         return r, calls, apt
 
     MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
@@ -5796,6 +5871,8 @@ class AptSourcesStepTests(unittest.TestCase):
             self.assertEqual(f.read(), self.UB_LIST + "# deb https://packages.microsoft.com/repos/y noble main\n")
         self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
         self.assertIn("apt: switched off ms2.sources", r.stdout)
+        # Critic H2 (L401 && -> ||): the message follows a sed that worked
+        self.assertIn("apt: commented out the Microsoft line in sources.list", r.stdout)
         self.assertEqual(calls, ["apt-get update -q"])
         self.assertIn("apt-get update: ok (try 1)", r.stdout)
 
@@ -5805,6 +5882,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d/link.list")))
         self.assertTrue(os.path.exists(os.path.join(apt, "sources.list.d/real.list.disabled-mythos")))
+        self.assertEqual(calls, ["apt-get update -q"])
 
     def test_no_microsoft_source_changes_nothing(self):
         r, calls, apt = self.run_step({"sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
@@ -5814,6 +5892,82 @@ class AptSourcesStepTests(unittest.TestCase):
         with open(os.path.join(apt, "sources.list")) as f:
             self.assertEqual(f.read(), self.UB_LIST)
         self.assertNotIn("switched off", r.stdout)
+        self.assertNotIn("commented out", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_a_failed_sed_prints_no_success_message(self):
+        # Shield INFO-5 (L401 && -> ||): when the sources.list edit fails, no "commented out" line, and the step goes on
+        line = "deb https://packages.microsoft.com/repos/y noble main\n"
+        r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line}, fail_sed=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("commented out", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["sed", "apt-get"])
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + line)
+
+    def test_only_the_packages_microsoft_com_host_in_list_and_sources_files_is_selected(self):
+        # Critic H1 / Shield FB-7 (W_apt_glob_wide, W_apt_host_short, W_apt_host_wildcards): other Microsoft hosts,
+        # lookalikes that only match an unescaped dot, and Microsoft sources outside *.list / *.sources (backups,
+        # editor saves, an earlier run's .disabled-mythos) stay byte-for-byte as they were.
+        keep = {
+            "sources.list.d/download.list": "deb https://download.microsoft.com/repo noble main\n",
+            "sources.list.d/lookalike.list": "deb https://packagesXmicrosoftYcom/ubuntu noble main\n",
+            "sources.list.d/dash.sources": "Types: deb\nURIs: https://notpackages-microsoft-com.example/x\n",
+            "sources.list.d/ms.list.save": self.MS_LIST,
+            "sources.list.d/ms.list.bak": self.MS_LIST,
+            "sources.list.d/ms.sources~": self.MS_LIST,
+            "sources.list.d/old.list.disabled-mythos": self.MS_LIST,
+            "sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
+        }
+        main_keep = (self.UB_LIST + "deb https://download.microsoft.com/repo noble main\n"
+                     "deb https://packagesXmicrosoftYcom/ubuntu noble main\n")
+        main_ms = "deb https://packages.microsoft.com/repos/y noble main\n"
+        r, calls, apt = self.run_step(dict(keep, **{
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,  # positive controls, one per extension and the main list
+            "sources.list.d/ms2.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n",
+            "sources.list": main_keep + main_ms,
+        }))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), sorted([os.path.basename(k) for k in keep]
+                                                       + ["microsoft-prod.list.disabled-mythos",
+                                                          "ms2.sources.disabled-mythos"]))
+        for rel, content in keep.items():
+            with open(os.path.join(apt, rel)) as f:
+                self.assertEqual(f.read(), content, rel)
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), main_keep + "# " + main_ms)
+        self.assertEqual(sorted(l for l in r.stdout.splitlines() if l.startswith("apt: switched off")),
+                         ["apt: switched off microsoft-prod.list", "apt: switched off ms2.sources"])
+
+    def test_one_microsoft_entry_switches_off_the_whole_drop_in_file(self):
+        # Critic H1 / S6, intended: a drop-in is disabled as a whole on any packages.microsoft.com match (hosted images
+        # keep the Microsoft feed in its own file); only sources.list is edited line by line.
+        mixed = self.UB_LIST + self.MS_LIST
+        r, calls, apt = self.run_step({"sources.list.d/mixed.list": mixed})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["mixed.list.disabled-mythos"])
+        with open(os.path.join(apt, "sources.list.d/mixed.list.disabled-mythos")) as f:
+            self.assertEqual(f.read(), mixed)
+
+    def test_special_files_named_like_sources_are_never_read_or_moved(self):
+        # Critic H1 / Shield FB-6 (W_apt_regular_guard, B_f_guard_to_e): only regular files pass [ -f ]. A FIFO would
+        # block grep (here the watcher sees the read attempt and feeds a Microsoft line instead of hanging); a
+        # directory named x.list stays too. The regular Microsoft file beside them is still switched off.
+        fifos = ("sources.list.d/feed.list", "sources.list.d/feed.sources")
+        r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, fifos=fifos,
+                                      dirs=("sources.list.d/dir.list", "sources.list.d/dir.sources"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.fifo_reads, [])
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["dir.list", "dir.sources", "feed.list", "feed.sources",
+                                                 "microsoft-prod.list.disabled-mythos"])
+        for rel in fifos:
+            self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(apt, rel)).st_mode), rel)
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("apt: switched off")],
+                         ["apt: switched off microsoft-prod.list"])
+        self.assertEqual(calls, ["apt-get update -q"])
+        self.assertIn("apt-get update: ok (try 1)", r.stdout)
 
     def test_failed_updates_retry_three_times_with_backoff_and_still_exit_0(self):
         r, calls, apt = self.run_step({}, apt_fail_times=99)
@@ -5826,6 +5980,71 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q"])
         self.assertIn("apt-get update: ok (try 2)", r.stdout)
+
+
+class AptSetupGuards(FailClosedFixture):
+    """Critic H3 / Shield FB-4, FB-5: the Apt step has no `if:` on purpose (the key-set pin above). It holds no
+    secret (no env, no expressions) and only switches off a feed and refreshes indexes on a throwaway hosted runner,
+    so on an off tick or a fix run without the write token it costs at most three apt-get updates and 30 s of backoff,
+    and all six copies stay one text. The credential-bearing step is the engine-setup right after it: these rows pin
+    the tick and fix Setup guards exactly and evaluate them for every value their step outputs can take."""
+
+    def setup_step(self, job):
+        sts = [s for s in LANES_DOC["jobs"][job]["steps"] if s.get("uses") == ENGINE_SETUP]
+        self.assertEqual(len(sts), 1, job)  # setup runs at most once per job
+        return sts[0]
+
+    def test_tick_setup_runs_for_the_admitted_modes_and_never_on_off(self):
+        st = self.setup_step("tick")
+        self.assertEqual(st["name"], "Setup (read)")
+        for mode in ("off", "OFF"):  # GitHub compares strings case-insensitively
+            self.assertFalse(step_runs(st, {"steps.mode.outputs.mode": mode}), mode)
+        for mode in ("pass", "dry-run", "selftest"):
+            self.assertTrue(step_runs(st, {"steps.mode.outputs.mode": mode}), mode)
+            self.assertFalse(step_runs(st, {"steps.mode.outputs.mode": mode}, failed=True), mode)
+            self.assertFalse(step_runs(st, {"steps.mode.outputs.mode": mode}, cancelled=True), mode)
+        self.assertEqual(st.get("if"), "steps.mode.outputs.mode != 'off'")
+        self.assertEqual(st["with"], {"kind": "read", "read-token": "${{ secrets.MYTHOS_READ_TOKEN || github.token }}"})
+        # As shipped the guard is "not off", so a missing or unknown mode would run Setup (read). No such value can
+        # reach it: the tick runs only on admit's enabled == 'true', admit writes that only after its mode allowlist
+        # (AdmitBehaviour.test_bad_mode_or_pr_rejected), and the mode step writes admit's mode or off (next row).
+        for ctx in ({}, {"steps.mode.outputs.mode": ""}, {"steps.mode.outputs.mode": "bogus"}):
+            self.assertTrue(step_runs(st, ctx), ctx)
+
+    def test_the_tick_mode_output_is_always_an_admitted_mode_or_off(self):
+        self.assertIn("needs.admit.outputs.enabled == 'true'", " ".join(LANES_DOC["jobs"]["tick"]["if"].split()))
+        self.script("engine_host.py", 'import os\nprint(os.environ["FAKE_HOST"])\n')
+        seen = set()
+        for mode in ("pass", "dry-run", "selftest"):
+            for host in ("actions", "box", ""):
+                r = self.run_named("tick", "mode", {"IN_MODE": mode, "IN_PR": "", "FAKE_HOST": host})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = self.box.outputs().get("mode")
+                self.assertIn(got, (mode, "off"), (mode, host))
+                seen.add(got)
+                self.assertEqual(step_runs(self.setup_step("tick"), {"steps.mode.outputs.mode": got}), got != "off")
+        self.assertEqual(seen, {"pass", "dry-run", "selftest", "off"})
+
+    def test_fix_setup_runs_only_when_the_write_token_step_says_true(self):
+        st = self.setup_step("fix")
+        self.assertEqual(st["name"], "Setup (fix)")
+        for ctx in ({"steps.token.outputs.ok": "false"}, {"steps.token.outputs.ok": ""}, {},
+                    {"steps.token.outputs.ok": "yes"}, {"steps.token.outputs.ok": "1"},
+                    {"steps.token.outputs.ok": "true "}, {"steps.token.outputs.ok": "on"}):
+            self.assertFalse(step_runs(st, ctx), ctx)
+        self.assertTrue(step_runs(st, {"steps.token.outputs.ok": "true"}))
+        self.assertFalse(step_runs(st, {"steps.token.outputs.ok": "true"}, failed=True))
+        self.assertEqual(st.get("if"), "steps.token.outputs.ok == 'true'")
+        self.assertEqual(st["with"], {"kind": "fix", "read-token": "${{ secrets.MYTHOS_READ_TOKEN || github.token }}",
+                                      "claude-token": "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"})
+        # the token step that feeds it, run for real: it writes true only when the write token is set
+        for tok, want in (("w-token", "true"), ("", "false")):
+            r = self.run_named("fix", "token", {"MYTHOS_WRITE_TOKEN": tok})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            ok = self.box.outputs().get("ok")
+            self.assertEqual(ok, want, tok)
+            self.assertEqual(step_runs(st, {"steps.token.outputs.ok": ok}), want == "true")
+
 
 if __name__ == "__main__":
     unittest.main()
