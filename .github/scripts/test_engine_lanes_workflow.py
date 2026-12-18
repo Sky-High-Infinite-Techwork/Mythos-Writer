@@ -5781,7 +5781,10 @@ class AptSourcesStepTests(unittest.TestCase):
         os.makedirs(os.path.join(root, "lanes-log"))  # the private log dir the lanes point LANES_LOG at
         sudo_log = os.path.join(root, "sudo.log")
         stubs = {
-            "sudo": '#!/bin/bash\necho "sudo $*" >> "$SUDO_LOG"\nexec "$@"\n',
+            # Fix round 6 (Shield FB-11): record sudo's argv NUL-separated, so argument boundaries survive names
+            # with spaces or glob characters (the flattened "sudo $*" lines in sudo.log stay for the older rows).
+            "sudo": ('#!/bin/bash\necho "sudo $*" >> "$SUDO_LOG"\n'
+                     'printf "%s\\0" "$@" >> "$SUDO_ARGV"; printf "\\036" >> "$SUDO_ARGV"\nexec "$@"\n'),
             "apt-get": ('#!/bin/bash\necho "apt-get $*" >> "$APT_CALLS"\n'
                         f'echo "{self.APT_OUT_MARK}"\necho "{self.APT_ERR_MARK}" >&2\n'
                         'n=$(grep -c "^apt-get" "$APT_CALLS")\n'
@@ -5793,7 +5796,9 @@ class AptSourcesStepTests(unittest.TestCase):
         # Fix round 1: optional stubs. grep logs its file arguments (to see whether a symlink is inspected)
         # and can exit 2 (a read error) for one file; mv can fail.
         if grep_log or grep_error_for:
+            # Fix round 6 (Shield FB-11): also record grep's full argv NUL-separated.
             stubs["grep"] = ('#!/bin/bash\nfor a in "$@"; do case "$a" in /*) echo "$a" >> "$GREP_LOG";; esac; done\n'
+                             'printf "%s\\0" "$@" >> "$GREP_ARGV"; printf "\\036" >> "$GREP_ARGV"\n'
                              'if [ -n "$GREP_ERROR_FOR" ]; then silent=0; for a in "$@"; do'
                              ' case "$a" in -*s*) silent=1;; esac; done; for a in "$@"; do'
                              ' if [ "$a" = "$GREP_ERROR_FOR" ]; then [ "$silent" = 1 ] ||'
@@ -5843,6 +5848,16 @@ class AptSourcesStepTests(unittest.TestCase):
                "APT_FAIL_TIMES": str(apt_fail_times), "SUDO_LOG": sudo_log}
         if lanes_log == "unset":
             del env["LANES_LOG"]
+        env.update(SUDO_ARGV=os.path.join(root, "sudo.argv"), GREP_ARGV=os.path.join(root, "grep.argv"))
+        # Fix round 6 (Critic H1, Shield FB-12): the runner's public step summary and its output/env/path files sit
+        # outside lanes-log, pre-filled with known bytes; the step must never write to any of them.
+        sinks = {}
+        os.makedirs(os.path.join(root, "runner"))
+        for var in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH"):
+            sinks[var] = os.path.join(root, "runner", var.lower())
+            with open(sinks[var], "wb") as f:
+                f.write(("pre-filled " + var + " SINK-PREFILL\n").encode())
+            env[var] = sinks[var]
         env.update(GREP_LOG=os.path.join(root, "grep.log"),
                    GREP_ERROR_FOR=os.path.join(apt, grep_error_for) if grep_error_for else "")
         self.fifo_reads, done = [], threading.Event()
@@ -5875,6 +5890,19 @@ class AptSourcesStepTests(unittest.TestCase):
             watcher.join(5)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
         self.sudo_calls = open(sudo_log).read().splitlines() if os.path.exists(sudo_log) else []
+
+        def records(name):
+            p = os.path.join(root, name)
+            if not os.path.exists(p):
+                return []
+            with open(p, "rb") as f:
+                data = f.read()
+            return [[a.decode() for a in rec.split(b"\0")[:-1]] for rec in data.split(b"\x1e") if rec]
+        self.sudo_argv, self.grep_argv = records("sudo.argv"), records("grep.argv")
+        for var, p in sinks.items():
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), ("pre-filled " + var + " SINK-PREFILL\n").encode(),
+                                 var + " was written by the apt step")
         # Fix round 5 (Shield FB-10): mv/sed diagnostics are discarded, never kept in the private log dir, which the
         # Private log step can save. The temp lanes-log dir must still be empty after every run, also when LANES_LOG is unset.
         self.assertEqual(os.listdir(os.path.join(root, "lanes-log")), [], "private log dir is not empty")
@@ -6142,6 +6170,8 @@ class AptSourcesStepTests(unittest.TestCase):
                                       fail_mv=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["ms.sources"])
+        with open(os.path.join(apt, "sources.list.d/ms.sources")) as f:  # fix round 6: bytes unchanged too
+            self.assertEqual(f.read(), "Types: deb\nURIs: https://packages.microsoft.com/x\n")
         self.assertNotIn("switched off", r.stdout)
 
     def test_matrix_sed_error_main_list_prints_no_success(self):
@@ -6366,6 +6396,62 @@ class AptSourcesStepTests(unittest.TestCase):
     def test_failing_mv_and_sed_output_on_both_streams_hidden_with_lanes_log_unset(self):
         self._both_streams_row(self.failing_files(), "mv", lanes_log="unset")
         self._both_streams_row(self.failing_files(), "sed", lanes_log="unset")
+
+    # ---- fix round 6 (Shield FB-11, Critic S2): drop-in names with a literal bracket expression or whitespace ----
+    def _quoting_row(self, ext, ms):
+        d = "sources.list.d/"
+        outside_dir = tempfile.mkdtemp(prefix="apt-outside-")
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        outside = os.path.join(outside_dir, "outside" + ext)
+        with open(outside, "w") as f:
+            f.write(ms)  # a Microsoft line, so reading through the link would switch something off
+        backup = "BACKUP-SENTINEL unrelated backup\n"
+        r, calls, apt = self.run_step({
+            d + "feed[1]" + ext: ms,
+            d + "ms feed" + ext: ms,
+            d + "feed1" + ext + ".disabled-mythos": backup,
+        }, extra_symlinks=[(d + "feed1" + ext, outside)], grep_log=True)
+        dd = os.path.join(apt, "sources.list.d")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(sorted(os.listdir(dd)), sorted([
+            "feed[1]" + ext + ".disabled-mythos", "ms feed" + ext + ".disabled-mythos",
+            "feed1" + ext, "feed1" + ext + ".disabled-mythos"]),
+            sorted(os.listdir(dd)))
+        for name in ("feed[1]" + ext, "ms feed" + ext):
+            with open(os.path.join(dd, name + ".disabled-mythos")) as f:
+                self.assertEqual(f.read(), ms, name)
+        for name in ("feed1" + ext + ".disabled-mythos",):
+            with open(os.path.join(dd, name)) as f:
+                self.assertEqual(f.read(), backup, name)
+        self.assertTrue(os.path.islink(os.path.join(dd, "feed1" + ext)))
+        self.assertEqual(os.readlink(os.path.join(dd, "feed1" + ext)), outside)
+        with open(outside) as f:
+            self.assertEqual(f.read(), ms)
+        self.assert_public_output_exact(r, ["apt: switched off feed[1]" + ext, "apt: switched off ms feed" + ext,
+                                            "apt-get update: ok (try 1)"])
+        moves = sorted(a for a in self.sudo_argv if a[0] == "mv")
+        self.assertEqual(moves, sorted([["mv", os.path.join(dd, n), os.path.join(dd, n) + ".disabled-mythos"]
+                                        for n in ("feed[1]" + ext, "ms feed" + ext)]), self.sudo_argv)
+        self.assertEqual(sorted(a for a in self.sudo_argv if a[0] != "mv"), [["apt-get", "update", "-q"]], self.sudo_argv)
+        # the apt-get stub itself calls grep -c on its call log; only the step's -qs lookups are checked here
+        greps = sorted(a for a in self.grep_argv if a[:1] == ["-qs"])
+        self.assertEqual(greps, sorted([["-qs", r"packages\.microsoft\.com", os.path.join(dd, n)]
+                                       for n in ("feed[1]" + ext, "ms feed" + ext)]), self.grep_argv)
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_list_drop_in_names_with_brackets_or_spaces_are_handled_literally(self):
+        self._quoting_row(".list", self.MS_LIST)
+
+    def test_sources_drop_in_names_with_brackets_or_spaces_are_handled_literally(self):
+        self._quoting_row(".sources", "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n")
+
+    def test_main_list_sed_runs_with_exact_sudo_arguments(self):
+        line = "deb https://packages.microsoft.com/repos/y noble main\n"
+        r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual([a for a in self.sudo_argv if a[0] == "sed"],
+                         [["sed", "-i", r"/packages\.microsoft\.com/s/^/# /", os.path.join(apt, "sources.list")]],
+                         self.sudo_argv)
 
     def test_mv_sed_and_update_run_under_sudo(self):
         r, calls, apt = self.run_step(self.failing_files())
