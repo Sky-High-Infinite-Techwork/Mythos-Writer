@@ -18,10 +18,12 @@ import py_compile
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import warnings
@@ -5686,6 +5688,268 @@ class R9XpyKeepList(FailClosedFixture):
         env = json.loads(open(self.child_log).read().splitlines()[0])["env"]
         for name in ("NOGROK_HOME", "CODEX_HOME", "NOGROK_CODEX_LANE"):
             self.assertNotIn(name, env)
+
+
+APT_STEP = "Apt sources (drop the Microsoft feed, retry apt-get update)"
+ENGINE_SETUP = "./code/.github/actions/engine-setup"
+
+
+class AptSourcesStepTests(unittest.TestCase):
+    """PR #1966: the apt step that switches off the packages.microsoft.com feed and retries apt-get update.
+
+    Static rows pin every copy (placement, identical text, never fails the job, no env or expressions).
+    Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub
+    sudo, apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text, cls.doc = load(LANES)
+
+    def copies(self):
+        out = []
+        for jn, job in self.doc["jobs"].items():
+            for i, st in enumerate(job.get("steps") or []):
+                if st.get("name") == APT_STEP:
+                    out.append((jn, i, st))
+        return out
+
+    def test_every_engine_setup_is_directly_preceded_by_the_apt_step(self):
+        setups = 0
+        for jn, job in self.doc["jobs"].items():
+            steps = job.get("steps") or []
+            for i, st in enumerate(steps):
+                if st.get("uses") == ENGINE_SETUP:
+                    setups += 1
+                    self.assertGreater(i, 0, jn)
+                    self.assertEqual(steps[i - 1].get("name"), APT_STEP, (jn, st.get("name")))
+        self.assertEqual(setups, 6)
+        self.assertEqual(len(self.copies()), 6)
+        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix"})
+
+    def test_all_copies_are_identical_and_can_never_fail_the_job(self):
+        runs = {st.get("run") for _, _, st in self.copies()}
+        self.assertEqual(len(runs), 1)
+        for jn, _, st in self.copies():
+            self.assertEqual(set(st), {"name", "run"}, jn)  # no if, env, continue-on-error or timeout override
+            run = st["run"]
+            self.assertNotIn("$" + "{{", run, jn)
+            lines = [l.strip() for l in run.strip().splitlines()]
+            self.assertEqual(lines[-1], "exit 0", jn)
+            self.assertIn("set -uo pipefail", lines, jn)
+            self.assertFalse(any(re.match(r"set -[a-z]*e", l) for l in lines), jn)
+
+    # ---- behaviour ----
+    def body(self):
+        runs = {st.get("run") for _, _, st in self.copies()}
+        self.assertEqual(len(runs), 1)
+        return runs.pop()
+
+    # apt-get's own output can carry mirror URLs, proxy details and paths: the stub prints these markers on both
+    # streams on every try, and no row may see them in the step's (public) output (Shield FB-8).
+    APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
+
+    def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False):
+        """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
+        end only once something has opened it for reading (a non-blocking open fails until then), records that, and
+        feeds it a Microsoft line, so a read attempt is seen and never hangs the row (self.fifo_reads)."""
+        root = tempfile.mkdtemp(prefix="apt-step-")
+        self.addCleanup(shutil.rmtree, root, True)
+        apt = os.path.join(root, "apt")
+        os.makedirs(os.path.join(apt, "sources.list.d"))
+        for rel, content in files.items():
+            with open(os.path.join(apt, rel), "w") as f:
+                f.write(content)
+        if symlink:
+            os.symlink(os.path.join(apt, symlink[1]), os.path.join(apt, symlink[0]))
+        for rel in dirs:
+            os.makedirs(os.path.join(apt, rel))
+        for rel in fifos:
+            os.mkfifo(os.path.join(apt, rel))
+        binn = os.path.join(root, "bin")
+        os.makedirs(binn)
+        log = os.path.join(root, "calls.log")
+        stubs = {
+            "sudo": '#!/bin/bash\nexec "$@"\n',
+            "apt-get": ('#!/bin/bash\necho "apt-get $*" >> "$APT_CALLS"\n'
+                        f'echo "{self.APT_OUT_MARK}"\necho "{self.APT_ERR_MARK}" >&2\n'
+                        'n=$(grep -c "^apt-get" "$APT_CALLS")\n'
+                        'if [ "$n" -le "$' + '{APT_FAIL_TIMES:-0}" ]; then echo "E: 403" >&2; exit 100; fi\nexit 0\n'),
+            "sleep": '#!/bin/bash\necho "sleep $*" >> "$APT_CALLS"\nexit 0\n',
+        }
+        if fail_sed:
+            stubs["sed"] = '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\nexit 4\n'
+        for name, text in stubs.items():
+            p = os.path.join(binn, name)
+            with open(p, "w") as f:
+                f.write(text)
+            os.chmod(p, 0o755)
+        script = self.body().replace("/etc/apt", apt)
+        self.assertNotIn("/etc/apt", script)
+        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log,
+               "APT_FAIL_TIMES": str(apt_fail_times)}
+        self.fifo_reads, done = [], threading.Event()
+
+        def watch():
+            while not done.is_set():
+                for rel in fifos:
+                    if rel in self.fifo_reads:
+                        continue
+                    try:
+                        fd = os.open(os.path.join(apt, rel), os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:  # ENXIO: no reader yet; ENOENT: moved away
+                        continue
+                    self.fifo_reads.append(rel)
+                    try:
+                        os.write(fd, self.MS_LIST.encode())
+                    except OSError:
+                        pass
+                    os.close(fd)
+                done.wait(0.01)
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            # GitHub's default run shell is bash -e {0}; pipefail is added by the step's own set line.
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                               env=env, capture_output=True, text=True, timeout=60)
+        finally:
+            done.set()
+            watcher.join(5)
+        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
+            self.assertNotIn(mark, r.stdout + r.stderr)
+        return r, calls, apt
+
+    MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+    UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+
+    def test_microsoft_sources_are_switched_off_and_others_untouched(self):
+        r, calls, apt = self.run_step({
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,
+            "sources.list.d/ms2.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n",
+            "sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
+            "sources.list": self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n",
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["microsoft-prod.list.disabled-mythos", "ms2.sources.disabled-mythos",
+                                                 "ubuntu.sources"])
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + "# deb https://packages.microsoft.com/repos/y noble main\n")
+        self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
+        self.assertIn("apt: switched off ms2.sources", r.stdout)
+        # Critic H2 (L401 && -> ||): the message follows a sed that worked
+        self.assertIn("apt: commented out the Microsoft line in sources.list", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+        self.assertIn("apt-get update: ok (try 1)", r.stdout)
+
+    def test_a_symlinked_microsoft_source_is_left_alone(self):
+        r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST},
+                                      symlink=("sources.list.d/link.list", "sources.list.d/real.list"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d/link.list")))
+        self.assertTrue(os.path.exists(os.path.join(apt, "sources.list.d/real.list.disabled-mythos")))
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_no_microsoft_source_changes_nothing(self):
+        r, calls, apt = self.run_step({"sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
+                                       "sources.list": self.UB_LIST})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["ubuntu.sources"])
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST)
+        self.assertNotIn("switched off", r.stdout)
+        self.assertNotIn("commented out", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_a_failed_sed_prints_no_success_message(self):
+        # Shield INFO-5 (L401 && -> ||): when the sources.list edit fails, no "commented out" line, and the step goes on
+        line = "deb https://packages.microsoft.com/repos/y noble main\n"
+        r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line}, fail_sed=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("commented out", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["sed", "apt-get"])
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + line)
+
+    def test_only_the_packages_microsoft_com_host_in_list_and_sources_files_is_selected(self):
+        # Critic H1 / Shield FB-7 (W_apt_glob_wide, W_apt_host_short, W_apt_host_wildcards): other Microsoft hosts,
+        # lookalikes that only match an unescaped dot, and Microsoft sources outside *.list / *.sources (backups,
+        # editor saves, an earlier run's .disabled-mythos) stay byte-for-byte as they were.
+        keep = {
+            "sources.list.d/download.list": "deb https://download.microsoft.com/repo noble main\n",
+            "sources.list.d/lookalike.list": "deb https://packagesXmicrosoftYcom/ubuntu noble main\n",
+            "sources.list.d/dash.sources": "Types: deb\nURIs: https://notpackages-microsoft-com.example/x\n",
+            "sources.list.d/ms.list.save": self.MS_LIST,
+            "sources.list.d/ms.list.bak": self.MS_LIST,
+            "sources.list.d/ms.sources~": self.MS_LIST,
+            "sources.list.d/old.list.disabled-mythos": self.MS_LIST,
+            "sources.list.d/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n",
+        }
+        main_keep = (self.UB_LIST + "deb https://download.microsoft.com/repo noble main\n"
+                     "deb https://packagesXmicrosoftYcom/ubuntu noble main\n")
+        main_ms = "deb https://packages.microsoft.com/repos/y noble main\n"
+        r, calls, apt = self.run_step(dict(keep, **{
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,  # positive controls, one per extension and the main list
+            "sources.list.d/ms2.sources": "Types: deb\nURIs: https://packages.microsoft.com/repos/x\n",
+            "sources.list": main_keep + main_ms,
+        }))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), sorted([os.path.basename(k) for k in keep]
+                                                       + ["microsoft-prod.list.disabled-mythos",
+                                                          "ms2.sources.disabled-mythos"]))
+        for rel, content in keep.items():
+            with open(os.path.join(apt, rel)) as f:
+                self.assertEqual(f.read(), content, rel)
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), main_keep + "# " + main_ms)
+        self.assertEqual(sorted(l for l in r.stdout.splitlines() if l.startswith("apt: switched off")),
+                         ["apt: switched off microsoft-prod.list", "apt: switched off ms2.sources"])
+
+    def test_one_microsoft_entry_switches_off_the_whole_drop_in_file(self):
+        # Critic H1 / S6, intended: a drop-in is disabled as a whole on any packages.microsoft.com match (hosted images
+        # keep the Microsoft feed in its own file); only sources.list is edited line by line.
+        mixed = self.UB_LIST + self.MS_LIST
+        r, calls, apt = self.run_step({"sources.list.d/mixed.list": mixed})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["mixed.list.disabled-mythos"])
+        with open(os.path.join(apt, "sources.list.d/mixed.list.disabled-mythos")) as f:
+            self.assertEqual(f.read(), mixed)
+
+    def test_special_files_named_like_sources_are_never_read_or_moved(self):
+        # Critic H1 / Shield FB-6 (W_apt_regular_guard, B_f_guard_to_e): only regular files pass [ -f ]. A FIFO would
+        # block grep (here the watcher sees the read attempt and feeds a Microsoft line instead of hanging); a
+        # directory named x.list stays too. The regular Microsoft file beside them is still switched off.
+        fifos = ("sources.list.d/feed.list", "sources.list.d/feed.sources")
+        r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, fifos=fifos,
+                                      dirs=("sources.list.d/dir.list", "sources.list.d/dir.sources"))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.fifo_reads, [])
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["dir.list", "dir.sources", "feed.list", "feed.sources",
+                                                 "microsoft-prod.list.disabled-mythos"])
+        for rel in fifos:
+            self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(apt, rel)).st_mode), rel)
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("apt: switched off")],
+                         ["apt: switched off microsoft-prod.list"])
+        self.assertEqual(calls, ["apt-get update -q"])
+        self.assertIn("apt-get update: ok (try 1)", r.stdout)
+
+    def test_failed_updates_retry_three_times_with_backoff_and_still_exit_0(self):
+        r, calls, apt = self.run_step({}, apt_fail_times=99)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q", "sleep 20", "apt-get update -q"])
+        self.assertIn("apt-get update: failed (try 3)", r.stdout)
+
+    def test_an_update_that_recovers_on_the_second_try_stops_there(self):
+        r, calls, apt = self.run_step({}, apt_fail_times=1)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q"])
+        self.assertIn("apt-get update: ok (try 2)", r.stdout)
+
+
 
 
 if __name__ == "__main__":
