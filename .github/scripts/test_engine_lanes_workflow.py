@@ -6038,6 +6038,46 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q"])
         self.assertIn("apt-get update: ok (try 2)", r.stdout)
 
+    # Fix round 7 (Critic H1, Shield FB-13): the failed-update line is checked exactly with source files present,
+    # so a path appended to it is caught. The two status lines name microsoft-prod.list and sources.list by design,
+    # so the basename checks run on the apt-get update lines; paths and the untouched drop-in are checked on all output.
+    VENDOR_SOURCES = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n"
+    MS_MAIN_LINE = "deb https://packages.microsoft.com/repos/y noble main\n"
+
+    def _retry_with_source_files_row(self, apt_fail_times, update_lines, trace):
+        r, calls, apt = self.run_step({
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,
+            "sources.list.d/zz-vendor-qx7k.sources": self.VENDOR_SOURCES,
+            "sources.list": self.UB_LIST + self.MS_MAIN_LINE,
+        }, apt_fail_times=apt_fail_times)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assert_public_output_exact(r, ["apt: switched off microsoft-prod.list",
+                                            "apt: commented out the Microsoft line in sources.list"] + update_lines)
+        for mark in (apt, self.lanes_root, "zz-vendor-qx7k.sources"):
+            self.assertNotIn(mark, r.stdout + r.stderr, (mark, r.stdout, r.stderr))
+        for line in r.stdout.splitlines()[2:]:
+            for name in ("microsoft-prod.list", "zz-vendor-qx7k.sources", "sources.list"):
+                self.assertNotIn(name, line, (name, line))
+        self.assertEqual(calls, trace)
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["microsoft-prod.list.disabled-mythos", "zz-vendor-qx7k.sources"])
+        with open(os.path.join(d, "microsoft-prod.list.disabled-mythos"), "rb") as f:
+            self.assertEqual(f.read(), self.MS_LIST.encode())
+        with open(os.path.join(d, "zz-vendor-qx7k.sources"), "rb") as f:
+            self.assertEqual(f.read(), self.VENDOR_SOURCES.encode())
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + "# " + self.MS_MAIN_LINE)
+
+    def test_failed_updates_with_source_files_print_exact_lines_and_no_paths(self):
+        self._retry_with_source_files_row(
+            99, ["apt-get update: failed (try 1)", "apt-get update: failed (try 2)", "apt-get update: failed (try 3)"],
+            ["apt-get update -q", "sleep 10", "apt-get update -q", "sleep 20", "apt-get update -q"])
+
+    def test_recovered_update_with_source_files_prints_exact_lines_and_no_paths(self):
+        self._retry_with_source_files_row(
+            1, ["apt-get update: failed (try 1)", "apt-get update: ok (try 2)"],
+            ["apt-get update -q", "sleep 10", "apt-get update -q"])
+
     # ---- fix round 1: rows for the six surviving mutants ----
     def grep_seen(self, apt):
         p = os.path.join(os.path.dirname(apt), "grep.log")
@@ -6162,7 +6202,7 @@ class AptSourcesStepTests(unittest.TestCase):
         with open(os.path.join(apt, "sources.list")) as f:
             self.assertEqual(f.read(), main)
         self.assertNotIn("commented out", r.stdout)
-        self.assertFalse(any(c.startswith("sed") for c in calls), calls)
+        self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
         self.assertEqual(calls, ["apt-get update -q"])
 
     def test_matrix_mv_error_sources_drop_in_prints_no_success(self):
@@ -6189,6 +6229,22 @@ class AptSourcesStepTests(unittest.TestCase):
             self.assertNotIn(mark, r.stdout + r.stderr, (r.stdout, r.stderr))
         self.assertEqual(r.stderr, "", (r.stdout, r.stderr))
 
+    def assert_sources_unchanged(self, apt, files):
+        # fix round 7: a failing mv/sed never renames or edits, so every source file keeps its original bytes
+        # and no other regular file appears under the apt dir.
+        for rel, content in files.items():
+            with open(os.path.join(apt, rel), "rb") as f:
+                self.assertEqual(f.read(), content.encode(), rel)
+        found = []
+        for dirpath, _, names in os.walk(apt):
+            for n in names:
+                p = os.path.join(dirpath, n)
+                if stat.S_ISREG(os.lstat(p).st_mode):
+                    found.append(os.path.relpath(p, apt).replace(os.sep, "/"))
+        self.assertEqual(sorted(found), sorted(files))
+        self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
+                         sorted(rel.split("/", 1)[1] for rel in files if rel.startswith("sources.list.d/")))
+
     def test_matrix_grep_error_text_list_drop_in_hidden(self):
         r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST}, grep_error_for="sources.list.d/broken.list")
         self.assert_no_diag(r)
@@ -6213,33 +6269,37 @@ class AptSourcesStepTests(unittest.TestCase):
 
     def test_matrix_mv_real_error_text_drop_ins_hidden(self):
         # the real mv fails and prints "mv: cannot move ... Permission denied" with the path.
-        r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST,
-                                       "sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"},
-                                      real_tool_errors=True)
+        files = {"sources.list.d/microsoft-prod.list": self.MS_LIST,
+                 "sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"}
+        r, calls, apt = self.run_step(files, real_tool_errors=True)
         self.assertTrue(any(c.startswith("mv") for c in calls), calls)
         self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))), ["microsoft-prod.list", "ms.sources"])
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
+        self.assert_sources_unchanged(apt, files)
 
     def test_matrix_mv_real_error_text_list_drop_in_hidden(self):
         # mode 2, mv, *.list drop-in
-        r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, real_tool_errors=True)
+        files = {"sources.list.d/microsoft-prod.list": self.MS_LIST}
+        r, calls, apt = self.run_step(files, real_tool_errors=True)
         self.assertTrue(any(c.startswith("mv") for c in calls), calls)
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["microsoft-prod.list"])
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
+        self.assert_sources_unchanged(apt, files)
 
     def test_matrix_mv_real_error_text_sources_drop_in_hidden(self):
         # mode 2, mv, *.sources drop-in
-        r, calls, apt = self.run_step({"sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"},
-                                      real_tool_errors=True)
+        files = {"sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"}
+        r, calls, apt = self.run_step(files, real_tool_errors=True)
         self.assertTrue(any(c.startswith("mv") for c in calls), calls)
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["ms.sources"])
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
+        self.assert_sources_unchanged(apt, files)
 
     def test_matrix_sed_real_error_text_main_list_hidden(self):
         # the real sed fails and prints its own error text with the path.
@@ -6251,6 +6311,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_no_diag(r)
         self.assertNotIn("commented out", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
+        self.assert_sources_unchanged(apt, {"sources.list": main})
 
     def test_matrix_sed_error_text_main_list_hidden(self):
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST + "deb https://packages.microsoft.com/y noble main\n"},
@@ -6345,7 +6406,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(self.fifo_reads, [])
         self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(apt, "sources.list")).st_mode))
         self.assertNotIn(os.path.join(apt, "sources.list"), self.grep_seen(apt))
-        self.assertFalse(any(c.startswith("sed") for c in calls), calls)
+        self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
         self.assertNotIn("commented out", r.stdout)
         self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
         self.assertEqual(calls[-1], "apt-get update -q")
@@ -6357,7 +6418,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(apt, "sources.list")))
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list")), [])
         self.assertNotIn(os.path.join(apt, "sources.list"), self.grep_seen(apt))
-        self.assertFalse(any(c.startswith("sed") for c in calls), calls)
+        self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
         self.assertNotIn("commented out", r.stdout)
         self.assertEqual(calls[-1], "apt-get update -q")
 
@@ -6367,7 +6428,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(self.fifo_reads, [])
         self.assertTrue(os.path.islink(os.path.join(apt, "sources.list")))
-        self.assertFalse(any(c.startswith("sed") for c in calls), calls)
+        self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
         self.assertNotIn("commented out", r.stdout)
 
     # ---- fix round 4: mv/sed stdout and stderr are both discarded, for every file kind ----
@@ -6382,6 +6443,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(r.stderr, "", (r.stdout, r.stderr))
         for mark in self.BOTH_MARKS + (apt, self.lanes_root, "switched off", "commented out"):
             self.assertNotIn(mark, r.stdout + r.stderr, (mark, r.stdout, r.stderr))
+        self.assert_sources_unchanged(apt, files)
 
     def test_failing_mv_output_on_both_streams_hidden_list_drop_in(self):
         self._both_streams_row({"sources.list.d/microsoft-prod.list": self.MS_LIST}, "mv")
