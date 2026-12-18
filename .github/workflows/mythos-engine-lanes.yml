@@ -393,15 +393,22 @@ jobs:
           shopt -s nullglob
           # mv/sed diagnostics can carry filesystem paths: keep them in the private log, never the public one.
           apt_err=/dev/null
-          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          # mv/sed stdout goes to the private target too (redirect placed before the command, so the status echo stays public)
+          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then
+            # Use the private log only when LANES_LOG is a real (not linked) writable directory and apt-sources.log is absent or a
+            # regular file that is not a link; otherwise the diagnostics are discarded, never printed publicly.
+            apt_log="$LANES_LOG/apt-sources.log"
+            if [ ! -L "$LANES_LOG" ] && [ -w "$LANES_LOG" ] && [ ! -L "$apt_log" ] &&
+              { [ ! -e "$apt_log" ] || { [ -f "$apt_log" ] && [ -w "$apt_log" ]; }; }; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          fi
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             if grep -qs 'packages\.microsoft\.com' "$f"; then
-              { sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"
+              if { { >>"$apt_err" sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"; }; then :; fi
             fi
           done
           if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
-            { sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"
+            if { { >>"$apt_err" sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -1510,15 +1517,22 @@ jobs:
           shopt -s nullglob
           # mv/sed diagnostics can carry filesystem paths: keep them in the private log, never the public one.
           apt_err=/dev/null
-          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          # mv/sed stdout goes to the private target too (redirect placed before the command, so the status echo stays public)
+          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then
+            # Use the private log only when LANES_LOG is a real (not linked) writable directory and apt-sources.log is absent or a
+            # regular file that is not a link; otherwise the diagnostics are discarded, never printed publicly.
+            apt_log="$LANES_LOG/apt-sources.log"
+            if [ ! -L "$LANES_LOG" ] && [ -w "$LANES_LOG" ] && [ ! -L "$apt_log" ] &&
+              { [ ! -e "$apt_log" ] || { [ -f "$apt_log" ] && [ -w "$apt_log" ]; }; }; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          fi
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             if grep -qs 'packages\.microsoft\.com' "$f"; then
-              { sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"
+              if { { >>"$apt_err" sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"; }; then :; fi
             fi
           done
           if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
-            { sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"
+            if { { >>"$apt_err" sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -2291,15 +2305,22 @@ jobs:
           shopt -s nullglob
           # mv/sed diagnostics can carry filesystem paths: keep them in the private log, never the public one.
           apt_err=/dev/null
-          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          # mv/sed stdout goes to the private target too (redirect placed before the command, so the status echo stays public)
+          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then
+            # Use the private log only when LANES_LOG is a real (not linked) writable directory and apt-sources.log is absent or a
+            # regular file that is not a link; otherwise the diagnostics are discarded, never printed publicly.
+            apt_log="$LANES_LOG/apt-sources.log"
+            if [ ! -L "$LANES_LOG" ] && [ -w "$LANES_LOG" ] && [ ! -L "$apt_log" ] &&
+              { [ ! -e "$apt_log" ] || { [ -f "$apt_log" ] && [ -w "$apt_log" ]; }; }; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          fi
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             if grep -qs 'packages\.microsoft\.com' "$f"; then
-              { sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"
+              if { { >>"$apt_err" sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"; }; then :; fi
             fi
           done
           if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
-            { sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"
+            if { { >>"$apt_err" sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -2963,15 +2984,22 @@ jobs:
           shopt -s nullglob
           # mv/sed diagnostics can carry filesystem paths: keep them in the private log, never the public one.
           apt_err=/dev/null
-          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          # mv/sed stdout goes to the private target too (redirect placed before the command, so the status echo stays public)
+          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then
+            # Use the private log only when LANES_LOG is a real (not linked) writable directory and apt-sources.log is absent or a
+            # regular file that is not a link; otherwise the diagnostics are discarded, never printed publicly.
+            apt_log="$LANES_LOG/apt-sources.log"
+            if [ ! -L "$LANES_LOG" ] && [ -w "$LANES_LOG" ] && [ ! -L "$apt_log" ] &&
+              { [ ! -e "$apt_log" ] || { [ -f "$apt_log" ] && [ -w "$apt_log" ]; }; }; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          fi
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             if grep -qs 'packages\.microsoft\.com' "$f"; then
-              { sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"
+              if { { >>"$apt_err" sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"; }; then :; fi
             fi
           done
           if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
-            { sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"
+            if { { >>"$apt_err" sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -3463,15 +3491,22 @@ jobs:
           shopt -s nullglob
           # mv/sed diagnostics can carry filesystem paths: keep them in the private log, never the public one.
           apt_err=/dev/null
-          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          # mv/sed stdout goes to the private target too (redirect placed before the command, so the status echo stays public)
+          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then
+            # Use the private log only when LANES_LOG is a real (not linked) writable directory and apt-sources.log is absent or a
+            # regular file that is not a link; otherwise the diagnostics are discarded, never printed publicly.
+            apt_log="$LANES_LOG/apt-sources.log"
+            if [ ! -L "$LANES_LOG" ] && [ -w "$LANES_LOG" ] && [ ! -L "$apt_log" ] &&
+              { [ ! -e "$apt_log" ] || { [ -f "$apt_log" ] && [ -w "$apt_log" ]; }; }; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          fi
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             if grep -qs 'packages\.microsoft\.com' "$f"; then
-              { sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"
+              if { { >>"$apt_err" sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"; }; then :; fi
             fi
           done
           if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
-            { sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"
+            if { { >>"$apt_err" sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -4008,15 +4043,22 @@ jobs:
           shopt -s nullglob
           # mv/sed diagnostics can carry filesystem paths: keep them in the private log, never the public one.
           apt_err=/dev/null
-          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          # mv/sed stdout goes to the private target too (redirect placed before the command, so the status echo stays public)
+          if [ -n "${LANES_LOG:-}" ] && [ -d "$LANES_LOG" ]; then
+            # Use the private log only when LANES_LOG is a real (not linked) writable directory and apt-sources.log is absent or a
+            # regular file that is not a link; otherwise the diagnostics are discarded, never printed publicly.
+            apt_log="$LANES_LOG/apt-sources.log"
+            if [ ! -L "$LANES_LOG" ] && [ -w "$LANES_LOG" ] && [ ! -L "$apt_log" ] &&
+              { [ ! -e "$apt_log" ] || { [ -f "$apt_log" ] && [ -w "$apt_log" ]; }; }; then apt_err="$LANES_LOG/apt-sources.log"; fi
+          fi
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             if grep -qs 'packages\.microsoft\.com' "$f"; then
-              { sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"
+              if { { >>"$apt_err" sudo mv "$f" "$f.disabled-mythos" && echo "apt: switched off $(basename "$f")"; } 2>>"$apt_err"; }; then :; fi
             fi
           done
           if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -qs 'packages\.microsoft\.com' /etc/apt/sources.list; then
-            { sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"
+            if { { >>"$apt_err" sudo sed -i '/packages\.microsoft\.com/s/^/# /' /etc/apt/sources.list && echo "apt: commented out the Microsoft line in sources.list"; } 2>>"$apt_err"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
