@@ -388,6 +388,7 @@ jobs:
       # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
       # with backoff. Never fails the job itself: setup's own apt-get update decides.
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        if: steps.mode.outputs.mode != 'off'
         run: |
           set -uo pipefail
           shopt -s nullglob
@@ -3993,6 +3994,7 @@ jobs:
       # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
       # with backoff. Never fails the job itself: setup's own apt-get update decides.
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        if: steps.token.outputs.ok == 'true'
         run: |
           set -uo pipefail
           shopt -s nullglob

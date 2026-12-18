@@ -5735,13 +5735,31 @@ class AptSourcesStepTests(unittest.TestCase):
         runs = {st.get("run") for _, _, st in self.copies()}
         self.assertEqual(len(runs), 1)
         for jn, _, st in self.copies():
-            self.assertEqual(set(st), {"name", "run"}, jn)  # no if, env, continue-on-error or timeout override
+            self.assertLessEqual({"name", "run"}, set(st), jn)  # the guard is pinned in the next row
             run = st["run"]
             self.assertNotIn("$" + "{{", run, jn)
             lines = [l.strip() for l in run.strip().splitlines()]
             self.assertEqual(lines[-1], "exit 0", jn)
             self.assertIn("set -uo pipefail", lines, jn)
             self.assertFalse(any(re.match(r"set -[a-z]*e", l) for l in lines), jn)
+
+    # fix round 9 (engine final gate): each apt copy runs only when the setup step it prepares runs.
+    def test_every_copy_has_exactly_the_guard_of_the_setup_step_after_it(self):
+        guards = {}
+        for jn, i, st in self.copies():
+            nxt = self.doc["jobs"][jn]["steps"][i + 1]
+            self.assertEqual(nxt.get("uses"), ENGINE_SETUP, jn)
+            if "if" in nxt:
+                self.assertIn("if", st, jn)
+                self.assertEqual(st["if"], nxt["if"], jn)
+                self.assertIs(type(st["if"]), type(nxt["if"]), jn)
+                self.assertEqual(set(st), {"name", "if", "run"}, jn)  # no env, continue-on-error or timeout override
+            else:
+                self.assertNotIn("if", st, jn)
+                self.assertEqual(set(st), {"name", "run"}, jn)
+            guards[jn] = st.get("if")
+        self.assertEqual(guards["tick"], "steps.mode.outputs.mode != 'off'")
+        self.assertEqual(guards["fix"], "steps.token.outputs.ok == 'true'")
 
     # ---- behaviour ----
     def body(self):
