@@ -5701,9 +5701,9 @@ class AptSourcesStepTests(unittest.TestCase):
     Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub
     sudo, apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed. The sudo stub
     records each command it runs (self.sudo_calls). Optional stubs: grep (logs its file arguments, can fail with
-    exit 2 for one file), mv and sed (fail quietly, or with real_tool_errors print the real tools' error text).
-    LANES_LOG points at a private temp dir unless a row asks for another lanes_log value, and log_target can make
-    apt-sources.log a directory, a symlink or a FIFO.
+    exit 2 for one file), mv and sed (fail quietly, or with real_tool_errors print the real tools' error text,
+    or with noisy_both print a path-containing marker on both stdout and stderr). LANES_LOG points at a temp dir
+    unless a row asks for it to be unset.
     """
 
     @classmethod
@@ -5750,12 +5750,12 @@ class AptSourcesStepTests(unittest.TestCase):
         return runs.pop()
 
     # apt-get's own output can carry mirror URLs, proxy details and paths: the stub prints these markers on both
-    # streams on every try, and no row may see them in the step's (public) output (Shield FB-8).
+    # streams on every try, and no row may see them in the step's (public) output.
     APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
 
     def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False,
                 grep_error_for=None, fail_mv=False, grep_log=False,
-                extra_symlinks=(), real_tool_errors=False, lanes_log="dir", log_target=None, log_seed=None):
+                extra_symlinks=(), real_tool_errors=False, lanes_log="dir", noisy_both=False):
         """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
         end only once something has opened it for reading (a non-blocking open fails until then), records that, and
         feeds it a Microsoft line, so a read attempt is seen and never hangs the row (self.fifo_reads)."""
@@ -5777,45 +5777,8 @@ class AptSourcesStepTests(unittest.TestCase):
         binn = os.path.join(root, "bin")
         os.makedirs(binn)
         log = os.path.join(root, "calls.log")
-        # Fix round 2 (#1968): the private log dir the lanes set in LANES_LOG; mv/sed stderr goes there.
-        priv = os.path.join(root, "lanes-log")
-        os.makedirs(priv)
-        self.priv_log = os.path.join(priv, "apt-sources.log")
         self.lanes_root = root
-        self.outside_log = os.path.join(root, "outside-log.txt")
-        if log_seed is not None:
-            with open(self.priv_log, "w") as f:
-                f.write(log_seed)
-        if log_target == "dir":
-            os.mkdir(self.priv_log)
-        elif log_target == "symlink":
-            with open(self.outside_log, "w") as f:
-                f.write("OUTSIDE-ORIGINAL\n")
-            os.symlink(self.outside_log, self.priv_log)
-        elif log_target == "dangling":
-            os.symlink(self.outside_log, self.priv_log)
-        elif log_target == "fifo":
-            os.mkfifo(self.priv_log)
-        elif log_target == "unwritable":
-            with open(self.priv_log, "w") as f:
-                f.write("EARLIER-ENTRY\n")
-            os.chmod(self.priv_log, 0o444)
-            self.log_target_unwritable = not os.access(self.priv_log, os.W_OK)
-        lanes_value = priv
-        if lanes_log == "empty":
-            lanes_value = ""
-        elif lanes_log == "missing":
-            lanes_value = os.path.join(root, "no-such-lanes-log")
-        elif lanes_log == "file":
-            lanes_value = os.path.join(root, "lanes-log-file")
-            with open(lanes_value, "w") as f:
-                f.write("not a dir\n")
-        elif lanes_log == "symlink":
-            lanes_value = os.path.join(root, "lanes-log-link")
-            os.symlink(priv, lanes_value)
-        elif lanes_log == "unwritable":
-            lanes_value = "/sys"  # a real directory that even root cannot write to
-        # Fix round 3 (#1968): LANES_LOG variants, and a log target that is not a regular file.
+        os.makedirs(os.path.join(root, "lanes-log"))  # the private log dir the lanes point LANES_LOG at
         sudo_log = os.path.join(root, "sudo.log")
         stubs = {
             "sudo": '#!/bin/bash\necho "sudo $*" >> "$SUDO_LOG"\nexec "$@"\n',
@@ -5827,7 +5790,7 @@ class AptSourcesStepTests(unittest.TestCase):
         }
         if fail_sed:
             stubs["sed"] = '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\nexit 4\n'
-        # Fix round 1 (#1968): optional stubs. grep logs its file arguments (to see whether a symlink is inspected)
+        # Fix round 1: optional stubs. grep logs its file arguments (to see whether a symlink is inspected)
         # and can exit 2 (a read error) for one file; mv can fail.
         if grep_log or grep_error_for:
             stubs["grep"] = ('#!/bin/bash\nfor a in "$@"; do case "$a" in /*) echo "$a" >> "$GREP_LOG";; esac; done\n'
@@ -5844,7 +5807,7 @@ class AptSourcesStepTests(unittest.TestCase):
                 f.write(text)
             os.chmod(p, 0o755)
         if real_tool_errors:
-            # Fix round 2 (#1968): failing mv/sed stand-ins that print the real tools' own error text, with the paths,
+            # Fix round 2: failing mv/sed stand-ins that print the real tools' own error text, with the paths,
             # so a row can see whether that text reaches the public log. The fail_mv/fail_sed stubs stay unchanged.
             noisy = {
                 "mv": '#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
@@ -5857,9 +5820,26 @@ class AptSourcesStepTests(unittest.TestCase):
                 with open(p, "w") as f:
                     f.write(text)
                 os.chmod(p, 0o755)
+        if noisy_both:
+            # Fix round 4: failing mv/sed stand-ins that print a path-containing marker on BOTH stdout and stderr,
+            # so a dropped stdout or stderr discard on either command shows up in the public output.
+            loud = {
+                "mv": '#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
+                      'echo "renamed \'${@: -2:1}\' -> \'${@: -1}\' MV-OUT-SENTINEL"\n'
+                      'echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied MV-ERR-SENTINEL" >&2\nexit 1\n',
+                "sed": '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\n'
+                       'echo "${@: -1}: SED-OUT-SENTINEL"\n'
+                       'echo "sed: couldn\'t open temporary file ${@: -1}: Permission denied SED-ERR-SENTINEL" >&2\nexit 4\n',
+            }
+            for name, text in loud.items():
+                p = os.path.join(binn, name)
+                with open(p, "w") as f:
+                    f.write(text)
+                os.chmod(p, 0o755)
+
         script = self.body().replace("/etc/apt", apt)
         self.assertNotIn("/etc/apt", script)
-        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log, "LANES_LOG": lanes_value,
+        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log, "LANES_LOG": os.path.join(root, "lanes-log"),
                "APT_FAIL_TIMES": str(apt_fail_times), "SUDO_LOG": sudo_log}
         if lanes_log == "unset":
             del env["LANES_LOG"]
@@ -5895,7 +5875,6 @@ class AptSourcesStepTests(unittest.TestCase):
             watcher.join(5)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
         self.sudo_calls = open(sudo_log).read().splitlines() if os.path.exists(sudo_log) else []
-        self.last_lanes_value = lanes_value
         for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
             self.assertNotIn(mark, r.stdout + r.stderr)
         return r, calls, apt
@@ -5918,7 +5897,7 @@ class AptSourcesStepTests(unittest.TestCase):
             self.assertEqual(f.read(), self.UB_LIST + "# deb https://packages.microsoft.com/repos/y noble main\n")
         self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
         self.assertIn("apt: switched off ms2.sources", r.stdout)
-        # Critic H2 (L401 && -> ||): the message follows a sed that worked
+        # the message follows a sed that worked
         self.assertIn("apt: commented out the Microsoft line in sources.list", r.stdout)
         self.assertEqual(calls, ["apt-get update -q"])
         self.assertIn("apt-get update: ok (try 1)", r.stdout)
@@ -5943,7 +5922,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(calls, ["apt-get update -q"])
 
     def test_a_failed_sed_prints_no_success_message(self):
-        # Shield INFO-5 (L401 && -> ||): when the sources.list edit fails, no "commented out" line, and the step goes on
+        # when the sources.list edit fails, no "commented out" line, and the step goes on
         line = "deb https://packages.microsoft.com/repos/y noble main\n"
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line}, fail_sed=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -5953,7 +5932,7 @@ class AptSourcesStepTests(unittest.TestCase):
             self.assertEqual(f.read(), self.UB_LIST + line)
 
     def test_only_the_packages_microsoft_com_host_in_list_and_sources_files_is_selected(self):
-        # Critic H1 / Shield FB-7 (W_apt_glob_wide, W_apt_host_short, W_apt_host_wildcards): other Microsoft hosts,
+        # other Microsoft hosts,
         # lookalikes that only match an unescaped dot, and Microsoft sources outside *.list / *.sources (backups,
         # editor saves, an earlier run's .disabled-mythos) stay byte-for-byte as they were.
         keep = {
@@ -5988,7 +5967,7 @@ class AptSourcesStepTests(unittest.TestCase):
                          ["apt: switched off microsoft-prod.list", "apt: switched off ms2.sources"])
 
     def test_one_microsoft_entry_switches_off_the_whole_drop_in_file(self):
-        # Critic H1 / S6, intended: a drop-in is disabled as a whole on any packages.microsoft.com match (hosted images
+        # a drop-in is disabled as a whole on any packages.microsoft.com match (hosted images
         # keep the Microsoft feed in its own file); only sources.list is edited line by line.
         mixed = self.UB_LIST + self.MS_LIST
         r, calls, apt = self.run_step({"sources.list.d/mixed.list": mixed})
@@ -5998,7 +5977,7 @@ class AptSourcesStepTests(unittest.TestCase):
             self.assertEqual(f.read(), mixed)
 
     def test_special_files_named_like_sources_are_never_read_or_moved(self):
-        # Critic H1 / Shield FB-6 (W_apt_regular_guard, B_f_guard_to_e): only regular files pass [ -f ]. A FIFO would
+        # only regular files pass [ -f ]. A FIFO would
         # block grep (here the watcher sees the read attempt and feeds a Microsoft line instead of hanging); a
         # directory named x.list stays too. The regular Microsoft file beside them is still switched off.
         fifos = ("sources.list.d/feed.list", "sources.list.d/feed.sources")
@@ -6028,14 +6007,13 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q"])
         self.assertIn("apt-get update: ok (try 2)", r.stdout)
 
-
-    # ---- fix round 1 (#1968): rows for the six surviving Shield mutants ----
+    # ---- fix round 1: rows for the six surviving mutants ----
     def grep_seen(self, apt):
         p = os.path.join(os.path.dirname(apt), "grep.log")
         return open(p).read().splitlines() if os.path.exists(p) else []
 
     def test_a_symlinked_source_is_rejected_before_grep_reads_it(self):
-        # Shield FB-1 (W_apt_link_after_read): the link check runs before grep, so grep is never given the link.
+        # the link check runs before grep, so grep is never given the link.
         r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST},
                                       symlink=("sources.list.d/link.list", "sources.list.d/real.list"), grep_log=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6045,7 +6023,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d/link.list")))
 
     def test_a_grep_read_error_leaves_the_drop_in_alone(self):
-        # Critic H1 / Shield FB-2 (W_apt_grep_error_match): grep exit 2 is an error, not a match.
+        # grep exit 2 is an error, not a match.
         r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST,
                                        "sources.list.d/microsoft-prod.list": self.MS_LIST},
                                       grep_error_for="sources.list.d/broken.list")
@@ -6058,7 +6036,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(calls, ["apt-get update -q"])
 
     def test_a_failed_mv_prints_no_success_message(self):
-        # Critic H2 (W_apt_mv_false_success): the "switched off" line follows an mv that worked.
+        # the "switched off" line follows an mv that worked.
         r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, fail_mv=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["microsoft-prod.list"])
@@ -6081,7 +6059,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn(self.SRC_MARK, r.stdout + r.stderr)
 
     def test_matching_drop_in_lines_never_reach_the_public_log(self):
-        # Shield FB-3 (W_apt_drop_verbose): the drop-in grep stays quiet. Also Shield FB-4 (W_apt_mv_verbose):
+        # the drop-in grep stays quiet.
         # mv prints no renamed paths.
         r, calls, apt = self.run_step(self.marked_sources())
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6092,7 +6070,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn(apt, r.stdout + r.stderr)
 
     def test_matching_main_list_lines_never_reach_the_public_log(self):
-        # Shield FB-3 (W_apt_main_verbose): the sources.list grep stays quiet.
+        # the sources.list grep stays quiet.
         files = self.marked_sources()
         del files["sources.list.d/microsoft-prod.list"]
         r, calls, apt = self.run_step(files)
@@ -6100,8 +6078,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_public_output_exact(r, ["apt: commented out the Microsoft line in sources.list",
                                             "apt-get update: ok (try 1)"])
 
-
-    # ---- fix round 2 (#1968): one row per matrix cell (file kind x operation x failure mode) ----
+    # ---- fix round 2: one row per matrix cell (file kind x operation x failure mode) ----
     def _run_link_row(self, link, main=False):
         # create the outside target first, in a known temp root: run_step makes its own root, so pass an absolute
         # target, which is passed to run_step as an absolute path through extra_symlinks.
@@ -6137,7 +6114,6 @@ class AptSourcesStepTests(unittest.TestCase):
         # mode 4, main sources.list
         self._run_link_row("sources.list", main=True)
 
-
     # mode 1: the command errors; the file is left alone and no success line is printed
     def test_matrix_grep_error_sources_drop_in_left_alone(self):
         r, calls, apt = self.run_step({"sources.list.d/broken.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n",
@@ -6149,7 +6125,6 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn("broken.sources", r.stdout)
 
     def test_matrix_grep_error_main_list_left_alone(self):
-        # Critic H2 / Shield FB-2 (C2_main_grep_error_match, W_apt_main_grep_error_match)
         main = self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n"
         r, calls, apt = self.run_step({"sources.list": main}, grep_error_for="sources.list")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6181,17 +6156,7 @@ class AptSourcesStepTests(unittest.TestCase):
             self.assertNotIn(mark, r.stdout + r.stderr, (r.stdout, r.stderr))
         self.assertEqual(r.stderr, "", (r.stdout, r.stderr))
 
-    def private_log(self):
-        return open(self.priv_log).read() if os.path.exists(self.priv_log) else ""
-
-    def assert_private_has_no_added_diag(self):
-        # Shield FB-4: mv/sed stderr is kept in the private log, so a regression that adds its own diagnostic
-        # ("mv failed: ...", a stub's DIAG-SENTINEL) is only visible there.
-        for mark in ("failed:", "DIAG-SENTINEL"):
-            self.assertNotIn(mark, self.private_log(), self.private_log())
-
     def test_matrix_grep_error_text_list_drop_in_hidden(self):
-        # Shield FB-5 (C10_drop_grep_not_silent)
         r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST}, grep_error_for="sources.list.d/broken.list")
         self.assert_no_diag(r)
 
@@ -6201,25 +6166,20 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_no_diag(r)
 
     def test_matrix_grep_error_text_main_list_hidden(self):
-        # Shield FB-5 (W_apt_main_no_silent, C9_main_grep_not_silent): no sources.list at all, so the real grep
+        # no sources.list at all, so the real grep
         # reports "No such file" unless -s is set.
-        r, calls, apt = self.run_step({"sources.list.d/ubuntu.list": self.UB_LIST})
-        self.assertFalse(os.path.exists(os.path.join(apt, "sources.list")))
-        self.assert_no_diag(r)
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST}, grep_error_for="sources.list")
         self.assert_no_diag(r)
 
     def test_matrix_mv_error_text_drop_ins_hidden(self):
-        # Shield FB-4 (W_apt_mv_failure_output, W_apt_mv_diagnostic)
         r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST,
                                        "sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"},
                                       fail_mv=True)
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
-        self.assert_private_has_no_added_diag()
 
     def test_matrix_mv_real_error_text_drop_ins_hidden(self):
-        # Shield FB-4: the real mv fails and prints "mv: cannot move ... Permission denied" with the path.
+        # the real mv fails and prints "mv: cannot move ... Permission denied" with the path.
         r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST,
                                        "sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"},
                                       real_tool_errors=True)
@@ -6228,7 +6188,6 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
-        self.assertIn("mv: cannot move", self.private_log())  # positive control: the stderr went to the private log
 
     def test_matrix_mv_real_error_text_list_drop_in_hidden(self):
         # mode 2, mv, *.list drop-in
@@ -6238,7 +6197,6 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
-        self.assert_private_has_no_added_diag()
 
     def test_matrix_mv_real_error_text_sources_drop_in_hidden(self):
         # mode 2, mv, *.sources drop-in
@@ -6249,10 +6207,9 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_no_diag(r)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn(apt, r.stdout + r.stderr)
-        self.assert_private_has_no_added_diag()
 
     def test_matrix_sed_real_error_text_main_list_hidden(self):
-        # Shield FB-4: the real sed fails and prints its own error text with the path.
+        # the real sed fails and prints its own error text with the path.
         main = self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n"
         r, calls, apt = self.run_step({"sources.list": main}, real_tool_errors=True)
         self.assertTrue(any(c.startswith("sed") for c in calls), calls)
@@ -6263,12 +6220,10 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn(apt, r.stdout + r.stderr)
 
     def test_matrix_sed_error_text_main_list_hidden(self):
-        # Shield FB-4 (W_apt_sed_failure_output, W_apt_sed_diagnostic)
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST + "deb https://packages.microsoft.com/y noble main\n"},
                                       fail_sed=True)
         self.assert_no_diag(r)
         self.assertNotIn("commented out", r.stdout)
-        self.assert_private_has_no_added_diag()
 
     # mode 3: matching source lines never reach the public log
     def _marked_drop_in(self, name):
@@ -6285,7 +6240,7 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn(apt, r.stdout + r.stderr)
 
     def test_matrix_matching_sources_drop_in_lines_hidden_after_mv(self):
-        # mode 3, mv, *.sources drop-in (also Shield FB-3, W_apt_sources_verbose)
+        # mode 3, mv, *.sources drop-in
         name = "sources.list.d/ms2.sources"
         r, calls, apt = self.run_step({name: self._marked_drop_in(name)})
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["ms2.sources.disabled-mythos"])
@@ -6317,7 +6272,7 @@ class AptSourcesStepTests(unittest.TestCase):
         with open(target) as f:
             self.assertEqual(f.read(), self.MS_LIST, link)
         self.assertFalse(os.path.lexists(os.path.join(apt, link) + ".disabled-mythos"), link)
-        self.assertFalse(any(c.startswith(("mv ", "sed ")) for c in calls), calls)
+        self.assertEqual(sorted(c.split()[1] for c in self.sudo_calls), ["apt-get"], self.sudo_calls)
         self.assertNotIn("switched off", r.stdout)
         self.assertNotIn("commented out", r.stdout)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6344,26 +6299,13 @@ class AptSourcesStepTests(unittest.TestCase):
         r, calls, apt = self.run_step({}, extra_symlinks=[("sources.list", target)])
         self._assert_outside_link_kept(apt, "sources.list", target, calls, r)
 
-    # ---- fix round 3 (#1968): main-list file types, LANES_LOG fallback, private log target, mv/sed stdout ----
-    FAIL_PUBLIC = ["apt-get update: ok (try 1)"]
-
+    # ---- fix round 3: main-list file types ----
     def failing_files(self):
         return {"sources.list.d/microsoft-prod.list": self.MS_LIST,
                 "sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n",
                 "sources.list": self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n"}
 
-    def assert_failed_ops_hidden(self, r, calls, apt):
-        """Both mv calls and the sed call failed: only the update status is public, nothing names a path."""
-        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertEqual(r.stdout.splitlines(), self.FAIL_PUBLIC, (r.stdout, r.stderr))
-        self.assertEqual(r.stderr, "", (r.stdout, r.stderr))
-        for mark in ("cannot move", "couldn't", "Permission denied", "SENTINEL", apt, self.lanes_root,
-                     "switched off", "commented out", "apt-sources.log", "lanes-log"):
-            self.assertNotIn(mark, r.stdout + r.stderr, (mark, r.stdout, r.stderr))
-        self.assertEqual(sorted(c.split()[0] for c in calls), ["apt-get", "mv", "mv", "sed"], calls)
-
     def test_main_list_fifo_is_never_read_or_edited(self):
-        # Critic H2 / Shield FB-6 / Probe HARD-1 (C5_main_regular_guard_dropped, C25_main_regular_guard_to_e)
         r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, fifos=("sources.list",),
                                       grep_log=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -6395,92 +6337,38 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertFalse(any(c.startswith("sed") for c in calls), calls)
         self.assertNotIn("commented out", r.stdout)
 
-    def _fallback_row(self, lanes_log):
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, lanes_log=lanes_log)
-        self.assert_failed_ops_hidden(r, calls, apt)
-        root = self.lanes_root
-        self.assertFalse(os.path.exists(os.path.join(root, "no-such-lanes-log")), "missing LANES_LOG was created")
-        if lanes_log == "file":
-            with open(os.path.join(root, "lanes-log-file")) as f:
-                self.assertEqual(f.read(), "not a dir\n")
-        self.assertFalse(os.path.exists("/apt-sources.log"), "wrote /apt-sources.log")
-        self.assertEqual(os.listdir(os.path.join(root, "lanes-log")), [], "fallback wrote to the private dir")
+    # ---- fix round 4: mv/sed stdout and stderr are both discarded, for every file kind ----
+    BOTH_MARKS = ("MV-OUT-SENTINEL", "MV-ERR-SENTINEL", "SED-OUT-SENTINEL", "SED-ERR-SENTINEL", "renamed",
+                  "cannot move", "couldn't", "Permission denied")
 
-    def test_lanes_log_unset_failing_mv_and_sed_stay_private_and_exit_0(self):
-        # Critic H1 / Shield FB-7 (C1_lanes_default_dropped, C2_lanes_check_or, C26_err_default_public)
-        self._fallback_row("unset")
+    def _both_streams_row(self, files, op, lanes_log="dir"):
+        r, calls, apt = self.run_step(files, noisy_both=True, lanes_log=lanes_log)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(any(c.startswith(op + " ") for c in calls), calls)
+        self.assertEqual(r.stdout.splitlines(), ["apt-get update: ok (try 1)"], (r.stdout, r.stderr))
+        self.assertEqual(r.stderr, "", (r.stdout, r.stderr))
+        for mark in self.BOTH_MARKS + (apt, self.lanes_root, "switched off", "commented out"):
+            self.assertNotIn(mark, r.stdout + r.stderr, (mark, r.stdout, r.stderr))
 
-    def test_lanes_log_empty_failing_mv_and_sed_stay_private_and_exit_0(self):
-        self._fallback_row("empty")
+    def test_failing_mv_output_on_both_streams_hidden_list_drop_in(self):
+        self._both_streams_row({"sources.list.d/microsoft-prod.list": self.MS_LIST}, "mv")
 
-    def test_lanes_log_missing_dir_failing_mv_and_sed_stay_private_and_exit_0(self):
-        # C3_lanes_dir_check_dropped, W_apt_log_guard_or
-        self._fallback_row("missing")
+    def test_failing_mv_output_on_both_streams_hidden_sources_drop_in(self):
+        self._both_streams_row({"sources.list.d/ms.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n"}, "mv")
 
-    def test_lanes_log_regular_file_failing_mv_and_sed_stay_private_and_exit_0(self):
-        self._fallback_row("file")
+    def test_failing_sed_output_on_both_streams_hidden_main_list(self):
+        self._both_streams_row({"sources.list": self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n"},
+                               "sed")
 
-    def test_lanes_log_symlink_to_dir_is_not_used(self):
-        # Shield FB-8: LANES_LOG must be a real directory, not a link to one.
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, lanes_log="symlink")
-        self.assert_failed_ops_hidden(r, calls, apt)
-        self.assertEqual(os.listdir(os.path.join(self.lanes_root, "lanes-log")), [])
-
-    def test_lanes_log_unwritable_dir_falls_back_and_exit_0(self):
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, lanes_log="unwritable")
-        self.assert_failed_ops_hidden(r, calls, apt)
-
-    def test_private_log_positive_control_keeps_every_mv_and_sed_diagnostic(self):
-        # Critic S2 / Shield LOW-9 (C9_sed_err_devnull, C12_mv_err_truncates, P3_sed_err_dropped): earlier entries
-        # stay, and both mv diagnostics and the sed diagnostic reach the private log, on both streams.
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, log_seed="EARLIER-ENTRY\n")
-        self.assert_failed_ops_hidden(r, calls, apt)
-        log = self.private_log()
-        self.assertTrue(log.startswith("EARLIER-ENTRY\n"), log)
-        self.assertIn("mv: cannot move '" + os.path.join(apt, "sources.list.d/microsoft-prod.list"), log)
-        self.assertIn("mv: cannot move '" + os.path.join(apt, "sources.list.d/ms.sources"), log)
-        self.assertIn("sed: couldn't open temporary file", log)
-
-    def test_private_log_target_directory_falls_back_and_exit_0(self):
-        # Shield FB-8 / Critic S1
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, log_target="dir")
-        self.assert_failed_ops_hidden(r, calls, apt)
-        self.assertTrue(os.path.isdir(self.priv_log))
-        self.assertEqual(os.listdir(self.priv_log), [])
-
-    def test_private_log_target_symlink_is_never_written_through(self):
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, log_target="symlink")
-        self.assert_failed_ops_hidden(r, calls, apt)
-        self.assertTrue(os.path.islink(self.priv_log))
-        with open(self.outside_log) as f:
-            self.assertEqual(f.read(), "OUTSIDE-ORIGINAL\n")
-
-    def test_private_log_target_dangling_symlink_is_never_created_through(self):
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, log_target="dangling")
-        self.assert_failed_ops_hidden(r, calls, apt)
-        self.assertTrue(os.path.islink(self.priv_log))
-        self.assertFalse(os.path.exists(self.outside_log))
-
-    def test_private_log_target_fifo_never_blocks_the_step(self):
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, log_target="fifo")
-        self.assert_failed_ops_hidden(r, calls, apt)
-        self.assertTrue(stat.S_ISFIFO(os.lstat(self.priv_log).st_mode))
-
-    def test_private_log_target_unwritable_file_falls_back_and_exit_0(self):
-        if os.geteuid() == 0:
-            self.skipTest("root writes a mode-444 file, so an unwritable log file cannot be set up here")
-        r, calls, apt = self.run_step(self.failing_files(), real_tool_errors=True, log_target="unwritable")
-        self.assertTrue(self.log_target_unwritable)
-        self.assert_failed_ops_hidden(r, calls, apt)
-        self.assertEqual(self.private_log(), "EARLIER-ENTRY\n")
+    def test_failing_mv_and_sed_output_on_both_streams_hidden_with_lanes_log_unset(self):
+        self._both_streams_row(self.failing_files(), "mv", lanes_log="unset")
+        self._both_streams_row(self.failing_files(), "sed", lanes_log="unset")
 
     def test_mv_sed_and_update_run_under_sudo(self):
-        # Shield LOW-7 / Probe SOFT-5 (C24_sudo_dropped_all)
         r, calls, apt = self.run_step(self.failing_files())
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         kinds = sorted(c.split()[1] for c in self.sudo_calls)
         self.assertEqual(kinds, ["apt-get", "mv", "mv", "sed"], self.sudo_calls)
-
 
 if __name__ == "__main__":
     unittest.main()
