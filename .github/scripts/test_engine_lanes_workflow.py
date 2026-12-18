@@ -5875,6 +5875,9 @@ class AptSourcesStepTests(unittest.TestCase):
             watcher.join(5)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
         self.sudo_calls = open(sudo_log).read().splitlines() if os.path.exists(sudo_log) else []
+        # Fix round 5 (Shield FB-10): mv/sed diagnostics are discarded, never kept in the private log dir, which the
+        # Private log step can save. The temp lanes-log dir must still be empty after every run, also when LANES_LOG is unset.
+        self.assertEqual(os.listdir(os.path.join(root, "lanes-log")), [], "private log dir is not empty")
         for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
             self.assertNotIn(mark, r.stdout + r.stderr)
         return r, calls, apt
