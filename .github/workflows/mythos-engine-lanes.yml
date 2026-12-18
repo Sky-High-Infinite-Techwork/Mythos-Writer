@@ -391,60 +391,19 @@ jobs:
         if: steps.mode.outputs.mode != 'off'
         run: |
           set -uo pipefail
-          shopt -s nullglob
-          # ms_lines FILE prints the line numbers whose repository URI has the exact host packages.microsoft.com
-          # (deb822 *.sources: the URIs field and its continuation lines; otherwise one-line format). It exits
-          # non-zero on a read error and prints nothing to stderr. ms_host FILE is true only on a match, never on error.
-          ms_lines() {
-            local kind=list
-            case "$1" in *.sources) kind=deb822;; esac
-            awk -v kind="$kind" '
-            function ms(u,   h) {
-              if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
-              h = substr(u, index(u, "://") + 3)
-              sub(/[\/?#].*/, "", h)
-              sub(/^.*@/, "", h)
-              sub(/:[0-9]*$/, "", h)
-              return tolower(h) == "packages.microsoft.com"
-            }
-            kind == "deb822" {
-              if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
-              if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
-              else if ($0 ~ /^#/) { inuris = 0; next }
-              else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
-              else { inuris = 0; next }
-              sub(/#.*/, "", v)
-              n = split(v, t, /[ \t]+/)
-              for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
-              next
-            }
-            {
-              v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
-              if (v == "") next
-              n = split(v, t, /[ \t]+/)
-              if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
-              k = 2
-              if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
-              if (k <= n && ms(t[k])) print NR
-            }
-            ' "$1" 2>/dev/null
-          }
-          ms_host() { local out; out=$(ms_lines "$1") || return 1; [ -n "$out" ]; }
-          # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if ms_host "$f"; then
-              # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
-              dest="$f.disabled-mythos"; n=0
-              while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
-              if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
-            fi
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && ms_main=$(ms_lines /etc/apt/sources.list) && [ -n "$ms_main" ]; then
-            set --
-            for n in $ms_main; do set -- "$@" -e "${n}s/^/# /"; done
-            if { sudo sed -i "$@" /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
-          fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
             echo "apt-get update: failed (try $i)"
@@ -1549,60 +1508,19 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
-          shopt -s nullglob
-          # ms_lines FILE prints the line numbers whose repository URI has the exact host packages.microsoft.com
-          # (deb822 *.sources: the URIs field and its continuation lines; otherwise one-line format). It exits
-          # non-zero on a read error and prints nothing to stderr. ms_host FILE is true only on a match, never on error.
-          ms_lines() {
-            local kind=list
-            case "$1" in *.sources) kind=deb822;; esac
-            awk -v kind="$kind" '
-            function ms(u,   h) {
-              if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
-              h = substr(u, index(u, "://") + 3)
-              sub(/[\/?#].*/, "", h)
-              sub(/^.*@/, "", h)
-              sub(/:[0-9]*$/, "", h)
-              return tolower(h) == "packages.microsoft.com"
-            }
-            kind == "deb822" {
-              if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
-              if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
-              else if ($0 ~ /^#/) { inuris = 0; next }
-              else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
-              else { inuris = 0; next }
-              sub(/#.*/, "", v)
-              n = split(v, t, /[ \t]+/)
-              for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
-              next
-            }
-            {
-              v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
-              if (v == "") next
-              n = split(v, t, /[ \t]+/)
-              if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
-              k = 2
-              if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
-              if (k <= n && ms(t[k])) print NR
-            }
-            ' "$1" 2>/dev/null
-          }
-          ms_host() { local out; out=$(ms_lines "$1") || return 1; [ -n "$out" ]; }
-          # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if ms_host "$f"; then
-              # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
-              dest="$f.disabled-mythos"; n=0
-              while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
-              if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
-            fi
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && ms_main=$(ms_lines /etc/apt/sources.list) && [ -n "$ms_main" ]; then
-            set --
-            for n in $ms_main; do set -- "$@" -e "${n}s/^/# /"; done
-            if { sudo sed -i "$@" /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
-          fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
             echo "apt-get update: failed (try $i)"
@@ -2371,60 +2289,19 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
-          shopt -s nullglob
-          # ms_lines FILE prints the line numbers whose repository URI has the exact host packages.microsoft.com
-          # (deb822 *.sources: the URIs field and its continuation lines; otherwise one-line format). It exits
-          # non-zero on a read error and prints nothing to stderr. ms_host FILE is true only on a match, never on error.
-          ms_lines() {
-            local kind=list
-            case "$1" in *.sources) kind=deb822;; esac
-            awk -v kind="$kind" '
-            function ms(u,   h) {
-              if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
-              h = substr(u, index(u, "://") + 3)
-              sub(/[\/?#].*/, "", h)
-              sub(/^.*@/, "", h)
-              sub(/:[0-9]*$/, "", h)
-              return tolower(h) == "packages.microsoft.com"
-            }
-            kind == "deb822" {
-              if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
-              if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
-              else if ($0 ~ /^#/) { inuris = 0; next }
-              else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
-              else { inuris = 0; next }
-              sub(/#.*/, "", v)
-              n = split(v, t, /[ \t]+/)
-              for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
-              next
-            }
-            {
-              v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
-              if (v == "") next
-              n = split(v, t, /[ \t]+/)
-              if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
-              k = 2
-              if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
-              if (k <= n && ms(t[k])) print NR
-            }
-            ' "$1" 2>/dev/null
-          }
-          ms_host() { local out; out=$(ms_lines "$1") || return 1; [ -n "$out" ]; }
-          # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if ms_host "$f"; then
-              # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
-              dest="$f.disabled-mythos"; n=0
-              while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
-              if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
-            fi
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && ms_main=$(ms_lines /etc/apt/sources.list) && [ -n "$ms_main" ]; then
-            set --
-            for n in $ms_main; do set -- "$@" -e "${n}s/^/# /"; done
-            if { sudo sed -i "$@" /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
-          fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
             echo "apt-get update: failed (try $i)"
@@ -3084,60 +2961,19 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
-          shopt -s nullglob
-          # ms_lines FILE prints the line numbers whose repository URI has the exact host packages.microsoft.com
-          # (deb822 *.sources: the URIs field and its continuation lines; otherwise one-line format). It exits
-          # non-zero on a read error and prints nothing to stderr. ms_host FILE is true only on a match, never on error.
-          ms_lines() {
-            local kind=list
-            case "$1" in *.sources) kind=deb822;; esac
-            awk -v kind="$kind" '
-            function ms(u,   h) {
-              if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
-              h = substr(u, index(u, "://") + 3)
-              sub(/[\/?#].*/, "", h)
-              sub(/^.*@/, "", h)
-              sub(/:[0-9]*$/, "", h)
-              return tolower(h) == "packages.microsoft.com"
-            }
-            kind == "deb822" {
-              if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
-              if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
-              else if ($0 ~ /^#/) { inuris = 0; next }
-              else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
-              else { inuris = 0; next }
-              sub(/#.*/, "", v)
-              n = split(v, t, /[ \t]+/)
-              for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
-              next
-            }
-            {
-              v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
-              if (v == "") next
-              n = split(v, t, /[ \t]+/)
-              if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
-              k = 2
-              if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
-              if (k <= n && ms(t[k])) print NR
-            }
-            ' "$1" 2>/dev/null
-          }
-          ms_host() { local out; out=$(ms_lines "$1") || return 1; [ -n "$out" ]; }
-          # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if ms_host "$f"; then
-              # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
-              dest="$f.disabled-mythos"; n=0
-              while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
-              if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
-            fi
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && ms_main=$(ms_lines /etc/apt/sources.list) && [ -n "$ms_main" ]; then
-            set --
-            for n in $ms_main; do set -- "$@" -e "${n}s/^/# /"; done
-            if { sudo sed -i "$@" /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
-          fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
             echo "apt-get update: failed (try $i)"
@@ -3625,60 +3461,19 @@ jobs:
       - name: Apt sources (drop the Microsoft feed, retry apt-get update)
         run: |
           set -uo pipefail
-          shopt -s nullglob
-          # ms_lines FILE prints the line numbers whose repository URI has the exact host packages.microsoft.com
-          # (deb822 *.sources: the URIs field and its continuation lines; otherwise one-line format). It exits
-          # non-zero on a read error and prints nothing to stderr. ms_host FILE is true only on a match, never on error.
-          ms_lines() {
-            local kind=list
-            case "$1" in *.sources) kind=deb822;; esac
-            awk -v kind="$kind" '
-            function ms(u,   h) {
-              if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
-              h = substr(u, index(u, "://") + 3)
-              sub(/[\/?#].*/, "", h)
-              sub(/^.*@/, "", h)
-              sub(/:[0-9]*$/, "", h)
-              return tolower(h) == "packages.microsoft.com"
-            }
-            kind == "deb822" {
-              if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
-              if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
-              else if ($0 ~ /^#/) { inuris = 0; next }
-              else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
-              else { inuris = 0; next }
-              sub(/#.*/, "", v)
-              n = split(v, t, /[ \t]+/)
-              for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
-              next
-            }
-            {
-              v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
-              if (v == "") next
-              n = split(v, t, /[ \t]+/)
-              if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
-              k = 2
-              if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
-              if (k <= n && ms(t[k])) print NR
-            }
-            ' "$1" 2>/dev/null
-          }
-          ms_host() { local out; out=$(ms_lines "$1") || return 1; [ -n "$out" ]; }
-          # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if ms_host "$f"; then
-              # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
-              dest="$f.disabled-mythos"; n=0
-              while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
-              if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
-            fi
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && ms_main=$(ms_lines /etc/apt/sources.list) && [ -n "$ms_main" ]; then
-            set --
-            for n in $ms_main; do set -- "$@" -e "${n}s/^/# /"; done
-            if { sudo sed -i "$@" /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
-          fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
             echo "apt-get update: failed (try $i)"
@@ -4212,60 +4007,19 @@ jobs:
         if: steps.token.outputs.ok == 'true'
         run: |
           set -uo pipefail
-          shopt -s nullglob
-          # ms_lines FILE prints the line numbers whose repository URI has the exact host packages.microsoft.com
-          # (deb822 *.sources: the URIs field and its continuation lines; otherwise one-line format). It exits
-          # non-zero on a read error and prints nothing to stderr. ms_host FILE is true only on a match, never on error.
-          ms_lines() {
-            local kind=list
-            case "$1" in *.sources) kind=deb822;; esac
-            awk -v kind="$kind" '
-            function ms(u,   h) {
-              if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
-              h = substr(u, index(u, "://") + 3)
-              sub(/[\/?#].*/, "", h)
-              sub(/^.*@/, "", h)
-              sub(/:[0-9]*$/, "", h)
-              return tolower(h) == "packages.microsoft.com"
-            }
-            kind == "deb822" {
-              if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
-              if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
-              else if ($0 ~ /^#/) { inuris = 0; next }
-              else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
-              else { inuris = 0; next }
-              sub(/#.*/, "", v)
-              n = split(v, t, /[ \t]+/)
-              for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
-              next
-            }
-            {
-              v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
-              if (v == "") next
-              n = split(v, t, /[ \t]+/)
-              if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
-              k = 2
-              if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
-              if (k <= n && ms(t[k])) print NR
-            }
-            ' "$1" 2>/dev/null
-          }
-          ms_host() { local out; out=$(ms_lines "$1") || return 1; [ -n "$out" ]; }
-          # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
-          for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if ms_host "$f"; then
-              # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
-              dest="$f.disabled-mythos"; n=0
-              while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
-              if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
-            fi
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && ms_main=$(ms_lines /etc/apt/sources.list) && [ -n "$ms_main" ]; then
-            set --
-            for n in $ms_main; do set -- "$@" -e "${n}s/^/# /"; done
-            if { sudo sed -i "$@" /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
-          fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
             echo "apt-get update: failed (try $i)"
