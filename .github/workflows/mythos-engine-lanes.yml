@@ -395,15 +395,15 @@ jobs:
           # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
+            if grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
               # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
               dest="$f.disabled-mythos"; n=0
               while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
               if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
             fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
-            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
+            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -1513,15 +1513,15 @@ jobs:
           # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
+            if grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
               # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
               dest="$f.disabled-mythos"; n=0
               while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
               if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
             fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
-            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
+            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -2295,15 +2295,15 @@ jobs:
           # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
+            if grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
               # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
               dest="$f.disabled-mythos"; n=0
               while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
               if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
             fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
-            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
+            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -2968,15 +2968,15 @@ jobs:
           # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
+            if grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
               # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
               dest="$f.disabled-mythos"; n=0
               while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
               if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
             fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
-            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
+            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -3469,15 +3469,15 @@ jobs:
           # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
+            if grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
               # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
               dest="$f.disabled-mythos"; n=0
               while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
               if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
             fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
-            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
+            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
@@ -4016,15 +4016,15 @@ jobs:
           # mv/sed output can carry filesystem paths: both streams of each are discarded, never printed.
           for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
             [ -f "$f" ] && [ ! -L "$f" ] || continue
-            if grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
+            if grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' "$f"; then
               # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
               dest="$f.disabled-mythos"; n=0
               while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
               if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $(basename "$f")"; }; then :; fi
             fi
           done
-          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
-            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
+          if [ -f /etc/apt/sources.list ] && [ ! -L /etc/apt/sources.list ] && grep -Eqs '^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)' /etc/apt/sources.list; then
+            if { sudo sed -E -i '\@^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)@s/^/# /' /etc/apt/sources.list >/dev/null 2>&1 && echo "apt: commented out the Microsoft line in sources.list"; }; then :; fi
           fi
           for i in 1 2 3; do
             if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi

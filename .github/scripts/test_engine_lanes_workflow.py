@@ -5940,7 +5940,7 @@ class AptSourcesStepTests(unittest.TestCase):
     UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
     # fix round 10 (engine Codex Critic): the exact-host rule as the step spells it for grep, and for sed with
     # an address delimiter that is not "/".
-    MS_RE = r"^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)"
+    MS_RE = r"^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)"
     MS_SED = "\\@" + MS_RE + "@s/^/# /"
 
     def test_microsoft_sources_are_switched_off_and_others_untouched(self):
@@ -6693,6 +6693,58 @@ class AptSourcesStepTests(unittest.TestCase):
                          [["mv", os.path.join(d, "ms.sources"), os.path.join(d, "ms.sources.disabled-mythos.1")]],
                          self.sudo_argv)
         self.assert_public_output_exact(r, ["apt: switched off ms.sources", "apt-get update: ok (try 1)"])
+
+    # ---- fix round 11 (engine Codex Critic): trailing comments and deb822 URI continuation lines ----
+    def test_a_trailing_comment_naming_the_host_does_not_disable_an_unrelated_source(self):
+        # fix round 11 (engine Codex Critic): the host counts only before a "#" on its line.
+        trail_list = "deb http://archive.ubuntu.com/ubuntu noble main # https://packages.microsoft.com/\n"
+        trail_src = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu # https://packages.microsoft.com/x\n"
+        trail_main = "deb http://archive.ubuntu.com/ubuntu noble main # https://packages.microsoft.com/\n"
+        files = {
+            "sources.list.d/trail.list": trail_list,
+            "sources.list.d/trail.sources": trail_src,
+            "sources.list": trail_main + self.MS_MAIN_LINE,
+        }
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["trail.list", "trail.sources"])
+        self.assertEqual(self._read(apt, "sources.list.d/trail.list"), trail_list.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/trail.sources"), trail_src.encode())
+        self.assertEqual(self._read(apt, "sources.list"), (trail_main + "# " + self.MS_MAIN_LINE).encode())
+        self.assertFalse(any(a[:1] == ["mv"] for a in self.sudo_argv), self.sudo_argv)
+        self.assert_public_output_exact(r, ["apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_a_deb822_uri_continuation_line_is_matched(self):
+        # fix round 11 (engine Codex Critic): a multiline URIs field continues on a line that starts with blanks
+        # and then the URI itself; a continuation line that is only a comment still does not count.
+        cont = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n https://packages.microsoft.com/ubuntu/24.04/prod\n"
+        comment_cont = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n # https://packages.microsoft.com/x\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/cont.sources": cont,
+            "sources.list.d/commentcont.sources": comment_cont,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["commentcont.sources", "cont.sources.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list.d/cont.sources.disabled-mythos"), cont.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/commentcont.sources"), comment_cont.encode())
+        self.assert_public_output_exact(r, ["apt: switched off cont.sources", "apt-get update: ok (try 1)"])
+
+    def test_a_real_host_with_a_trailing_comment_is_still_disabled(self):
+        # fix round 11 (engine Codex Critic): a trailing comment after the real host does not hide it.
+        ms_list = "deb https://packages.microsoft.com/repos/y noble main # microsoft\n"
+        ms_main = "deb https://packages.microsoft.com/repos/z noble main # microsoft\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/mscomment.list": ms_list,
+            "sources.list": self.UB_LIST + ms_main,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["mscomment.list.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list.d/mscomment.list.disabled-mythos"), ms_list.encode())
+        self.assertEqual(self._read(apt, "sources.list"), (self.UB_LIST + "# " + ms_main).encode())
+        self.assert_public_output_exact(r, ["apt: switched off mscomment.list",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
 
 if __name__ == "__main__":
     unittest.main()
