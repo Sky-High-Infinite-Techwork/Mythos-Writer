@@ -5938,6 +5938,10 @@ class AptSourcesStepTests(unittest.TestCase):
 
     MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
     UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+    # fix round 10 (engine Codex Critic): the exact-host rule as the step spells it for grep, and for sed with
+    # an address delimiter that is not "/".
+    MS_RE = r"^[[:space:]]*[^#[:space:]].*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)"
+    MS_SED = "\\@" + MS_RE + "@s/^/# /"
 
     def test_microsoft_sources_are_switched_off_and_others_untouched(self):
         r, calls, apt = self.run_step({
@@ -6492,7 +6496,7 @@ class AptSourcesStepTests(unittest.TestCase):
                          [["mv", first, first + ".disabled-mythos"], ["mv", second, second + ".disabled-mythos"]],
                          self.sudo_argv)
         self.assertEqual([a for a in self.sudo_argv if a[:1] == ["sed"]],
-                         [["sed", "-i", r"/packages\.microsoft\.com/s/^/# /", os.path.join(apt, "sources.list")]],
+                         [["sed", "-E", "-i", self.MS_SED, os.path.join(apt, "sources.list")]],
                          self.sudo_argv)
         self.assertTrue(any(a == ["apt-get", "update", "-q"] for a in self.sudo_argv), self.sudo_argv)
         self.assertIn("apt-get update -q", calls)
@@ -6540,9 +6544,9 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(moves, sorted([["mv", os.path.join(dd, n), os.path.join(dd, n) + ".disabled-mythos"]
                                         for n in ("feed[1]" + ext, "ms feed" + ext)]), self.sudo_argv)
         self.assertEqual(sorted(a for a in self.sudo_argv if a[0] != "mv"), [["apt-get", "update", "-q"]], self.sudo_argv)
-        # the apt-get stub itself calls grep -c on its call log; only the step's -qs lookups are checked here
-        greps = sorted(a for a in self.grep_argv if a[:1] == ["-qs"])
-        self.assertEqual(greps, sorted([["-qs", r"packages\.microsoft\.com", os.path.join(dd, n)]
+        # the apt-get stub itself calls grep -c on its call log; only the step's -Eqs lookups are checked here
+        greps = sorted(a for a in self.grep_argv if a[:1] == ["-Eqs"])
+        self.assertEqual(greps, sorted([["-Eqs", self.MS_RE, os.path.join(dd, n)]
                                        for n in ("feed[1]" + ext, "ms feed" + ext)]), self.grep_argv)
         self.assertEqual(calls, ["apt-get update -q"])
 
@@ -6557,7 +6561,7 @@ class AptSourcesStepTests(unittest.TestCase):
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line})
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual([a for a in self.sudo_argv if a[0] == "sed"],
-                         [["sed", "-i", r"/packages\.microsoft\.com/s/^/# /", os.path.join(apt, "sources.list")]],
+                         [["sed", "-E", "-i", self.MS_SED, os.path.join(apt, "sources.list")]],
                          self.sudo_argv)
 
     def test_mv_sed_and_update_run_under_sudo(self):
@@ -6565,6 +6569,130 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         kinds = sorted(c.split()[1] for c in self.sudo_calls)
         self.assertEqual(kinds, ["apt-get", "mv", "mv", "sed"], self.sudo_calls)
+
+    # ---- fix round 10 (engine Codex Critic): exact host match, and existing backups are kept ----
+    def _list_dir(self, apt):
+        return sorted(os.listdir(os.path.join(apt, "sources.list.d")))
+
+    def _read(self, apt, rel):
+        with open(os.path.join(apt, rel), "rb") as f:
+            return f.read()
+
+    def test_a_longer_lookalike_host_is_not_disabled(self):
+        longer_list = "deb https://packages.microsoft.com.example.org/ubuntu noble main\n"
+        longer_src = "Types: deb\nURIs: https://packages.microsoft.com.example.org/x\n"
+        longer_line = "deb https://packages.microsoft.com.example.org/repos/z noble main\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/longer.list": longer_list,
+            "sources.list.d/longer.sources": longer_src,
+            "sources.list": self.UB_LIST + longer_line + self.MS_MAIN_LINE,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["longer.list", "longer.sources"])
+        self.assertEqual(self._read(apt, "sources.list.d/longer.list"), longer_list.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/longer.sources"), longer_src.encode())
+        self.assertEqual(self._read(apt, "sources.list"),
+                         (self.UB_LIST + longer_line + "# " + self.MS_MAIN_LINE).encode())
+        self.assertFalse(any(a[:1] == ["mv"] for a in self.sudo_argv), self.sudo_argv)
+        self.assert_public_output_exact(r, ["apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_a_commented_mention_of_the_host_is_not_disabled(self):
+        files = {
+            "sources.list.d/comment.list": "# deb https://packages.microsoft.com/ubuntu noble main\n" + self.UB_LIST,
+            "sources.list.d/comment.sources": ("# URIs: https://packages.microsoft.com/x\nTypes: deb\n"
+                                               "URIs: http://archive.ubuntu.com/ubuntu\n"),
+            "sources.list": self.UB_LIST + "# deb https://packages.microsoft.com/repos/y noble main\n",
+        }
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["comment.list", "comment.sources"])
+        self.assert_sources_unchanged(apt, files)
+        for mark in ("switched off", "commented out"):
+            self.assertNotIn(mark, r.stdout)
+        self.assertFalse(any(a[:1] in (["mv"], ["sed"]) for a in self.sudo_argv), self.sudo_argv)
+
+    def test_the_real_host_is_still_disabled_at_end_of_line_port_or_query(self):
+        eol_list = "deb https://packages.microsoft.com\n"
+        query_list = "deb https://packages.microsoft.com?x=1 noble main\n"
+        port_src = "Types: deb\nURIs: http://packages.microsoft.com:443/x\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/eol.list": eol_list,
+            "sources.list.d/query.list": query_list,
+            "sources.list.d/port.sources": port_src,
+            "sources.list": self.UB_LIST + "deb http://packages.microsoft.com:443/repos/y noble main\n",
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["eol.list.disabled-mythos", "port.sources.disabled-mythos",
+                                               "query.list.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list.d/eol.list.disabled-mythos"), eol_list.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/query.list.disabled-mythos"), query_list.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/port.sources.disabled-mythos"), port_src.encode())
+        self.assertEqual(self._read(apt, "sources.list"),
+                         (self.UB_LIST + "# deb http://packages.microsoft.com:443/repos/y noble main\n").encode())
+        self.assert_public_output_exact(r, ["apt: switched off eol.list", "apt: switched off query.list",
+                                            "apt: switched off port.sources",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_a_recreated_source_never_overwrites_an_existing_backup(self):
+        src = "Types: deb\nURIs: https://packages.microsoft.com/new\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/ms.sources.disabled-mythos": "OLD-BACKUP\n",
+            "sources.list.d/ms.sources": src,
+            "sources.list.d/ms.list.disabled-mythos": "OLD-BACKUP\n",
+            "sources.list.d/ms.list": self.MS_LIST,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(self._list_dir(apt), ["ms.list.disabled-mythos", "ms.list.disabled-mythos.1",
+                                               "ms.sources.disabled-mythos", "ms.sources.disabled-mythos.1"])
+        for old in ("ms.sources.disabled-mythos", "ms.list.disabled-mythos"):
+            self.assertEqual(self._read(apt, "sources.list.d/" + old), b"OLD-BACKUP\n", old)
+        self.assertEqual(self._read(apt, "sources.list.d/ms.sources.disabled-mythos.1"), src.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/ms.list.disabled-mythos.1"), self.MS_LIST.encode())
+        self.assertEqual([a for a in self.sudo_argv if a[:1] == ["mv"]], [
+            ["mv", os.path.join(d, "ms.list"), os.path.join(d, "ms.list.disabled-mythos.1")],
+            ["mv", os.path.join(d, "ms.sources"), os.path.join(d, "ms.sources.disabled-mythos.1")]], self.sudo_argv)
+        self.assert_public_output_exact(r, ["apt: switched off ms.list", "apt: switched off ms.sources",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_a_recreated_source_skips_every_taken_backup_name(self):
+        src = "Types: deb\nURIs: https://packages.microsoft.com/new\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/ms.sources.disabled-mythos": "OLD-BACKUP\n",
+            "sources.list.d/ms.sources.disabled-mythos.1": "OLD-BACKUP-1\n",
+            "sources.list.d/ms.sources": src,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(self._list_dir(apt), ["ms.sources.disabled-mythos", "ms.sources.disabled-mythos.1",
+                                               "ms.sources.disabled-mythos.2"])
+        self.assertEqual(self._read(apt, "sources.list.d/ms.sources.disabled-mythos"), b"OLD-BACKUP\n")
+        self.assertEqual(self._read(apt, "sources.list.d/ms.sources.disabled-mythos.1"), b"OLD-BACKUP-1\n")
+        self.assertEqual(self._read(apt, "sources.list.d/ms.sources.disabled-mythos.2"), src.encode())
+        self.assertEqual([a for a in self.sudo_argv if a[:1] == ["mv"]],
+                         [["mv", os.path.join(d, "ms.sources"), os.path.join(d, "ms.sources.disabled-mythos.2")]],
+                         self.sudo_argv)
+        self.assert_public_output_exact(r, ["apt: switched off ms.sources", "apt-get update: ok (try 1)"])
+
+    def test_a_dangling_symlink_backup_name_is_never_replaced(self):
+        # fix round 10 (engine Codex Critic): a backup name taken by a dangling symlink counts as taken ([ -L ]),
+        # so the recreated source goes to the next free name and the symlink stays as it was.
+        src = "Types: deb\nURIs: https://packages.microsoft.com/new\n"
+        r, calls, apt = self.run_step({"sources.list.d/ms.sources": src}, extra_symlinks=[
+            ("sources.list.d/ms.sources.disabled-mythos", "missing-backup-target")])
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        link = os.path.join(d, "ms.sources.disabled-mythos")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), os.path.join(apt, "missing-backup-target"))
+        self.assertEqual(self._list_dir(apt), ["ms.sources.disabled-mythos", "ms.sources.disabled-mythos.1"])
+        self.assertEqual(self._read(apt, "sources.list.d/ms.sources.disabled-mythos.1"), src.encode())
+        self.assertEqual([a for a in self.sudo_argv if a[:1] == ["mv"]],
+                         [["mv", os.path.join(d, "ms.sources"), os.path.join(d, "ms.sources.disabled-mythos.1")]],
+                         self.sudo_argv)
+        self.assert_public_output_exact(r, ["apt: switched off ms.sources", "apt-get update: ok (try 1)"])
 
 if __name__ == "__main__":
     unittest.main()
