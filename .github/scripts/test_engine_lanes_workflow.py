@@ -5700,7 +5700,7 @@ class AptSourcesStepTests(unittest.TestCase):
     Static rows pin every copy (placement, identical text, never fails the job, no env or expressions).
     Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub
     sudo, apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed. The sudo stub
-    records each command it runs (self.sudo_calls). Optional stubs: grep (logs its file arguments, can fail with
+    records each command it runs (self.sudo_calls). Optional stubs: awk (logs its file arguments, can fail with
     exit 2 for one file), mv and sed (fail quietly, or with real_tool_errors print the real tools' error text,
     or with noisy_both print a path-containing marker on both stdout and stderr). LANES_LOG points at a temp dir
     unless a row asks for it to be unset.
@@ -5772,7 +5772,7 @@ class AptSourcesStepTests(unittest.TestCase):
     APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
 
     def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False,
-                grep_error_for=None, fail_mv=False, grep_log=False,
+                awk_error_for=None, fail_mv=False, awk_log=False,
                 extra_symlinks=(), real_tool_errors=False, lanes_log="dir", noisy_both=False, fail_mv_once=False):
         """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
         end only once something has opened it for reading (a non-blocking open fails until then), records that, and
@@ -5813,15 +5813,16 @@ class AptSourcesStepTests(unittest.TestCase):
             stubs["sed"] = '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\nexit 4\n'
         # Fix round 1: optional stubs. grep logs its file arguments (to see whether a symlink is inspected)
         # and can exit 2 (a read error) for one file; mv can fail.
-        if grep_log or grep_error_for:
-            # Fix round 6 (Shield FB-11): also record grep's full argv NUL-separated.
-            stubs["grep"] = ('#!/bin/bash\nfor a in "$@"; do case "$a" in /*) echo "$a" >> "$GREP_LOG";; esac; done\n'
-                             'printf "%s\\0" "$@" >> "$GREP_ARGV"; printf "\\036" >> "$GREP_ARGV"\n'
-                             'if [ -n "$GREP_ERROR_FOR" ]; then silent=0; for a in "$@"; do'
-                             ' case "$a" in -*s*) silent=1;; esac; done; for a in "$@"; do'
-                             ' if [ "$a" = "$GREP_ERROR_FOR" ]; then [ "$silent" = 1 ] ||'
-                             ' echo "grep: $a: GREP-DIAG-SENTINEL" >&2; exit 2; fi; done; fi\n'
-                             'exec /usr/bin/grep "$@"\n')
+        if awk_log or awk_error_for:
+            # Fix round 12: the step parses sources with awk (no grep), so the stub observes awk: it logs the file
+            # arguments, records the full argv NUL-separated, and exits 2 (a read error, with a diagnostic on stderr
+            # that the step must hide) for one file. A read failure is not a match. (A file made unreadable with
+            # chmod 000 is no read error when the tests run as root, hence the stub.)
+            stubs["awk"] = ('#!/bin/bash\nfor a in "$@"; do case "$a" in /*) echo "$a" >> "$AWK_LOG";; esac; done\n'
+                            'printf "%s\\0" "$@" >> "$AWK_ARGV"; printf "\\036" >> "$AWK_ARGV"\n'
+                            'if [ -n "$AWK_ERROR_FOR" ]; then for a in "$@"; do'
+                            ' if [ "$a" = "$AWK_ERROR_FOR" ]; then echo "awk: $a: AWK-DIAG-SENTINEL" >&2; exit 2; fi; done; fi\n'
+                            'exec /usr/bin/awk "$@"\n')
         if fail_mv:
             stubs["mv"] = '#!/bin/bash\nexit 1\n'
         if fail_mv_once:
@@ -5874,7 +5875,7 @@ class AptSourcesStepTests(unittest.TestCase):
                "LANES_LOG": os.path.join(root, "lanes-log"), "APT_FAIL_TIMES": str(apt_fail_times), "SUDO_LOG": sudo_log}
         if lanes_log == "unset":
             del env["LANES_LOG"]
-        env.update(SUDO_ARGV=os.path.join(root, "sudo.argv"), GREP_ARGV=os.path.join(root, "grep.argv"))
+        env.update(SUDO_ARGV=os.path.join(root, "sudo.argv"), AWK_ARGV=os.path.join(root, "awk.argv"))
         # Fix round 6 (Critic H1, Shield FB-12): the runner's public step summary and its output/env/path files sit
         # outside lanes-log, pre-filled with known bytes; the step must never write to any of them.
         sinks = {}
@@ -5884,8 +5885,8 @@ class AptSourcesStepTests(unittest.TestCase):
             with open(sinks[var], "wb") as f:
                 f.write(("pre-filled " + var + " SINK-PREFILL\n").encode())
             env[var] = sinks[var]
-        env.update(GREP_LOG=os.path.join(root, "grep.log"),
-                   GREP_ERROR_FOR=os.path.join(apt, grep_error_for) if grep_error_for else "")
+        env.update(AWK_LOG=os.path.join(root, "awk.log"),
+                   AWK_ERROR_FOR=os.path.join(apt, awk_error_for) if awk_error_for else "")
         self.fifo_reads, done = [], threading.Event()
 
         def watch():
@@ -5924,7 +5925,7 @@ class AptSourcesStepTests(unittest.TestCase):
             with open(p, "rb") as f:
                 data = f.read()
             return [[a.decode() for a in rec.split(b"\0")[:-1]] for rec in data.split(b"\x1e") if rec]
-        self.sudo_argv, self.grep_argv = records("sudo.argv"), records("grep.argv")
+        self.sudo_argv, self.awk_argv = records("sudo.argv"), records("awk.argv")
         for var, p in sinks.items():
             with open(p, "rb") as f:
                 self.assertEqual(f.read(), ("pre-filled " + var + " SINK-PREFILL\n").encode(),
@@ -5938,10 +5939,42 @@ class AptSourcesStepTests(unittest.TestCase):
 
     MS_LIST = "deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
     UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
-    # fix round 10 (engine Codex Critic): the exact-host rule as the step spells it for grep, and for sed with
-    # an address delimiter that is not "/".
-    MS_RE = r"^[[:space:]]*[^#[:space:]][^#]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)|^[[:space:]]*https?://packages\.microsoft\.com([/:?]|[[:space:]]|$)"
-    MS_SED = "\\@" + MS_RE + "@s/^/# /"
+    # fix round 12: the awk program the step runs (exact text, pinned in the argv rows), and the sed arguments for
+    # commenting out the given sources.list line numbers.
+    AWK_PROG = r"""
+  function ms(u,   h) {
+    if (u !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) return 0
+    h = substr(u, index(u, "://") + 3)
+    sub(/[\/?#].*/, "", h)
+    sub(/^.*@/, "", h)
+    sub(/:[0-9]*$/, "", h)
+    return tolower(h) == "packages.microsoft.com"
+  }
+  kind == "deb822" {
+    if ($0 ~ /^[ \t]*$/) { inuris = 0; next }
+    if ($0 ~ /^[ \t]/) { if (!inuris || $0 ~ /^[ \t]*#/) next; v = $0 }
+    else if ($0 ~ /^#/) { inuris = 0; next }
+    else if (tolower($0) ~ /^uris[ \t]*:/) { inuris = 1; v = $0; sub(/^[^:]*:/, "", v) }
+    else { inuris = 0; next }
+    sub(/#.*/, "", v)
+    n = split(v, t, /[ \t]+/)
+    for (i = 1; i <= n; i++) if (t[i] != "" && ms(t[i])) { print NR; next }
+    next
+  }
+  {
+    v = $0; sub(/#.*/, "", v); sub(/^[ \t]+/, "", v)
+    if (v == "") next
+    n = split(v, t, /[ \t]+/)
+    if (tolower(t[1]) != "deb" && tolower(t[1]) != "deb-src") next
+    k = 2
+    if (t[2] ~ /^\[/) { while (k <= n && t[k] !~ /\]$/) k++; k++ }
+    if (k <= n && ms(t[k])) print NR
+  }
+  """
+
+    @staticmethod
+    def sed_args(*lines):
+        return ["-i"] + [a for n in lines for a in ("-e", "%ds/^/# /" % n)]
 
     def test_microsoft_sources_are_switched_off_and_others_untouched(self):
         r, calls, apt = self.run_step({
@@ -6097,25 +6130,25 @@ class AptSourcesStepTests(unittest.TestCase):
             ["apt-get update -q", "sleep 10", "apt-get update -q"])
 
     # ---- fix round 1: rows for the six surviving mutants ----
-    def grep_seen(self, apt):
-        p = os.path.join(os.path.dirname(apt), "grep.log")
+    def awk_seen(self, apt):
+        p = os.path.join(os.path.dirname(apt), "awk.log")
         return open(p).read().splitlines() if os.path.exists(p) else []
 
     def test_a_symlinked_source_is_rejected_before_grep_reads_it(self):
         # the link check runs before grep, so grep is never given the link.
         r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST},
-                                      symlink=("sources.list.d/link.list", "sources.list.d/real.list"), grep_log=True)
+                                      symlink=("sources.list.d/link.list", "sources.list.d/real.list"), awk_log=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        seen = self.grep_seen(apt)
+        seen = self.awk_seen(apt)
         self.assertIn(os.path.join(apt, "sources.list.d/real.list"), seen)
         self.assertNotIn(os.path.join(apt, "sources.list.d/link.list"), seen)
         self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d/link.list")))
 
-    def test_a_grep_read_error_leaves_the_drop_in_alone(self):
+    def test_an_awk_read_error_leaves_the_drop_in_alone(self):
         # grep exit 2 is an error, not a match.
         r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST,
                                        "sources.list.d/microsoft-prod.list": self.MS_LIST},
-                                      grep_error_for="sources.list.d/broken.list")
+                                      awk_error_for="sources.list.d/broken.list")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         d = os.path.join(apt, "sources.list.d")
         self.assertEqual(sorted(os.listdir(d)), ["broken.list", "microsoft-prod.list.disabled-mythos"])
@@ -6179,9 +6212,9 @@ class AptSourcesStepTests(unittest.TestCase):
         files = {"sources.list.d/microsoft-prod.list": self.MS_LIST}
         if not main:
             files["sources.list"] = self.UB_LIST
-        r, calls, apt = self.run_step(files, extra_symlinks=[(link, target)], grep_log=True)
+        r, calls, apt = self.run_step(files, extra_symlinks=[(link, target)], awk_log=True)
         self.assertEqual(r.returncode, 0, (link, r.stdout, r.stderr))
-        seen = self.grep_seen(apt)
+        seen = self.awk_seen(apt)
         self.assertIn(os.path.join(apt, "sources.list.d/microsoft-prod.list"), seen, link)
         self.assertNotIn(os.path.join(apt, link), seen, link)
         self.assertNotIn(target, seen, link)
@@ -6204,18 +6237,18 @@ class AptSourcesStepTests(unittest.TestCase):
         self._run_link_row("sources.list", main=True)
 
     # mode 1: the command errors; the file is left alone and no success line is printed
-    def test_matrix_grep_error_sources_drop_in_left_alone(self):
+    def test_matrix_awk_error_sources_drop_in_left_alone(self):
         r, calls, apt = self.run_step({"sources.list.d/broken.sources": "Types: deb\nURIs: https://packages.microsoft.com/x\n",
                                        "sources.list.d/microsoft-prod.list": self.MS_LIST},
-                                      grep_error_for="sources.list.d/broken.sources")
+                                      awk_error_for="sources.list.d/broken.sources")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
                          ["broken.sources", "microsoft-prod.list.disabled-mythos"])
         self.assertNotIn("broken.sources", r.stdout)
 
-    def test_matrix_grep_error_main_list_left_alone(self):
+    def test_matrix_awk_error_main_list_left_alone(self):
         main = self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main\n"
-        r, calls, apt = self.run_step({"sources.list": main}, grep_error_for="sources.list")
+        r, calls, apt = self.run_step({"sources.list": main}, awk_error_for="sources.list")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         with open(os.path.join(apt, "sources.list")) as f:
             self.assertEqual(f.read(), main)
@@ -6263,19 +6296,19 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
                          sorted(rel.split("/", 1)[1] for rel in files if rel.startswith("sources.list.d/")))
 
-    def test_matrix_grep_error_text_list_drop_in_hidden(self):
-        r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST}, grep_error_for="sources.list.d/broken.list")
+    def test_matrix_awk_error_text_list_drop_in_hidden(self):
+        r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST}, awk_error_for="sources.list.d/broken.list")
         self.assert_no_diag(r)
 
-    def test_matrix_grep_error_text_sources_drop_in_hidden(self):
+    def test_matrix_awk_error_text_sources_drop_in_hidden(self):
         r, calls, apt = self.run_step({"sources.list.d/broken.sources": self.MS_LIST},
-                                      grep_error_for="sources.list.d/broken.sources")
+                                      awk_error_for="sources.list.d/broken.sources")
         self.assert_no_diag(r)
 
-    def test_matrix_grep_error_text_main_list_hidden(self):
+    def test_matrix_awk_error_text_main_list_hidden(self):
         # no sources.list at all, so the real grep
         # reports "No such file" unless -s is set.
-        r, calls, apt = self.run_step({"sources.list": self.UB_LIST}, grep_error_for="sources.list")
+        r, calls, apt = self.run_step({"sources.list": self.UB_LIST}, awk_error_for="sources.list")
         self.assert_no_diag(r)
 
     def test_matrix_mv_error_text_drop_ins_hidden(self):
@@ -6419,11 +6452,11 @@ class AptSourcesStepTests(unittest.TestCase):
 
     def test_main_list_fifo_is_never_read_or_edited(self):
         r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, fifos=("sources.list",),
-                                      grep_log=True)
+                                      awk_log=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(self.fifo_reads, [])
         self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(apt, "sources.list")).st_mode))
-        self.assertNotIn(os.path.join(apt, "sources.list"), self.grep_seen(apt))
+        self.assertNotIn(os.path.join(apt, "sources.list"), self.awk_seen(apt))
         self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
         self.assertNotIn("commented out", r.stdout)
         self.assertIn("apt: switched off microsoft-prod.list", r.stdout)
@@ -6431,11 +6464,11 @@ class AptSourcesStepTests(unittest.TestCase):
 
     def test_main_list_directory_is_never_read_or_edited(self):
         r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, dirs=("sources.list",),
-                                      grep_log=True)
+                                      awk_log=True)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertTrue(os.path.isdir(os.path.join(apt, "sources.list")))
         self.assertEqual(os.listdir(os.path.join(apt, "sources.list")), [])
-        self.assertNotIn(os.path.join(apt, "sources.list"), self.grep_seen(apt))
+        self.assertNotIn(os.path.join(apt, "sources.list"), self.awk_seen(apt))
         self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
         self.assertNotIn("commented out", r.stdout)
         self.assertEqual(calls[-1], "apt-get update -q")
@@ -6496,7 +6529,7 @@ class AptSourcesStepTests(unittest.TestCase):
                          [["mv", first, first + ".disabled-mythos"], ["mv", second, second + ".disabled-mythos"]],
                          self.sudo_argv)
         self.assertEqual([a for a in self.sudo_argv if a[:1] == ["sed"]],
-                         [["sed", "-E", "-i", self.MS_SED, os.path.join(apt, "sources.list")]],
+                         [["sed"] + self.sed_args(2) + [os.path.join(apt, "sources.list")]],
                          self.sudo_argv)
         self.assertTrue(any(a == ["apt-get", "update", "-q"] for a in self.sudo_argv), self.sudo_argv)
         self.assertIn("apt-get update -q", calls)
@@ -6521,7 +6554,7 @@ class AptSourcesStepTests(unittest.TestCase):
             d + "feed[1]" + ext: ms,
             d + "ms feed" + ext: ms,
             d + "feed1" + ext + ".disabled-mythos": backup,
-        }, extra_symlinks=[(d + "feed1" + ext, outside)], grep_log=True)
+        }, extra_symlinks=[(d + "feed1" + ext, outside)], awk_log=True)
         dd = os.path.join(apt, "sources.list.d")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(sorted(os.listdir(dd)), sorted([
@@ -6544,10 +6577,9 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertEqual(moves, sorted([["mv", os.path.join(dd, n), os.path.join(dd, n) + ".disabled-mythos"]
                                         for n in ("feed[1]" + ext, "ms feed" + ext)]), self.sudo_argv)
         self.assertEqual(sorted(a for a in self.sudo_argv if a[0] != "mv"), [["apt-get", "update", "-q"]], self.sudo_argv)
-        # the apt-get stub itself calls grep -c on its call log; only the step's -Eqs lookups are checked here
-        greps = sorted(a for a in self.grep_argv if a[:1] == ["-Eqs"])
-        self.assertEqual(greps, sorted([["-Eqs", self.MS_RE, os.path.join(dd, n)]
-                                       for n in ("feed[1]" + ext, "ms feed" + ext)]), self.grep_argv)
+        kind = "deb822" if ext == ".sources" else "list"
+        self.assertEqual(sorted(self.awk_argv), sorted([["-v", "kind=" + kind, self.AWK_PROG, os.path.join(dd, n)]
+                                                        for n in ("feed[1]" + ext, "ms feed" + ext)]), self.awk_argv)
         self.assertEqual(calls, ["apt-get update -q"])
 
     def test_list_drop_in_names_with_brackets_or_spaces_are_handled_literally(self):
@@ -6561,7 +6593,7 @@ class AptSourcesStepTests(unittest.TestCase):
         r, calls, apt = self.run_step({"sources.list": self.UB_LIST + line})
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual([a for a in self.sudo_argv if a[0] == "sed"],
-                         [["sed", "-E", "-i", self.MS_SED, os.path.join(apt, "sources.list")]],
+                         [["sed"] + self.sed_args(2) + [os.path.join(apt, "sources.list")]],
                          self.sudo_argv)
 
     def test_mv_sed_and_update_run_under_sudo(self):
@@ -6745,6 +6777,94 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assert_public_output_exact(r, ["apt: switched off mscomment.list",
                                             "apt: commented out the Microsoft line in sources.list",
                                             "apt-get update: ok (try 1)"])
+
+    # ---- fix round 12: repository URIs are parsed and only the exact URI host counts ----
+    def _assert_untouched(self, apt, files):
+        for rel, content in files.items():
+            self.assertEqual(self._read(apt, rel), content.encode(), rel)
+
+    def test_a_mirror_path_containing_the_host_is_not_disabled(self):
+        # fix round 12: the host inside another URI's path is not the repository host.
+        mirror = "deb https://mirror.example/cache/https://packages.microsoft.com/ubuntu noble main\n"
+        mirror_src = "Types: deb\nURIs: https://mirror.example/cache/https://packages.microsoft.com/x\n"
+        files = {"sources.list.d/mirror.list": mirror, "sources.list.d/mirror.sources": mirror_src,
+                 "sources.list": self.UB_LIST + mirror}
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["mirror.list", "mirror.sources"])
+        self._assert_untouched(apt, files)
+        self.assertFalse(any(a[:1] in (["mv"], ["sed"]) for a in self.sudo_argv), self.sudo_argv)
+        self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+
+    def test_a_signed_by_value_naming_the_host_is_not_disabled(self):
+        # fix round 12: only the URIs field is read in deb822, never Signed-By or other fields.
+        sb_path = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSigned-By: /usr/share/keyrings/packages.microsoft.com.gpg\n"
+        sb_url = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSigned-By: https://packages.microsoft.com/keys/key\n"
+        files = {"sources.list.d/sbpath.sources": sb_path, "sources.list.d/sburl.sources": sb_url}
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["sbpath.sources", "sburl.sources"])
+        self._assert_untouched(apt, files)
+        self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+
+    def test_an_options_block_before_the_uri_is_skipped(self):
+        # fix round 12: an [ ... ] options block with spaces sits between the type and the URI.
+        opt = "deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/code stable main\n"
+        r, calls, apt = self.run_step({"sources.list.d/opt.list": opt, "sources.list": self.UB_LIST + opt})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["opt.list.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list"), (self.UB_LIST + "# " + opt).encode())
+        self.assert_public_output_exact(r, ["apt: switched off opt.list",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_a_mixed_case_host_is_disabled(self):
+        # fix round 12: the host comparison is case-insensitive.
+        mixed = "deb https://Packages.Microsoft.COM/ubuntu noble main\n"
+        mixed_src = "Types: deb\nURIs: http://PACKAGES.microsoft.Com/x\n"
+        r, calls, apt = self.run_step({"sources.list.d/case.list": mixed, "sources.list.d/case.sources": mixed_src,
+                                       "sources.list": self.UB_LIST + mixed})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["case.list.disabled-mythos", "case.sources.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list"), (self.UB_LIST + "# " + mixed).encode())
+        self.assert_public_output_exact(r, ["apt: switched off case.list", "apt: switched off case.sources",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_a_host_with_a_port_is_disabled(self):
+        # fix round 12: a :<port> after the host is not part of the host.
+        port = "deb https://packages.microsoft.com:443/repos/y noble main\n"
+        port_src = "Types: deb\nURIs: https://packages.microsoft.com:443/x\n"
+        r, calls, apt = self.run_step({"sources.list.d/port.list": port, "sources.list.d/port.sources": port_src,
+                                       "sources.list": self.UB_LIST + port})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["port.list.disabled-mythos", "port.sources.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list"), (self.UB_LIST + "# " + port).encode())
+
+    def test_real_host_list_sources_and_continuation_lines_are_disabled(self):
+        # fix round 12: positive controls for the parser, including a deb822 URIs continuation line.
+        cont = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n https://packages.microsoft.com/ubuntu/24.04/prod\n"
+        src = "Types: deb\nURIs: https://packages.microsoft.com/x\n"
+        r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST, "sources.list.d/real.sources": src,
+                                       "sources.list.d/cont.sources": cont,
+                                       "sources.list": self.UB_LIST + self.MS_MAIN_LINE})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._list_dir(apt), ["cont.sources.disabled-mythos", "real.list.disabled-mythos",
+                                               "real.sources.disabled-mythos"])
+        self.assertEqual(self._read(apt, "sources.list.d/cont.sources.disabled-mythos"), cont.encode())
+        self.assertEqual(self._read(apt, "sources.list"), (self.UB_LIST + "# " + self.MS_MAIN_LINE).encode())
+
+    def test_only_the_microsoft_lines_of_sources_list_are_commented(self):
+        # fix round 12: sources.list is edited line by line by the parsed line numbers.
+        other = "deb https://mirror.example/cache/https://packages.microsoft.com/ubuntu noble main\n"
+        second = "deb-src https://packages.microsoft.com/repos/y noble main\n"
+        main = self.MS_MAIN_LINE + self.UB_LIST + other + second
+        r, calls, apt = self.run_step({"sources.list": main})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._read(apt, "sources.list"),
+                         ("# " + self.MS_MAIN_LINE + self.UB_LIST + other + "# " + second).encode())
+        self.assertEqual([a for a in self.sudo_argv if a[:1] == ["sed"]],
+                         [["sed"] + self.sed_args(1, 4) + [os.path.join(apt, "sources.list")]], self.sudo_argv)
 
 if __name__ == "__main__":
     unittest.main()
