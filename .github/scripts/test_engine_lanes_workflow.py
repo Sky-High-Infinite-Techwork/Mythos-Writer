@@ -5749,7 +5749,8 @@ class AptSourcesStepTests(unittest.TestCase):
     # streams on every try, and no row may see them in the step's (public) output (Shield FB-8).
     APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
 
-    def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False):
+    def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False,
+                grep_error_for=None, fail_mv=False, grep_log=False):
         """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
         end only once something has opened it for reading (a non-blocking open fails until then), records that, and
         feeds it a Microsoft line, so a read attempt is seen and never hangs the row (self.fifo_reads)."""
@@ -5779,6 +5780,15 @@ class AptSourcesStepTests(unittest.TestCase):
         }
         if fail_sed:
             stubs["sed"] = '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\nexit 4\n'
+        # Fix round 1 (#1968): optional stubs. grep logs its file arguments (to see whether a symlink is inspected)
+        # and can exit 2 (a read error) for one file; mv can fail.
+        if grep_log or grep_error_for:
+            stubs["grep"] = ('#!/bin/bash\nfor a in "$@"; do case "$a" in /*) echo "$a" >> "$GREP_LOG";; esac; done\n'
+                             'if [ -n "$GREP_ERROR_FOR" ]; then for a in "$@"; do'
+                             ' [ "$a" = "$GREP_ERROR_FOR" ] && exit 2; done; fi\n'
+                             'exec /usr/bin/grep "$@"\n')
+        if fail_mv:
+            stubs["mv"] = '#!/bin/bash\nexit 1\n'
         for name, text in stubs.items():
             p = os.path.join(binn, name)
             with open(p, "w") as f:
@@ -5788,6 +5798,8 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertNotIn("/etc/apt", script)
         env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log,
                "APT_FAIL_TIMES": str(apt_fail_times)}
+        env.update(GREP_LOG=os.path.join(root, "grep.log"),
+                   GREP_ERROR_FOR=os.path.join(apt, grep_error_for) if grep_error_for else "")
         self.fifo_reads, done = [], threading.Event()
 
         def watch():
@@ -5950,6 +5962,82 @@ class AptSourcesStepTests(unittest.TestCase):
         self.assertIn("apt-get update: ok (try 2)", r.stdout)
 
 
+
+
+    # ---- fix round 1 (#1968): rows for the six surviving Shield mutants ----
+    def grep_seen(self, apt):
+        p = os.path.join(os.path.dirname(apt), "grep.log")
+        return open(p).read().splitlines() if os.path.exists(p) else []
+
+    def test_a_symlinked_source_is_rejected_before_grep_reads_it(self):
+        # Shield FB-1 (W_apt_link_after_read): the link check runs before grep, so grep is never given the link.
+        r, calls, apt = self.run_step({"sources.list.d/real.list": self.MS_LIST},
+                                      symlink=("sources.list.d/link.list", "sources.list.d/real.list"), grep_log=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        seen = self.grep_seen(apt)
+        self.assertIn(os.path.join(apt, "sources.list.d/real.list"), seen)
+        self.assertNotIn(os.path.join(apt, "sources.list.d/link.list"), seen)
+        self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d/link.list")))
+
+    def test_a_grep_read_error_leaves_the_drop_in_alone(self):
+        # Critic H1 / Shield FB-2 (W_apt_grep_error_match): grep exit 2 is an error, not a match.
+        r, calls, apt = self.run_step({"sources.list.d/broken.list": self.MS_LIST,
+                                       "sources.list.d/microsoft-prod.list": self.MS_LIST},
+                                      grep_error_for="sources.list.d/broken.list")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["broken.list", "microsoft-prod.list.disabled-mythos"])
+        with open(os.path.join(d, "broken.list")) as f:
+            self.assertEqual(f.read(), self.MS_LIST)
+        self.assertNotIn("apt: switched off broken.list", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_a_failed_mv_prints_no_success_message(self):
+        # Critic H2 (W_apt_mv_false_success): the "switched off" line follows an mv that worked.
+        r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, fail_mv=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.exists(os.path.join(apt, "sources.list.d/microsoft-prod.list")))
+        self.assertNotIn("switched off", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    SRC_MARK = "SRC-LINE-SENTINEL"
+
+    def marked_sources(self):
+        return {"sources.list.d/microsoft-prod.list": self.MS_LIST.rstrip("\n") + " # " + self.SRC_MARK + "-drop\n",
+                "sources.list": self.UB_LIST + "deb https://packages.microsoft.com/repos/y noble main # "
+                + self.SRC_MARK + "-main\n"}
+
+    def assert_public_output_exact(self, r, want):
+        self.assertEqual(r.stdout.splitlines(), want, (r.stdout, r.stderr))
+        self.assertEqual(r.stderr, "")
+        self.assertNotIn(self.SRC_MARK, r.stdout + r.stderr)
+
+    def test_matching_drop_in_lines_never_reach_the_public_log(self):
+        # Shield FB-3 (W_apt_drop_verbose): the drop-in grep stays quiet.
+        r, calls, apt = self.run_step(self.marked_sources())
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assert_public_output_exact(r, ["apt: switched off microsoft-prod.list",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_matching_main_list_lines_never_reach_the_public_log(self):
+        # Shield FB-3 (W_apt_main_verbose): the sources.list grep stays quiet.
+        files = self.marked_sources()
+        del files["sources.list.d/microsoft-prod.list"]
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assert_public_output_exact(r, ["apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_the_rename_prints_only_the_fixed_status_line(self):
+        # Shield FB-4 (W_apt_mv_verbose): mv prints no renamed paths.
+        r, calls, apt = self.run_step(self.marked_sources())
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assert_public_output_exact(r, ["apt: switched off microsoft-prod.list",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+        self.assertNotIn("->", r.stdout)
+        self.assertNotIn(apt, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
