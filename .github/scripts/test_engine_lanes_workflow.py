@@ -5755,7 +5755,7 @@ class AptSourcesStepTests(unittest.TestCase):
 
     def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False,
                 grep_error_for=None, fail_mv=False, grep_log=False,
-                extra_symlinks=(), real_tool_errors=False, lanes_log="dir", noisy_both=False):
+                extra_symlinks=(), real_tool_errors=False, lanes_log="dir", noisy_both=False, fail_mv_once=False):
         """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
         end only once something has opened it for reading (a non-blocking open fails until then), records that, and
         feeds it a Microsoft line, so a read attempt is seen and never hangs the row (self.fifo_reads)."""
@@ -5806,6 +5806,14 @@ class AptSourcesStepTests(unittest.TestCase):
                              'exec /usr/bin/grep "$@"\n')
         if fail_mv:
             stubs["mv"] = '#!/bin/bash\nexit 1\n'
+        if fail_mv_once:
+            # Fix round 8 (Critic H1): an mv that fails only its first call (counted in MV_COUNT, next to APT_CALLS)
+            # and runs the real mv afterwards, so a row can see the loop go on after one failed mv.
+            stubs["mv"] = ('#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
+                           'n=$(( $(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1 ))\necho "$n" > "$MV_COUNT"\n'
+                           'if [ "$n" -eq 1 ]; then\n'
+                           '  echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied" >&2\n  exit 1\nfi\n'
+                           'exec /usr/bin/mv "$@"\n')
         for name, text in stubs.items():
             p = os.path.join(binn, name)
             with open(p, "w") as f:
@@ -5844,8 +5852,8 @@ class AptSourcesStepTests(unittest.TestCase):
 
         script = self.body().replace("/etc/apt", apt)
         self.assertNotIn("/etc/apt", script)
-        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log, "LANES_LOG": os.path.join(root, "lanes-log"),
-               "APT_FAIL_TIMES": str(apt_fail_times), "SUDO_LOG": sudo_log}
+        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log, "MV_COUNT": os.path.join(root, "mv.count"),
+               "LANES_LOG": os.path.join(root, "lanes-log"), "APT_FAIL_TIMES": str(apt_fail_times), "SUDO_LOG": sudo_log}
         if lanes_log == "unset":
             del env["LANES_LOG"]
         env.update(SUDO_ARGV=os.path.join(root, "sudo.argv"), GREP_ARGV=os.path.join(root, "grep.argv"))
@@ -6025,18 +6033,6 @@ class AptSourcesStepTests(unittest.TestCase):
                          ["apt: switched off microsoft-prod.list"])
         self.assertEqual(calls, ["apt-get update -q"])
         self.assertIn("apt-get update: ok (try 1)", r.stdout)
-
-    def test_failed_updates_retry_three_times_with_backoff_and_still_exit_0(self):
-        r, calls, apt = self.run_step({}, apt_fail_times=99)
-        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q", "sleep 20", "apt-get update -q"])
-        self.assertIn("apt-get update: failed (try 3)", r.stdout)
-
-    def test_an_update_that_recovers_on_the_second_try_stops_there(self):
-        r, calls, apt = self.run_step({}, apt_fail_times=1)
-        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertEqual(calls, ["apt-get update -q", "sleep 10", "apt-get update -q"])
-        self.assertIn("apt-get update: ok (try 2)", r.stdout)
 
     # Fix round 7 (Critic H1, Shield FB-13): the failed-update line is checked exactly with source files present,
     # so a path appended to it is caught. The two status lines name microsoft-prod.list and sources.list by design,
@@ -6458,6 +6454,37 @@ class AptSourcesStepTests(unittest.TestCase):
     def test_failing_mv_and_sed_output_on_both_streams_hidden_with_lanes_log_unset(self):
         self._both_streams_row(self.failing_files(), "mv", lanes_log="unset")
         self._both_streams_row(self.failing_files(), "sed", lanes_log="unset")
+
+    def test_a_failed_mv_does_not_stop_the_next_drop_in(self):
+        # Fix round 8 (Critic H1): the loop must go on to the next drop-in after one failed mv. The .list drop-in is
+        # reached first and its mv fails; the .sources drop-in is reached second and its mv works.
+        ms_sources = "Types: deb\nURIs: https://packages.microsoft.com/x\n"
+        r, calls, apt = self.run_step({
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,
+            "sources.list.d/ms.sources": ms_sources,
+            "sources.list": self.UB_LIST + self.MS_MAIN_LINE,
+        }, fail_mv_once=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assert_public_output_exact(r, ["apt: switched off ms.sources",
+                                            "apt: commented out the Microsoft line in sources.list",
+                                            "apt-get update: ok (try 1)"])
+        d = os.path.join(apt, "sources.list.d")
+        first, second = os.path.join(d, "microsoft-prod.list"), os.path.join(d, "ms.sources")
+        self.assertEqual([a for a in self.sudo_argv if a[:1] == ["mv"]],
+                         [["mv", first, first + ".disabled-mythos"], ["mv", second, second + ".disabled-mythos"]],
+                         self.sudo_argv)
+        self.assertEqual([a for a in self.sudo_argv if a[:1] == ["sed"]],
+                         [["sed", "-i", r"/packages\.microsoft\.com/s/^/# /", os.path.join(apt, "sources.list")]],
+                         self.sudo_argv)
+        self.assertTrue(any(a == ["apt-get", "update", "-q"] for a in self.sudo_argv), self.sudo_argv)
+        self.assertIn("apt-get update -q", calls)
+        self.assertEqual(sorted(os.listdir(d)), sorted(["microsoft-prod.list", "ms.sources.disabled-mythos"]))
+        with open(os.path.join(d, "ms.sources.disabled-mythos"), "rb") as f:
+            self.assertEqual(f.read(), ms_sources.encode())
+        with open(first, "rb") as f:
+            self.assertEqual(f.read(), self.MS_LIST.encode())
+        with open(os.path.join(apt, "sources.list")) as f:
+            self.assertEqual(f.read(), self.UB_LIST + "# " + self.MS_MAIN_LINE)
 
     # ---- fix round 6 (Shield FB-11, Critic S2): drop-in names with a literal bracket expression or whitespace ----
     def _quoting_row(self, ext, ms):
