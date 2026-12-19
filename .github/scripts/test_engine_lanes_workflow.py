@@ -6418,7 +6418,8 @@ class BuildWatchRound2Tests(FailClosedFixture):
                 if kind == "file":
                     stt = os.stat(os.path.join(cfg, "lanes-cred.abc123", "write.token"))  # fix3: the token file's identity
                     cid = "%d:%d" % (stt.st_dev, stt.st_ino)
-                r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else "", "CRED_ID": cid, "CRED_NAME": "lanes-cred.abc123"})
+                r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else "", "CRED_ID": cid, "CRED_NAME": "lanes-cred.abc123",
+                                   "CRED_SUM": "4 75c76cabaf6d2660fc8ca59c054baba2b7884b02eac4d687ef2a6d855ea67146"})  # fix7: length and sha256 of the fixture
                 if kind == "symlink-cfg":
                     self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
                     self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
@@ -6644,7 +6645,8 @@ class BuildWatchRound3Tests(FailClosedFixture):
         if cred_name is None:  # fix4: the directory name the Write credential step recorded
             ds = cred_dirs(home)
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
-        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name})
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
+                                   "CRED_SUM": self.box.outputs().get("cred_sum", "")})  # fix7: the recorded length and sha256
         return r, open(ge).read()
 
     def test_cleanup_removes_only_a_credential_this_job_created_and_turns_the_file_token_off(self):
@@ -6659,6 +6661,7 @@ class BuildWatchRound3Tests(FailClosedFixture):
         with open(os.path.join(d, "renamed-copy"), "w") as f:  # a copy renamed inside the directory
             f.write("tok\n")
         stt = os.stat(os.path.join(d, "write.token"))
+        open(self.box.out, "w").write("cred_sum=4 75c76cabaf6d2660fc8ca59c054baba2b7884b02eac4d687ef2a6d855ea67146\n")  # fix7: fixture length and sha256
         r, ge = self.rmcred(h, "true", "%d:%d" % (stt.st_dev, stt.st_ino), "lanes-cred.abc123")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(cred_dirs(h), [])
@@ -7026,6 +7029,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.assertFalse(os.path.exists(evil), "the token followed the swapped-in link")
         self.assertEqual(open(moved).read(), self.GOOD + "\n")
         self.assertEqual(os.stat(moved).st_mode & 0o777, 0o600)
+        del self.box.sys_map["/usr/bin/python3"]  # fix7: the stand-in was for the write step only; cleanup runs the real python3
         out = self.box.outputs()  # round 5: the real creation outputs, not a fabricated identity
         r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
         self.assertEqual(cred_dirs(h), [], (r2.stdout, r2.stderr))
@@ -7175,7 +7179,8 @@ class BuildWatchRound5Tests(FailClosedFixture):
         open(ge, 'w').close()
         self.box.sys_map['/usr/bin/find'] = fake
         try:
-            r2 = self.box.run_step(rm, {'HOME': h, 'GITHUB_ENV': ge, 'CREATED': 'true', 'CRED_ID': out.get('cred_id'), 'CRED_NAME': out.get('cred_name')})
+            r2 = self.box.run_step(rm, {'HOME': h, 'GITHUB_ENV': ge, 'CREATED': 'true', 'CRED_ID': out.get('cred_id'), 'CRED_NAME': out.get('cred_name'),
+                     'CRED_SUM': out.get('cred_sum', '')})
         finally:
             del self.box.sys_map['/usr/bin/find']
         self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
@@ -7426,7 +7431,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 with open(os.path.join(d, "write.token"), "w") as f:
                     f.write("tok\n")
                 stt = os.stat(os.path.join(d, "write.token"))  # fix3: the token file's identity
-                env = {"HOME": h, "CREATED": "true", "CRED_ID": "%d:%d" % (stt.st_dev, stt.st_ino), "CRED_NAME": "lanes-cred.abc123"}
+                env = {"HOME": h, "CREATED": "true", "CRED_ID": "%d:%d" % (stt.st_dev, stt.st_ino), "CRED_NAME": "lanes-cred.abc123", "CRED_SUM": "4 75c76cabaf6d2660fc8ca59c054baba2b7884b02eac4d687ef2a6d855ea67146"}
                 if label == "GITHUB_ENV is a dir":
                     env["GITHUB_ENV"] = h
                 elif label == "GITHUB_ENV in a missing dir":
@@ -7885,7 +7890,8 @@ class BuildWatchRound6Tests(FailClosedFixture):
         if cred_name is None:  # fix4: the directory name the Write credential step recorded
             ds = cred_dirs(home)
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
-        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name})
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
+                                   "CRED_SUM": self.box.outputs().get("cred_sum", "")})  # fix7: the recorded length and sha256
         return r, open(ge).read()
 
     def rmcred_with(self, h, out, tool, stub_lines):
@@ -7933,10 +7939,25 @@ class BuildWatchRound6Tests(FailClosedFixture):
         open(ge, "w").close()
         st = step(LANES_DOC, "build", "Remove the write credential")
         r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"), "CRED_ID": out.get("cred_id"),
-                                   "CRED_NAME": out.get("cred_name"),
+                                   "CRED_NAME": out.get("cred_name"), "CRED_SUM": out.get("cred_sum", ""),
                                    "PATH": cli + os.pathsep + self.box.env({})["PATH"]})
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(cred_dirs(h), [])
+        self.assertFalse(os.path.exists(rec), open(rec).read() if os.path.exists(rec) else "")
+
+    def test_a_hostile_tool_in_the_cli_dir_never_runs_in_the_worker_log_or_wake_step(self):
+        cli, rec = self.hostile_cli()
+        path = cli + os.pathsep + self.box.env({})["PATH"]
+        os.makedirs(os.path.join(self.box.root, "state", "logs", "watch"), exist_ok=True)
+        with open(os.path.join(self.box.root, "state", "logs", "watch", "cron-nogrok-build-1.log"), "w") as f:
+            f.write("worker started\n")
+        r = self.box.run_step(step(LANES_DOC, "build", "Worker log"), {"PATH": path})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("worker started", self.box.logs_text())
+        with open(os.path.join(self.box.log, "wake.log"), "w") as f:
+            f.write("::warning one\n")
+        r = self.box.run_step(step(LANES_DOC, "build", "WAKE lines"), {"PATH": path})
+        self.assertIn("wake: exit", r.stdout)
         self.assertFalse(os.path.exists(rec), open(rec).read() if os.path.exists(rec) else "")
 
     def test_the_new_persist_and_private_log_copies_call_their_tools_by_absolute_path(self):
@@ -7956,33 +7977,53 @@ class BuildWatchRound6Tests(FailClosedFixture):
                     continue
                 self.assertIsNone(tools.search(line), (job, st.get("id"), line))
 
-    def moved_out(self, root_key, prefix):
+    def byte_copy_out(self, root_key, prefix):
+        """A cross-filesystem-style move: a byte copy under the mapped root (new inode), the original unlinked."""
         h, out = self.written_cred(prefix)
-        # outside the box, so the workspace search root (the box root) cannot find it: only the new root itself can
-        dest_dir = tempfile.mkdtemp(prefix="fix6-root-" + root_key.strip("/").replace("/", "-"), dir=root_key)
+        dest_dir = tempfile.mkdtemp(prefix="fix7-root-" + root_key.strip("/").replace("/", "-"), dir=root_key)
         self.addCleanup(shutil.rmtree, dest_dir, True)
         self.box.sys_map[root_key] = dest_dir
         moved = os.path.join(dest_dir, "moved-token")
         src = cred_file(h)
-        if os.stat(src).st_dev == os.stat(dest_dir).st_dev:
-            os.rename(src, moved)
-            self.moved_id = out.get("cred_id")
-        else:
-            # another filesystem (a move there copies): the moved file has its own inode, recorded as the identity
-            shutil.copy2(src, moved)
-            os.unlink(src)
-            st = os.stat(moved)
-            self.moved_id = "%d:%d" % (st.st_dev, st.st_ino)
-        return h, out, moved
+        shutil.copy2(src, moved)
+        if prefix == "cred-other-":
+            with open(os.path.join(dest_dir, "unrelated.txt"), "wb") as f:
+                f.write(bytes(b ^ 0x20 for b in open(src, "rb").read()))
+        os.unlink(src)
+        st = os.stat(moved)
+        self.assertNotEqual("%d:%d" % (st.st_dev, st.st_ino), out["cred_id"], "the copy must have a new identity")
+        return h, out, dest_dir, moved
 
     def test_a_credential_moved_under_tmp_or_dev_shm_is_found_and_removed(self):
+        # fix7 (Critic A, Shield B): a byte copy with a new inode, cleaned up with the ORIGINAL recorded identity and hash
         for root_key in ("/tmp", "/dev/shm"):
             with self.subTest(root=root_key):
-                h, out, moved = self.moved_out(root_key, "cred-moved-")
-                r, _ = self.rmcred(h, out.get("created"), self.moved_id, out.get("cred_name"))
+                h, out, _, moved = self.byte_copy_out(root_key, "cred-moved-")
+                self.assertTrue(out.get("cred_sum"))
+                r, _ = self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
                 self.assertFalse(os.path.lexists(moved), (root_key, r.stdout, r.stderr))
                 self.assertEqual(r.returncode, 0, (root_key, r.stdout, r.stderr))
                 self.assertEqual(cred_dirs(h), [])
+
+    def test_an_unrelated_file_of_the_same_size_with_other_bytes_is_left_alone(self):
+        h, out, dest_dir, moved = self.byte_copy_out("/tmp", "cred-other-")
+        other = os.path.join(dest_dir, "unrelated.txt")  # written before the original was unlinked (see byte_copy_out)
+        data = bytes(b ^ 0x20 for b in open(moved, "rb").read())
+        self.assertEqual(os.path.getsize(other), os.path.getsize(moved))
+        r, _ = self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+        self.assertFalse(os.path.lexists(moved), (r.stdout, r.stderr))
+        self.assertTrue(os.path.exists(other), "an unrelated file of the same size was deleted")
+        self.assertEqual(open(other, "rb").read(), data)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+
+    def test_a_content_search_error_turns_cleanup_red(self):
+        # the inode pass succeeds; the content pass's find (the one with -size) fails
+        h, out = self.written_cred("cred-cfindfail-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/find", [
+            '#!/bin/bash', 'for a in "$@"; do [ "$a" = -size ] && exit 1; done', 'exec /usr/bin/find "$@"'])
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("content search did not complete", r.stdout)
+        self.assertEqual(cred_dirs(h), [])
 
     def test_zero_matches_with_the_search_skipped_is_not_success(self):
         # a find stand-in that reports nothing: the recorded path still holds the credential, so the step must end red
