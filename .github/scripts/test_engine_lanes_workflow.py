@@ -7916,7 +7916,8 @@ class BuildWatchRound6Tests(FailClosedFixture):
         return h, self.box.outputs()
 
 
-    HOSTILE = ("cat", "rm", "grep", "sleep", "date", "find", "mktemp", "stat", "id", "sort", "mkdir")
+    HOSTILE = ("cat", "rm", "grep", "sleep", "date", "find", "mktemp", "stat", "id", "sort", "mkdir",
+               "python3")  # fix8 (Probe M66): the content pass python must be /usr/bin/python3 too
 
     def hostile_cli(self):
         cli = os.path.join(self.box.tmp, "cli", "bin")
@@ -8030,6 +8031,130 @@ class BuildWatchRound6Tests(FailClosedFixture):
         h, out = self.written_cred("cred-nomatch-")
         r, _ = self.rmcred_with(h, out, "/usr/bin/find", ["#!/bin/bash", "exit 0"])
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+class BuildWatchFix8Tests(FailClosedFixture):
+    """#1969 fix round 8 (Probe f279eb0c): behaviour rows for the surviving mutants. Item 1: the scan -> build wiring
+    (M68, M53, M69, M70, M71). Item 2: a good Build step records base (M62). Item 3: the CRED_NAME guard on the
+    credential directory rm -rf (M72). Soft gaps: the content-pass python exit (M24), the missing CRED_SUM fail-close
+    (M26), the still-present re-check after rm (M28); M66 adds python3 to HOSTILE above."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    rmcred_with = BuildWatchRound6Tests.rmcred_with
+    written_cred = BuildWatchRound6Tests.written_cred
+    byte_copy_out = BuildWatchRound6Tests.byte_copy_out
+    build = BuildWatchRound3Tests.build
+
+    @staticmethod
+    def gh_value(expr, ctx):
+        """The value of a job output expression `${{ a }}` or `${{ a || b }}`: the first non-empty operand."""
+        e = str(expr).strip()
+        assert e.startswith("${{") and e.endswith("}}") and "&&" not in e, e
+        val = ""
+        for part in e[3:-2].split("||"):
+            part = part.strip()
+            v = part[1:-1] if part.startswith("'") else ctx.get(part, "")
+            if v not in ("", False):
+                return v
+        return val
+
+    def scan_outputs(self, admit_mode, scan_work):
+        outs = LANES_DOC["jobs"]["build-scan"]["outputs"]
+        ctx = {"needs.admit.outputs.mode": admit_mode}
+        if admit_mode == "selftest":
+            ctx["steps.st.outputs.work"] = "selftest"  # the scan step is skipped in selftest mode
+        else:
+            ctx["steps.scan.outputs.work"] = scan_work
+        return {"needs.build-scan.outputs." + k: self.gh_value(v, ctx) for k, v in outs.items()}
+
+    def build_job_runs(self, outs):
+        c = base_ctx()
+        c.update({"needs.admit.outputs.pr": "", "needs.build-scan.result": "success"})
+        c.update(outs)
+        return job_runs(str(LANES_DOC["jobs"]["build"].get("if") or "true"), c)
+
+    def test_the_build_job_runs_for_build_reap_and_selftest_work_only(self):
+        self.assertIn("build-scan", LANES_DOC["jobs"]["build"]["needs"])
+        for admit_mode, scan_work, want in (("pass", "build", True), ("pass", "reap", True), ("selftest", "", True),
+                                            ("pass", "none", False), ("pass", "", False), ("dry-run", "", False)):
+            with self.subTest(mode=admit_mode, work=scan_work):
+                outs = self.scan_outputs(admit_mode, scan_work)
+                self.assertEqual(self.build_job_runs(outs), want, outs)
+
+    def test_the_build_job_steps_see_the_build_scan_mode(self):
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        selftest = step(LANES_DOC, "build", "Selftest")
+        build = step(LANES_DOC, "build", "build")
+        self.assertIn(selftest, steps)
+        for admit_mode, want_selftest, want_build in (("selftest", True, False), ("pass", False, True),
+                                                     ("dry-run", False, False)):
+            with self.subTest(mode=admit_mode):
+                outs = self.scan_outputs(admit_mode, "build")
+                self.assertEqual(outs["needs.build-scan.outputs.mode"], admit_mode, outs)
+                c = dict(base_ctx(), **outs, **{"needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"})
+                self.assertEqual(step_runs(selftest, c), want_selftest, outs)
+                self.assertEqual(step_runs(build, c), want_build, outs)
+
+    def test_a_good_build_step_records_the_state_base(self):
+        head = self.box.git("rev-parse", "HEAD", cwd=os.path.join(self.box.root, "state")).stdout.strip()
+        for used in (60, 60 * 60):  # a live build, and the under-30-minutes skip: both record the base first
+            with self.subTest(seconds_used=used):
+                r, _rows, out, *_ = self.build(used)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(out.get("base"), head, (out, r.stdout, r.stderr))
+
+    def test_a_traversal_cred_name_never_removes_outside_the_config_dir(self):
+        h, out = self.written_cred("cred-trav-")
+        victim = os.path.join(h, "victim")
+        os.makedirs(victim)
+        with open(os.path.join(victim, "keep"), "w") as f:
+            f.write("keep")
+        name = out.get("cred_name")
+        self.assertRegex(name or "", r"^lanes-cred\.[A-Za-z0-9]+$")
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"),
+                                   "CRED_ID": out.get("cred_id"), "CRED_NAME": name + "/../../../victim",
+                                   "CRED_SUM": out.get("cred_sum", "")})
+        self.assertTrue(os.path.exists(os.path.join(victim, "keep")), "a traversal CRED_NAME removed $HOME/victim")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("::error title=Write credential::", r.stdout)
+
+    def test_a_content_pass_python_failure_turns_cleanup_red(self):
+        h, out = self.written_cred("cred-cpyfail-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/python3", [
+            '#!/bin/bash', '[ -n "${CRED_SHA:-}" ] && exit 1', 'exec /usr/bin/python3 "$@"'])
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("content search did not complete", r.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_a_missing_content_record_turns_cleanup_red(self):
+        h, out = self.written_cred("cred-nosum-")
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"),
+                                   "CRED_ID": out.get("cred_id"), "CRED_NAME": out.get("cred_name"), "CRED_SUM": ""})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("content record is missing", r.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_a_listed_match_left_behind_by_rm_turns_cleanup_red(self):
+        # the stub exists before the original is unlinked, so it cannot reuse the original's inode and be listed itself
+        stub = os.path.join(self.box.root, "stub-rm")
+        with open(stub, "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")
+        h, out, _, moved = self.byte_copy_out("/tmp", "cred-rmskip-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/rm", [
+            '#!/bin/bash', 'skip=0; for a in "$@"; do case "$a" in */moved-token) skip=1 ;; esac; done',
+            '[ "$skip" = 1 ] && exit 0',
+            'exec /usr/bin/rm "$@"'])
+        self.assertTrue(os.path.exists(moved))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("still present", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
