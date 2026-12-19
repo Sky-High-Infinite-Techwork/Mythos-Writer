@@ -5700,19 +5700,28 @@ jobs:
           fi
           write_token="$MYTHOS_WRITE_TOKEN"; unset MYTHOS_WRITE_TOKEN
           /usr/bin/install -d -m 0700 "$cfg"
-          if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
-            echo "::error title=No write token::write.token already exists; nothing claimed"; exit 1
+          leftover=""
+          for d in "$cfg"/lanes-cred.*; do
+            if [ -e "$d" ] || [ -L "$d" ]; then leftover=1; fi
+          done
+          if [ -n "$leftover" ] || [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
+            echo "::error title=No write token::a write credential already exists; nothing claimed"; exit 1
           fi
-          # FB-4: one descriptor from create to close. python3 walks $HOME/.config/mythos-bot without following a link,
-          # checks the dir is this user's and private, creates write.token with O_EXCL|O_NOFOLLOW (mode 0600), records
-          # created=true (owned from here, so cleanup removes it even if the write fails partway), then writes the token
+          # The credential lives in a fresh private directory of this run, lanes-cred.XXXXXX (mode 0700), and gh_auth reads
+          # it there through NOGROK_BOT_CONFIG. Cleanup removes that whole directory, so a copy renamed inside it goes too.
+          cred_dir="$(/usr/bin/mktemp -d "$cfg/lanes-cred.XXXXXX")" \
+            || { echo "::error title=No write token::cannot make the credential directory; nothing claimed"; exit 1; }
+          echo "created=true" >> "$GITHUB_OUTPUT"  # owned from here: cleanup removes the directory whatever happens next
+          # FB-4: one descriptor from create to close. python3 walks $HOME/.config/mythos-bot/<credential dir> without
+          # following a link, checks the dir is this user's and private, creates write.token with O_EXCL|O_NOFOLLOW
+          # (mode 0600), then writes the token
           # (from its environment, never argv) through that same descriptor. No path is opened twice.
           WRITE_TOKEN="$write_token" /usr/bin/python3 -I -S -c '
           import os, sys
           tok = os.environ.pop("WRITE_TOKEN")
           try:
               d = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-              for part in (".config", "mythos-bot"):
+              for part in (".config", "mythos-bot", sys.argv[2]):
                   n = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=d)
                   os.close(d)
                   d = n
@@ -5720,8 +5729,6 @@ jobs:
               if st.st_uid != os.getuid() or st.st_mode & 0o077:
                   sys.exit("::error title=No write token::the config dir is not private to this user; nothing claimed")
               fd = os.open("write.token", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
-              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                  out.write("created=true\n")
               os.fchmod(fd, 0o600)
               data = (tok + "\n").encode()
               while data:
@@ -5730,7 +5737,7 @@ jobs:
               os.close(fd)
           except OSError as e:
               sys.exit(f"::error title=No write token::cannot write the credential ({e.strerror}); nothing claimed")
-          ' "$HOME"
+          ' "$HOME" "${cred_dir##*/}"
           unset write_token
           # Worktree root outside the runner's HOME: on GitHub-hosted runners RUNNER_TEMP (/home/runner/work/_temp) is
           # inside HOME (/home/runner), and the pinned Engine refuses a worker clone inside the host home. /var/tmp is
@@ -5746,6 +5753,7 @@ jobs:
           fi
           {
             echo "NOGROK_ENABLE_FILE_TOKEN=1"
+            echo "NOGROK_BOT_CONFIG=$cred_dir"
             echo "NOGROK_WT_ROOT=$wt_root"
           } >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cli/bin" >> "$GITHUB_PATH"
@@ -5858,12 +5866,21 @@ jobs:
             echo "::error title=Write credential::the config dir is a link; nothing removed"; exit 1
           fi
           if [ "${CREATED:-}" = true ]; then
-            /usr/bin/rm -f -- "$cfg/write.token" || bad="cannot remove write.token"
+            # the whole credential directory of this run, whatever was renamed or planted inside it
+            for d in "$cfg"/lanes-cred.*; do
+              if [ -e "$d" ] || [ -L "$d" ]; then
+                /usr/bin/rm -rf -- "$d" || bad="cannot remove the credential directory"
+              fi
+            done
           else
             echo "write credential: not created by this job; nothing removed"
           fi
-          if [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
-            echo "::error title=Write credential::write.token is still present"; exit 1
+          left=""
+          for d in "$cfg"/lanes-cred.*; do
+            if [ -e "$d" ] || [ -L "$d" ]; then left=1; fi
+          done
+          if [ -n "$left" ] || [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
+            echo "::error title=Write credential::the write credential is still present"; exit 1
           fi
           echo "NOGROK_ENABLE_FILE_TOKEN=" >> "${GITHUB_ENV:-}" || bad="cannot turn the file token off (GITHUB_ENV)"  # and off again at the end
           if [ -n "$bad" ]; then

@@ -12,6 +12,7 @@ from a file because env -i drops every FAKE_* variable). Nothing else in a step'
 from __future__ import annotations
 
 import ast
+import glob
 import json
 import os
 import py_compile
@@ -915,6 +916,10 @@ class Box:
         for p in (self.out, self.envf, self.ghlog):
             open(p, "w").close()
         self.sys_map = {}  # R5 (FB-5): more fixed paths a test points at its own spies (absolute path -> spy)
+        # #1969 fix1: no test touches the real /var/tmp/nogrok-wt (shared box). The build job's worktree root is pointed
+        # at a per-test path inside this box, which does not exist yet, like a fresh runner.
+        self.wt_root = os.path.join(self.root, "nogrok-wt")
+        self.sys_map["/var/tmp/nogrok-wt"] = self.wt_root
 
     def py_fixture(self):
         return PY_FIXTURE.replace("@FAKE_ENV_FILE@", repr(self.fake_env))
@@ -3060,21 +3065,6 @@ class FailClosedFixture(Sandboxed):
         with open(self.fakepy, "w") as f:
             f.write(f"#!{sys.executable}\nREAL = {sys.executable!r}\n" + b.py_fixture() + FAKE_PY)
         os.chmod(self.fakepy, 0o755)
-        # the build job's Write credential step makes /var/tmp/nogrok-wt; put back whatever was there before this test
-        wt = "/var/tmp/nogrok-wt"
-        saved = wt + ".saved-by-fixture-%d" % os.getpid()
-        had = os.path.lexists(wt)
-        if had:
-            os.rename(wt, saved)
-
-        def restore_wt():
-            if os.path.islink(wt) or os.path.isfile(wt):
-                os.unlink(wt)
-            elif os.path.isdir(wt):
-                shutil.rmtree(wt)
-            if had:
-                os.rename(saved, wt)
-        self.addCleanup(restore_wt)
         with open(os.path.join(b.root, "code", "scripts", "nogrok_exec.py"), "w") as f:
             f.write("import os, sys\nprint('selftest')\nsys.exit(int(os.environ.get('FAKE_EXEC_RC', '0')))\n")
 
@@ -6187,6 +6177,16 @@ sys.exit(int(os.environ.get("FAKE_RC", "0")))
 """
 
 
+def cred_file(home):
+    """The write credential of this run: <home>/.config/mythos-bot/lanes-cred.XXXXXX/write.token (exactly one)."""
+    found = sorted(glob.glob(os.path.join(home, ".config", "mythos-bot", "lanes-cred.*", "write.token")))
+    return found[0] if len(found) == 1 else os.path.join(home, ".config", "mythos-bot", "lanes-cred.none", "write.token")
+
+
+def cred_dirs(home):
+    return sorted(glob.glob(os.path.join(home, ".config", "mythos-bot", "lanes-cred.*")))
+
+
 class BuildWatchCopyGateTests(FailClosedFixture):
     """#1967 fix round 1: the copied build and watch jobs follow tick, the one-PR scope, readiness and the host
     re-check, and the watch child sees the Engine repo. Each row goes red when its guard is removed."""
@@ -6316,20 +6316,25 @@ class BuildWatchCopyGateTests(FailClosedFixture):
         self.addCleanup(shutil.rmtree, home, True)
         r = self.cred_step(good, home)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        f = os.path.join(home, ".config", "mythos-bot", "write.token")
+        f = cred_file(home)
         self.assertEqual(open(f).read(), good + "\n")
         self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(os.path.dirname(f)).st_mode & 0o777, 0o700)
-        r = self.cred_step(good, home)  # already exists: refuse, keep the old file
+        ge = open(os.path.join(self.box.tmp, "github-env")).read()
+        self.assertIn(f"NOGROK_BOT_CONFIG={os.path.dirname(f)}\n", ge)  # gh_auth reads the token in this run's directory
+        dirs = cred_dirs(home)
+        r = self.cred_step(good, home)  # a credential directory of an earlier run exists: refuse, keep it
         self.assertEqual(r.returncode, 1)
         self.assertIn("already exists", r.stdout)
+        self.assertEqual(cred_dirs(home), dirs)
+        self.assertEqual(open(f).read(), good + "\n")
         for bad in ("", "short", "has space in it 1234567890", "x" * 256, "bad-dash-token-1234567890"):
             with self.subTest(bad=bad):
                 h = tempfile.mkdtemp(prefix="cred-home-")
                 self.addCleanup(shutil.rmtree, h, True)
                 r = self.cred_step(bad, h)
                 self.assertEqual(r.returncode, 1, bad)
-                self.assertFalse(os.path.exists(os.path.join(h, ".config", "mythos-bot", "write.token")))
+                self.assertEqual(cred_dirs(h), [], bad)
         # a linked config dir is refused
         h = tempfile.mkdtemp(prefix="cred-home-")
         self.addCleanup(shutil.rmtree, h, True)
@@ -6365,7 +6370,8 @@ class BuildWatchRound2Tests(FailClosedFixture):
                 else:
                     os.makedirs(cfg)
                     if kind == "file":
-                        with open(os.path.join(cfg, "write.token"), "w") as f:
+                        os.makedirs(os.path.join(cfg, "lanes-cred.abc123"), mode=0o700)
+                        with open(os.path.join(cfg, "lanes-cred.abc123", "write.token"), "w") as f:
                             f.write("tok\n")
                 ge = os.path.join(home, "github-env")
                 open(ge, "w").close()
@@ -6375,7 +6381,7 @@ class BuildWatchRound2Tests(FailClosedFixture):
                     self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
                 else:
                     self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-                    self.assertFalse(os.path.lexists(os.path.join(cfg, "write.token")))
+                    self.assertEqual(cred_dirs(home), [])
 
     def scan(self, mode, stdout, rc="0"):
         body = ("import os, sys\nwith open(%r, 'a') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
@@ -6585,11 +6591,15 @@ class BuildWatchRound3Tests(FailClosedFixture):
         self.addCleanup(shutil.rmtree, h, True)
         cfg = os.path.join(h, ".config", "mythos-bot")
         os.makedirs(cfg)
-        with open(os.path.join(cfg, "write.token"), "w") as f:
+        d = os.path.join(cfg, "lanes-cred.abc123")
+        os.makedirs(d, mode=0o700)
+        with open(os.path.join(d, "write.token"), "w") as f:
+            f.write("tok\n")
+        with open(os.path.join(d, "renamed-copy"), "w") as f:  # a copy renamed inside the directory
             f.write("tok\n")
         r, ge = self.rmcred(h, "true")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertFalse(os.path.lexists(os.path.join(cfg, "write.token")))
+        self.assertEqual(cred_dirs(h), [])
         self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
         # not created by this job (creation refused a pre-existing file): kept, and the step goes red
         h = tempfile.mkdtemp(prefix="rm3-")
@@ -6884,59 +6894,86 @@ class BuildWatchRound5Tests(FailClosedFixture):
 
     # ---- FB-4a
     def test_a_path_swapped_in_between_create_and_write_gets_no_token(self):
-        # GITHUB_OUTPUT is a FIFO: the step blocks recording created=true, after write.token exists and before the
-        # token is written. Then write.token is renamed away and a link to an attacker file takes its place. The token
-        # must still land in the file the step created (one descriptor), never through the link.
+        # A test stand-in for /usr/bin/python3 adds a pause to the step's own code, after write.token is created and
+        # before the token is written; the workflow itself carries no test hook. While it waits, write.token is renamed
+        # away, inside its credential directory, and a link to an attacker file takes its place. The token must still
+        # land in the file the step created (one descriptor), never through the link, and cleanup must remove the
+        # renamed copy with the whole credential directory.
         st = step(LANES_DOC, "build", "Write credential")
         h = tempfile.mkdtemp(prefix="cred-swap-")
         self.addCleanup(shutil.rmtree, h, True)
-        cfg = os.path.join(h, ".config", "mythos-bot")
-        tok, moved, evil = os.path.join(cfg, "write.token"), os.path.join(h, "moved"), os.path.join(h, "attacker")
-        fifo = os.path.join(h, "output.fifo")
-        os.mkfifo(fifo)
-        env = dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD, GITHUB_OUTPUT=fifo)
-        p = self.box.run_step(st, env, spawn=True)
+        mark, go = os.path.join(h, "swap.mark"), os.path.join(h, "swap.go")
+        pause = os.path.join(self.box.root, "pause-python3")
+        pause_src = "\n".join([
+            "#!" + sys.executable,
+            "import os, sys",
+            "args = sys.argv[1:]",
+            "i = args.index('-c') + 1",
+            "anchor = 'os.fchmod(fd, 0o600)'",
+            "assert anchor in args[i]",
+            "added = [\"open(%r, 'w').close()\" % os.environ['SWAP_MARK'],",
+            "         \"while not os.path.exists(%r):\" % os.environ['SWAP_GO'],",
+            "         \"    __import__('time').sleep(0.02)\"]",
+            "args[i] = args[i].replace(anchor, anchor + ''.join('\\n' + ' ' * 4 + x for x in added), 1)",
+            "os.execv('/usr/bin/python3', ['/usr/bin/python3'] + args)",
+            ""])
+        with open(pause, "w") as f:
+            f.write(pause_src)
+        os.chmod(pause, 0o755)
+        self.box.sys_map["/usr/bin/python3"] = pause
+        p = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD, SWAP_MARK=mark, SWAP_GO=go),
+                              spawn=True)
         try:
             deadline = time.time() + 60
-            while not os.path.lexists(tok):
+            while not os.path.exists(mark):
                 self.assertIsNone(p.poll(), p.stderr.read() if p.poll() is not None else "")
-                self.assertLess(time.time(), deadline, "write.token never appeared")
+                self.assertLess(time.time(), deadline, "the step never reached the pause")
                 time.sleep(0.02)
+            tok = cred_file(h)
             self.assertEqual(os.path.getsize(tok), 0)
+            moved = os.path.join(os.path.dirname(tok), "moved")
+            evil = os.path.join(h, "attacker")
             os.rename(tok, moved)
             os.symlink(evil, tok)
-            with open(fifo) as f:  # unblocks the step
-                recorded = f.read()
+            open(go, "w").close()
             out, err = p.communicate(timeout=60)
         finally:
             if p.poll() is None:
                 p.kill()
         self.assertEqual(p.returncode, 0, (out, err))
-        self.assertEqual(recorded, "created=true\n")
+        self.assertEqual(self.box.outputs().get("created"), "true")
         self.assertFalse(os.path.exists(evil), "the token followed the swapped-in link")
         self.assertEqual(open(moved).read(), self.GOOD + "\n")
         self.assertEqual(os.stat(moved).st_mode & 0o777, 0o600)
+        r2, _ = self.rmcred(h, "true")
+        self.assertEqual(cred_dirs(h), [], (r2.stdout, r2.stderr))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertFalse(os.path.lexists(moved), "the renamed copy stayed")
 
     def test_a_partial_write_is_owned_and_cleaned_up(self):
-        # a 20-byte file-size limit: created=true (13 bytes) is recorded, the token write stops after 20 bytes
-        import resource
+        # a 20-byte file-size limit: the shell records created=true first, so the token write stops after 20 bytes
         st = step(LANES_DOC, "build", "Write credential")
         h = tempfile.mkdtemp(prefix="cred-part5-")
         self.addCleanup(shutil.rmtree, h, True)
         open(self.box.out, "w").close()
+        # the limit is set by a test stand-in for /usr/bin/python3, so the shell's own output writes are not cut
+        lim = os.path.join(self.box.root, "limit-python3")
+        with open(lim, "w") as f:
+            f.write("#!" + sys.executable + "\n" + "import os, resource, sys\nresource.setrlimit(resource.RLIMIT_FSIZE, (20, 20))\nos.execv(\"/usr/bin/python3\", [\"/usr/bin/python3\"] + sys.argv[1:])\n")
+        os.chmod(lim, 0o755)
+        self.box.sys_map["/usr/bin/python3"] = lim
         env = dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD)
-        p = self.box.run_step(st, env, spawn=True,
-                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (20, 20)))
+        p = self.box.run_step(st, env, spawn=True)
         out, err = p.communicate(timeout=60)
         self.assertNotEqual(p.returncode, 0, (out, err))
         self.assertIn("cannot write the credential", out + err)
-        f = os.path.join(h, ".config", "mythos-bot", "write.token")
+        f = cred_file(h)
         self.assertEqual(os.path.getsize(f), 20)  # partly written
         self.assertNotIn(self.GOOD, out + err)
         self.assertEqual(self.box.outputs().get("created"), "true")  # owned, so cleanup removes it
         r2, _ = self.rmcred(h, self.box.outputs().get("created"))
         self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
-        self.assertFalse(os.path.lexists(f))
+        self.assertEqual(cred_dirs(h), [])
 
     def test_a_file_or_link_planted_after_the_shell_checks_gets_no_token(self):
         # The race the shell checks cannot close: something appears at write.token (a file, a link) or the config dir
@@ -6945,16 +6982,18 @@ class BuildWatchRound5Tests(FailClosedFixture):
         race = os.path.join(self.box.root, "race-python3")
         with open(race, "w") as f:
             f.write('#!/bin/bash\ncfg="$HOME/.config/mythos-bot"\n'
+                    'cred=$(echo "$cfg"/lanes-cred.*)\n'
                     'case "$RACE" in\n'
-                    '  file) printf "attacker\\n" > "$cfg/write.token" ;;\n'
-                    '  link) ln -s "$HOME/attacker" "$cfg/write.token" ;;\n'
-                    '  dir) mkdir -p "$HOME/evil-dir" && chmod 700 "$HOME/evil-dir" && rmdir "$cfg" && ln -s "$HOME/evil-dir" "$cfg" ;;\n'
+                    '  file) printf "attacker\\n" > "$cred/write.token" ;;\n'
+                    '  link) ln -s "$HOME/attacker" "$cred/write.token" ;;\n'
+                    '  dir) mkdir -p "$HOME/evil-dir" && chmod 700 "$HOME/evil-dir" && rmdir "$cred" && ln -s "$HOME/evil-dir" "$cred" ;;\n'
+                    '  cfgdir) mkdir -p "$HOME/evil-dir" && chmod 700 "$HOME/evil-dir" && rm -rf "$cfg" && ln -s "$HOME/evil-dir" "$cfg" ;;\n'
                     'esac\n'
                     'exec /usr/bin/python3 "$@"\n')
         os.chmod(race, 0o755)
         self.box.sys_map["/usr/bin/python3"] = race
         st = step(LANES_DOC, "build", "Write credential")
-        for kind in ("file", "link", "dir"):
+        for kind in ("file", "link", "dir", "cfgdir"):
             with self.subTest(race=kind):
                 h = tempfile.mkdtemp(prefix=f"cred-race-{kind}-")
                 self.addCleanup(shutil.rmtree, h, True)
@@ -6962,7 +7001,16 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD, RACE=kind))
                 self.assertNotEqual(r.returncode, 0, (kind, r.stdout, r.stderr))
                 self.assertIn("cannot write the credential", r.stdout + r.stderr)
-                self.assertNotEqual(self.box.outputs().get("created"), "true", kind)
+                # the directory was made by this run before python3 ran, so cleanup owns it and removes it whole
+                self.assertEqual(self.box.outputs().get("created"), "true", kind)
+                r2, _ = self.rmcred(h, "true")
+                if kind == "cfgdir":
+                    # the config dir is now a link: cleanup refuses to remove anything through it and ends red
+                    self.assertEqual(r2.returncode, 1, (kind, r2.stdout, r2.stderr))
+                    self.assertIn("the config dir is a link", r2.stdout)
+                else:
+                    self.assertEqual(r2.returncode, 0, (kind, r2.stdout, r2.stderr))
+                    self.assertEqual(cred_dirs(h), [], kind)
                 found = []
                 for root, _, names in os.walk(h):
                     for n in names:
@@ -6970,19 +7018,22 @@ class BuildWatchRound5Tests(FailClosedFixture):
                         if os.path.isfile(p) and self.GOOD in open(p).read():
                             found.append(p)
                 self.assertEqual(found, [], kind)  # the token is nowhere on disk
-                if kind == "file":
-                    self.assertEqual(open(os.path.join(h, ".config", "mythos-bot", "write.token")).read(), "attacker\n")
+                if kind == "cfgdir":
+                    self.assertEqual(os.listdir(os.path.join(h, "evil-dir")), [], kind)
                 if kind == "link":
                     self.assertFalse(os.path.exists(os.path.join(h, "attacker")))
 
     def test_credential_is_created_exclusively_without_links_and_written_from_the_environment(self):
         run = step(LANES_DOC, "build", "Write credential")["run"]
+        made = run.index('cred_dir="$(/usr/bin/mktemp -d "$cfg/lanes-cred.XXXXXX")"')
+        owned = run.index('echo "created=true" >> "$GITHUB_OUTPUT"  # owned from here')
         create = run.index("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)")
-        owned = run.index('out.write("created=true\\n")')
         write = run.index("os.write(fd, data)")
-        self.assertLess(create, owned)
-        self.assertLess(owned, write)
+        self.assertLess(made, owned)
+        self.assertLess(owned, create)
+        self.assertLess(create, write)
         self.assertNotIn('> "$cfg/write.token"', run)  # the path is never opened a second time
+        self.assertNotIn('> "$cred_dir/write.token"', run)
         self.assertNotIn("chmod", run.replace("os.fchmod", ""))
         self.assertIn('WRITE_TOKEN="$write_token" /usr/bin/python3 -I -S -c', run)
         # refusals still hold: a pre-existing file, a linked file and a linked dir (behaviour rows in rounds 1 and 3)
@@ -7007,7 +7058,9 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 self.addCleanup(shutil.rmtree, h, True)
                 cfg = os.path.join(h, ".config", "mythos-bot")
                 os.makedirs(cfg)
-                with open(os.path.join(cfg, "write.token"), "w") as f:
+                d = os.path.join(cfg, "lanes-cred.abc123")
+                os.makedirs(d, mode=0o700)
+                with open(os.path.join(d, "write.token"), "w") as f:
                     f.write("tok\n")
                 env = {"HOME": h, "CREATED": "true"}
                 if label == "GITHUB_ENV is a dir":
@@ -7021,7 +7074,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 else:
                     r = self.box.run_step(st, env)
                 self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
-                self.assertFalse(os.path.lexists(os.path.join(cfg, "write.token")), (label, r.stdout, r.stderr))
+                self.assertEqual(cred_dirs(h), [], (label, r.stdout, r.stderr))
                 self.assertIn("cleanup did not complete", r.stdout)
                 # and a failed cleanup stops every later step that needs it
                 for name in ("Worker log", "WAKE lines", "pack", "persist", "privlog"):
@@ -7103,7 +7156,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
             self.assertEqual(len(py), 1, rows)
             self.assertEqual(py[0]["env_hits"], ["WRITE_TOKEN"])  # the one recipient, by environment
             self.assertEqual([(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] != "python3"], [])
-            self.assertEqual(open(os.path.join(h, ".config", "mythos-bot", "write.token")).read(), good + "\n")
+            self.assertEqual(open(cred_file(h)).read(), good + "\n")
 
     def test_watch_and_host_steps_never_export_their_tokens_to_mktemp_or_env(self):
         # Critic S3: CONTROL and ENGINE_WATCH_TOKEN stay shell variables in the watch step (dry-run too, where the host
@@ -7321,11 +7374,13 @@ class Round5EngineWorkerIsolation(unittest.TestCase):
 class BuildWorktreeRootTests(FailClosedFixture):
     """The build job's worktree root is /var/tmp/nogrok-wt (outside the runner's HOME), a private 0700 directory.
 
-    The Write credential step creates it when missing and exports NOGROK_WT_ROOT=/var/tmp/nogrok-wt. These rows use
-    the real path; the fixture puts back whatever was there before each test.
+    The Write credential step creates it when missing and exports NOGROK_WT_ROOT=/var/tmp/nogrok-wt. These rows run
+    against this test's own path, which Box points the step at instead of the real /var/tmp/nogrok-wt.
     """
 
-    WT = "/var/tmp/nogrok-wt"
+    def setUp(self):
+        super().setUp()
+        self.WT = self.box.wt_root
 
     def run_cred(self):
         st = step(LANES_DOC, "build", "Write credential")
@@ -7342,9 +7397,10 @@ class BuildWorktreeRootTests(FailClosedFixture):
     def test_the_worktree_root_is_outside_home_and_made_private(self):
         run = step(LANES_DOC, "build", "Write credential")["run"]
         self.assertNotIn("NOGROK_WT_ROOT=$RUNNER_TEMP", run)
+        self.assertIn("wt_root=/var/tmp/nogrok-wt\n", run)  # the workflow itself names the real path
         r, env = self.run_cred()
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertIn("NOGROK_WT_ROOT=/var/tmp/nogrok-wt\n", env)
+        self.assertIn(f"NOGROK_WT_ROOT={self.WT}\n", env)
         self.assertIn("NOGROK_ENABLE_FILE_TOKEN=1\n", env)
         st = os.lstat(self.WT)
         self.assertTrue(stat.S_ISDIR(st.st_mode))
@@ -7357,7 +7413,7 @@ class BuildWorktreeRootTests(FailClosedFixture):
             f.write("x")
         r, env = self.run_cred()
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertIn("NOGROK_WT_ROOT=/var/tmp/nogrok-wt\n", env)
+        self.assertIn(f"NOGROK_WT_ROOT={self.WT}\n", env)
         self.assertEqual(os.listdir(self.WT), ["kept"])
 
     def test_a_linked_or_open_worktree_root_stops_the_step(self):
@@ -7386,6 +7442,22 @@ class BuildWorktreeRootTests(FailClosedFixture):
                     elif os.path.isdir(self.WT):
                         shutil.rmtree(self.WT)
         self.assertEqual(os.stat(other).st_mode & 0o777, 0o700)
+
+    def test_no_test_resolves_the_real_worktree_root(self):
+        # guard: every box points the step's /var/tmp/nogrok-wt at its own path, the step run here writes only there,
+        # and the real path is exactly as it was before
+        real = "/var/tmp/nogrok-wt"
+        before = os.lstat(real) if os.path.lexists(real) else None
+        self.assertEqual(self.box.sys_map.get(real), self.box.wt_root)
+        self.assertNotEqual(os.path.realpath(self.box.wt_root), real)
+        r, env = self.run_cred()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.isdir(self.box.wt_root))
+        self.assertNotIn(real, env)
+        after = os.lstat(real) if os.path.lexists(real) else None
+        self.assertEqual(before is None, after is None)
+        if before is not None:
+            self.assertEqual((before.st_ino, before.st_mode, before.st_mtime_ns), (after.st_ino, after.st_mode, after.st_mtime_ns))
 
 if __name__ == "__main__":
     unittest.main()
