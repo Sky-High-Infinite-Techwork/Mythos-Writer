@@ -6623,10 +6623,8 @@ class BuildWatchRound3Tests(FailClosedFixture):
         st = step(LANES_DOC, "build", "Remove the write credential")
         ge = os.path.join(home, "github-env")
         open(ge, "w").close()
-        if cred_id is None:  # the identity the Write credential step recorded (fix3: the token file's), from the file as it is now
-            fs = [f for f in glob.glob(os.path.join(home, ".config", "mythos-bot", "lanes-cred.*", "write.token"))
-                  if os.path.isfile(f) and not os.path.islink(f)]
-            cred_id = "%d:%d" % (os.stat(fs[0]).st_dev, os.stat(fs[0]).st_ino) if fs else "0:0"
+        if cred_id is None:  # round 5 (Critic Codex 3): never fabricate an identity; use what the Write credential step recorded
+            cred_id = self.box.outputs().get("cred_id", "")
         if cred_name is None:  # fix4: the directory name the Write credential step recorded
             ds = cred_dirs(home)
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
@@ -6644,7 +6642,8 @@ class BuildWatchRound3Tests(FailClosedFixture):
             f.write("tok\n")
         with open(os.path.join(d, "renamed-copy"), "w") as f:  # a copy renamed inside the directory
             f.write("tok\n")
-        r, ge = self.rmcred(h, "true")
+        stt = os.stat(os.path.join(d, "write.token"))
+        r, ge = self.rmcred(h, "true", "%d:%d" % (stt.st_dev, stt.st_ino), "lanes-cred.abc123")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(cred_dirs(h), [])
         self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
@@ -7001,7 +7000,8 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.assertFalse(os.path.exists(evil), "the token followed the swapped-in link")
         self.assertEqual(open(moved).read(), self.GOOD + "\n")
         self.assertEqual(os.stat(moved).st_mode & 0o777, 0o600)
-        r2, _ = self.rmcred(h, "true")
+        out = self.box.outputs()  # round 5: the real creation outputs, not a fabricated identity
+        r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
         self.assertEqual(cred_dirs(h), [], (r2.stdout, r2.stderr))
         self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
         self.assertFalse(os.path.lexists(moved), "the renamed copy stayed")
@@ -7249,6 +7249,65 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
         self.assertEqual(cred_dirs(h), [])
 
+    def rmcred_with(self, h, out, tool, stub_lines):
+        """Run Remove the write credential with the real creation outputs and one fixed tool replaced by a stub."""
+        stub = os.path.join(self.box.root, "stub-" + os.path.basename(tool))
+        with open(stub, "w") as f:
+            f.write('\n'.join(stub_lines + [""]))
+        os.chmod(stub, 0o755)
+        self.box.sys_map[tool] = stub
+        try:
+            return self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map[tool]
+
+    def written_cred(self, prefix):
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        return h, self.box.outputs()
+
+    def test_cleanup_still_removes_the_owned_directory_when_the_status_file_cannot_be_made(self):
+        # round 5 (Critic Codex 1): mktemp for the find status file fails; cleanup must not stop before removal
+        h, out = self.written_cred('cred-nomktemp-')
+        r2, _ = self.rmcred_with(h, out, '/usr/bin/mktemp', [
+            '#!/bin/bash', 'for a in "$@"; do case "$a" in *cred-find.*) exit 1 ;; esac; done',
+            'exec /usr/bin/mktemp "$@"'])
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn("cannot make the credential search", r2.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_cleanup_never_deletes_an_unrelated_file_that_reuses_the_inode(self):
+        # round 5 (Critic Codex 2): once the token file is unlinked its inode can be reused. A find stand-in acts out
+        # that reuse: after the first removal, a search by the token inode reports an unrelated file instead.
+        h, out = self.written_cred('cred-reuse-')
+        moved = os.path.join(h, 'moved-token')
+        os.rename(cred_file(h), moved)
+        other_dir = os.path.join(self.box.tmp, 'reuse')
+        os.makedirs(other_dir, exist_ok=True)
+        other = os.path.join(other_dir, 'unrelated.txt')
+        with open(other, 'w') as f:
+            f.write('keep me\n')
+        log = os.path.join(self.box.root, 'find-calls')
+        open(log, 'w').close()
+        r2, _ = self.rmcred_with(h, out, '/usr/bin/find', [
+            '#!/bin/bash',
+            'ino=""; prev=""; for a in "$@"; do [ "$prev" = -inum ] && ino="$a"; prev="$a"; done',
+            'if [ "$ino" = "' + out["cred_id"].split(":")[1] + '" ]; then',
+            '  echo call >> "' + log + '"',
+            '  if [ ! -e "' + moved + '" ]; then printf "%s\\0" "' + other + '"; exit 0; fi',
+            'fi',
+            'exec /usr/bin/find "$@"'])
+        self.assertFalse(os.path.lexists(moved), (r2.stdout, r2.stderr))
+        self.assertTrue(os.path.exists(other), 'an unrelated file that reused the inode was deleted')
+        # no search by the token inode runs after the first removal: one search per base, all before it
+        self.assertEqual(open(log).read().count('call'), 4)
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertEqual(cred_dirs(h), [])
+
     def test_a_file_or_link_planted_after_the_shell_checks_gets_no_token(self):
         # The race the shell checks cannot close: something appears at write.token (a file, a link) or the config dir
         # becomes a link after they ran, right before python3 opens it. A stand-in for /usr/bin/python3 plants it, then
@@ -7277,13 +7336,17 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 self.assertIn("cannot write the credential", r.stdout + r.stderr)
                 # the directory was made by this run before python3 ran, so cleanup owns it and removes it whole
                 self.assertEqual(self.box.outputs().get("created"), "true", kind)
-                r2, _ = self.rmcred(h, "true")
+                out = self.box.outputs()  # round 5 (Critic Codex 3): the real creation outputs
+                self.assertIsNone(out.get("cred_id"), kind)  # nothing was created, so no identity was recorded
+                r2, _ = self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
                 if kind == "cfgdir":
                     # the config dir is now a link: cleanup refuses to remove anything through it and ends red
                     self.assertEqual(r2.returncode, 1, (kind, r2.stdout, r2.stderr))
                     self.assertIn("the config dir is a link", r2.stdout)
                 else:
-                    self.assertEqual(r2.returncode, 0, (kind, r2.stdout, r2.stderr))
+                    # production: the owned directory is removed by name, and the missing identity ends the step red
+                    self.assertEqual(r2.returncode, 1, (kind, r2.stdout, r2.stderr))
+                    self.assertIn("the credential file identity is missing", r2.stdout, kind)
                     self.assertEqual(cred_dirs(h), [], kind)
                 found = []
                 for root, _, names in os.walk(h):
@@ -7377,9 +7440,9 @@ class BuildWatchRound5Tests(FailClosedFixture):
     def assert_clean(self, label, rows, calls, recipients=()):
         self.assertTrue(hand_offs(rows) or not calls, (label, "the xclean hand-off spy never fired"))
         self.assertEqual(argv_hits(rows, calls), [], label)
-        # an unrelated command never sees a token in its environment (only env, the hand-off, and the named recipients)
-        seen = [(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] not in ("env",) + recipients
-                and not is_hand_off(x)]
+        # round 5 (Shield Codex 1): no unrelated command and not the python hand-off itself sees a token in its
+        # environment (only env and the named recipients)
+        seen = [(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] not in ("env",) + recipients]
         self.assertEqual(seen, [], label)
 
     def test_no_token_value_in_any_argv_for_the_added_consumers(self):

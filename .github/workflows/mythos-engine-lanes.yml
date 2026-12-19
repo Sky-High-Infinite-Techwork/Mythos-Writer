@@ -4969,6 +4969,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
@@ -5351,6 +5355,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
@@ -5600,7 +5608,13 @@ jobs:
               # a find that fails (an unreadable directory, an I/O error) leaves the search incomplete: fail closed
               find_rc="$(/usr/bin/mktemp "${RUNNER_TEMP:-/tmp}/cred-find.XXXXXX")" || find_rc=""
               [ -n "$find_rc" ] || bad="cannot make the credential search status file"
-              for pass in remove check; do
+              # round 5 (Critic Codex 2): every search runs before the first unlink, while the token file still holds its
+              # inode, so a file that later reuses that inode is never matched. The matches go to a private list; then they
+              # are removed, and the check looks only at the listed paths (no new search by inode).
+              cred_list=""
+              [ -z "$find_rc" ] || { cred_list="$(/usr/bin/mktemp "${RUNNER_TEMP:-/tmp}/cred-list.XXXXXX")" || cred_list=""; }
+              [ -n "$cred_list" ] || bad="cannot make the credential search list"
+              if [ -n "$find_rc" ] && [ -n "$cred_list" ]; then
                 for base in "$HOME" "${RUNNER_TEMP:-}" "${GITHUB_WORKSPACE:-}" /var/tmp; do
                   [ -d "$base" ] || continue
                   : > "$find_rc" 2>/dev/null
@@ -5610,17 +5624,20 @@ jobs:
                   while IFS= read -r -d '' f; do
                     fdev="$(/usr/bin/stat -c %d "$f" 2>/dev/null)" || { bad="cannot inspect a file found by the credential search"; continue; }
                     [ "$fdev" = "${CRED_ID%%:*}" ] || continue
-                    if [ "$pass" = remove ]; then
-                      /usr/bin/rm -f -- "$f" || bad="cannot remove the credential file"
-                    else
-                      bad="the credential file is still present"
-                    fi
+                    printf '%s\0' "$f" >> "$cred_list" || bad="cannot record a file found by the credential search"
                   done < <(/usr/bin/find "$base" -xdev \( -type d ! -readable ! -writable ! -uid "$(/usr/bin/id -u)" -prune \) -o \
                     \( -type f -inum "${CRED_ID##*:}" -print0 \) 2>/dev/null; echo "$?" > "$find_rc")
                   [ "$(cat "$find_rc" 2>/dev/null)" = 0 ] || bad="the credential search did not complete"
                 done
-              done
+                while IFS= read -r -d '' f; do
+                  /usr/bin/rm -f -- "$f" || bad="cannot remove the credential file"
+                done < "$cred_list"
+                while IFS= read -r -d '' f; do
+                  if [ -e "$f" ] || [ -L "$f" ]; then bad="the credential file is still present"; fi
+                done < "$cred_list"
+              fi
               [ -z "$find_rc" ] || /usr/bin/rm -f -- "$find_rc"
+              [ -z "$cred_list" ] || /usr/bin/rm -f -- "$cred_list"
             else
               bad="the credential file identity is missing"
             fi
@@ -5751,6 +5768,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
@@ -5956,6 +5977,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
@@ -6294,6 +6319,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
@@ -6475,6 +6504,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
@@ -6680,6 +6713,10 @@ jobs:
           # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
           # there is no enumeration that could fail or come back cut short.
           xclean() (
+          # round 5 (Shield Codex 1): a VAR=value prefix on the git/gh call exports VAR into this subshell, so the
+          # python hand-off would start with the credential in its environment. Drop the export attribute from every
+          # exported name first; the pairs still reach python through fd 3, and CMD gets only those pairs.
+          for xn in $(compgen -e); do export -n "$xn"; done
           xp=()
           while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
           [ "$#" -gt 0 ] || exit 1
