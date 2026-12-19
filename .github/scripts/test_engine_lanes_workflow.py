@@ -932,8 +932,17 @@ class Box:
         self.sys_map = {}  # R5 (FB-5): more fixed paths a test points at its own spies (absolute path -> spy)
         # #1969 fix1: no test touches the real /var/tmp/nogrok-wt (shared box). The build job's worktree root is pointed
         # at a per-test path inside this box, which does not exist yet, like a fresh runner.
-        self.wt_root = os.path.join(self.root, "nogrok-wt")
+        # fix6 (Critic): the whole of /var/tmp is pointed at a per-test directory, so no cleanup row's find walks the real
+        # /var/tmp. The worktree root is <that dir>/nogrok-wt. /tmp and /dev/shm are cleanup search roots too (fix6 item 5).
+        self.var_tmp = os.path.join(self.root, "var-tmp")
+        os.makedirs(self.var_tmp)
+        self.sys_map["/var/tmp"] = self.var_tmp
+        self.wt_root = os.path.join(self.var_tmp, "nogrok-wt")
         self.sys_map["/var/tmp/nogrok-wt"] = self.wt_root
+        for real in ("/tmp", "/dev/shm"):
+            d = os.path.join(self.root, real.strip("/").replace("/", "-"))
+            os.makedirs(d)
+            self.sys_map[real] = d
 
     def py_fixture(self):
         return PY_FIXTURE.replace("@FAKE_ENV_FILE@", repr(self.fake_env))
@@ -973,9 +982,12 @@ class Box:
     def bash(self, script, extra=None, cwd=None, flags=("-e",), spawn=False, preexec_fn=None):
         self.assert_no_expr(script)
         path = os.path.join(self.root, "step.sh")
-        text = self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), script)
-        for real, spy in self.sys_map.items():
-            text = re.sub(re.escape(real) + r"(?![\w.-])", spy, text)
+        text = script
+        # fix6: one pass, longest path first, so a replacement (under the box, in /tmp) is never rewritten again
+        if self.sys_map:
+            keys = sorted(self.sys_map, key=len, reverse=True)
+            text = re.sub("|".join(re.escape(k) + r"(?![\w.-])" for k in keys), lambda m: self.sys_map[m.group(0)], text)
+        text = self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), text)  # fix6: after sys_map, so a mapped /tmp never rewrites the spy paths
         with open(path, "w") as f:
             f.write(text)
         env = self.env(extra or {})
@@ -1366,8 +1378,9 @@ class Wiring(unittest.TestCase):
             self.assertIn('msg="engine: $PRODUCER state ($RUN_URL)"', step(LANES_DOC, job, "persist")["run"])
 
     def test_persist_is_one_text_with_engines_retry_loop(self):
-        texts = {without_clean(between(step(LANES_DOC, j, "persist")["run"], "# PERSIST-BEGIN", "# PERSIST-END")) for j in STATE_JOBS}
-        self.assertEqual(len(texts), 1)  # fix4 split: apart from CLEANTOOLS (env -i in older jobs, xclean in build/watch)
+        texts = {without_abs_tools(without_clean(between(step(LANES_DOC, j, "persist")["run"], "# PERSIST-BEGIN", "# PERSIST-END")))
+                 for j in STATE_JOBS}
+        self.assertEqual(len(texts), 1)  # fix4 split: apart from CLEANTOOLS (env -i in older jobs, xclean in build/watch); fix6: and /usr/bin/ on the new copies' bare tools
         t = texts.pop()
         self.assertIn("for try in 1 2 3 4 5; do", t)
         # after both resets (S7): one sync_state (fetch, reset, clean) used for the first fetch and every re-fetch
@@ -2780,7 +2793,7 @@ class PrivateLogBehaviour(Sandboxed):
                     n += 1
                     self.assertEqual(st["env"]["RUN_KEY"], "${{ github.run_id }}-${{ github.run_attempt }}", name)
                     self.assertIn('dest="runs/$day/$RUN_KEY/$JOB"', st["run"], name)
-                    self.assertIn('if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ', st["run"], name)
+                    self.assertRegex(st["run"], re.escape('if ! day="$(TZ=America/Denver ') + "(?:/usr/bin/)?" + re.escape('date +%F)" || [[ ! "$day" =~ '), name)
         self.assertEqual(n, 10)
 
     def test_a_second_attempt_keeps_the_first_attempts_logs(self):
@@ -2885,13 +2898,13 @@ class PrivateLogBehaviour(Sandboxed):
             self.assertNotIn("Alice", r.stdout, job)
             self.assertIn("Alice Smith notes", self.logged(f"runs/7-{job}/{jobname}/scan.log"))  # private copy is whole
 
-    def test_every_allowlisted_title_is_fixed_text_and_the_same_in_all_seven_steps(self):
+    def test_every_allowlisted_title_is_fixed_text_and_the_same_in_all_privlog_steps(self):  # fix6: covers all 10 privlog copies
         # #1967 round 3 (Shield FB-10): the added build-scan/build/watch copies re-check the host before each push;
         # apart from that pinned block their private-log text is the same as every other copy.
         texts = {(between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END").replace(between(st["run"], "# HOSTCHECK-BEGIN", "# HOSTCHECK-END") + "\n", "")
                   if "# HOSTCHECK-BEGIN" in st["run"] else between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END")).replace(PRIVLOG_HOST_RECHECK, "")
                  for doc in (LANES_DOC, KEYLESS_DOC) for _, _, st in all_steps(doc) if st.get("id") == "privlog"}
-        texts = {without_clean(t) for t in texts}  # fix4 split: apart from CLEANTOOLS (env -i older, xclean new)
+        texts = {without_abs_tools(without_clean(t)) for t in texts}  # fix4 split: apart from CLEANTOOLS; fix6: and /usr/bin/ on new copies
         self.assertEqual(len(texts), 1)
         text = texts.pop()
         self.assertNotIn("[A-Za-z0-9 ()._/-]", text)  # the old character class republished any such title
@@ -4197,7 +4210,7 @@ class R6HostRecheck(FailClosedFixture):
             for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
                 self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
         self.assertEqual(len(texts), 1, texts)
-        self.assertEqual(len(where), 19, where)  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step + the 3 added private-log copies  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step
+        self.assertEqual(len(where), 19, where)  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step + the 3 added private-log copies
         for job, key, _, _ in R6_HOST_STEPS:
             self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
         for job in STATE_JOBS:
@@ -4669,7 +4682,7 @@ class R6CleanTools(PersistFixture):
                                  (label, open(self.marker).read() if os.path.exists(self.marker) else ""))
                 self.assertEqual(self.evil_refs(), "", label)
                 self.assertNotIn("-EVIL", r.stdout + r.stderr)
-        self.assertEqual(n, 25)  # every CLEANTOOLS copy, each run once (+ build, watch persist)
+        self.assertEqual(n, 25)  # 25 of the 33 CLEANTOOLS copies, each run once (+ build, watch persist)
         self.assertTrue(self.origin_has("data/gate/clean-gate.json"))
 
     def test_a_planted_system_git_config_is_never_read(self):
@@ -5150,8 +5163,11 @@ class R7EngineChildStatic(unittest.TestCase):
         for tag, count in (("XPY", 10), ("PATHPIN", 19)):  # R8: the tick Selftest moved from PATHPIN to XPY
             found = list(steps_with_block(tag))
             self.assertEqual(len(found), count, tag)
-            for new in (False, True):  # fix4 split: older copies as on main, the new jobs' copies with xclean
-                self.assertEqual(len({clean_block(st["run"], tag) for _, job, st in found if (job in NEW_JOBS) == new}), 1, tag)
+            if tag == "XPY":
+                for new in (False, True):  # fix4 split: older copies as on main, the new jobs' copies with xclean
+                    self.assertEqual(len({clean_block(st["run"], tag) for _, job, st in found if (job in NEW_JOBS) == new}), 1, tag)
+            else:  # fix6 (Critic): PATHPIN did not change in the split; one single text across all 19 copies
+                self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
         xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
         for needle in ('/usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 '
                        'GIT_CONFIG_GLOBAL=/dev/null', "GIT_TERMINAL_PROMPT=0", 'xpy() { xpy_run /usr/bin:/bin "$@"; }',
@@ -5377,7 +5393,7 @@ class R8SummaryStatic(unittest.TestCase):
 
     def test_one_summarypin_text_that_points_into_the_private_log(self):
         found = list(summarypin_steps())
-        self.assertEqual(len(found), 46)  # 33 in lanes (15 PATHPIN steps + 18 plain), 1 in keyless
+        self.assertEqual(len(found), 46)  # 45 in lanes (every step that runs Engine code or a model CLI outside XPY), 1 in keyless
         texts = {clean_block(st["run"], "SUMMARYPIN") for _, _, st in found}
         self.assertEqual(len(texts), 1)
         blk = texts.pop()
@@ -6772,6 +6788,11 @@ class BuildWatchRound4Tests(FailClosedFixture):
 
     def test_new_private_log_copies_do_not_export_the_control_token_to_find_grep_sort_mktemp(self):
         rec = self.spies()
+        spies = {}
+        for tool in ("find", "grep", "sort"):  # fix6: the new copies call these by absolute path
+            spies["/usr/bin/" + tool] = self.box.sys_map.get("/usr/bin/" + tool)
+            self.box.sys_map["/usr/bin/" + tool] = os.path.join(self.box.bin, tool)
+        self.addCleanup(lambda: [self.box.sys_map.__setitem__(k, v) if v else self.box.sys_map.pop(k, None) for k, v in spies.items()])
         for i, job in enumerate(NEW_LOG_JOBS):
             for mode in ("pass", "dry-run"):
                 with self.subTest(job=job, mode=mode):
@@ -6838,6 +6859,11 @@ with open(@REC@, "a") as f:
                         "env_hits": sorted(k for k, v in os.environ.items() if @MARK@ in v)}) + "\n")
 os.execv(@REAL@, [@REAL@] + sys.argv[1:])
 '''
+def without_abs_tools(text):
+    """fix6 (Shield): the new jobs' persist and private-log copies call their bare tools by absolute path."""
+    return re.sub(r"/usr/bin/(rm|sleep|grep|find|sort|date|mkdir)(?= )", r"\1", text)
+
+
 SPY_FIXED = ("/usr/bin/env", "/usr/bin/mktemp", "/usr/bin/ln", "/usr/bin/install", "/usr/bin/python3")
 SPY_ON_PATH = ("find", "grep", "sort", "rm", "mkdir", "cat", "cp", "date", "head", "tail")
 
@@ -7304,7 +7330,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.assertFalse(os.path.lexists(moved), (r2.stdout, r2.stderr))
         self.assertTrue(os.path.exists(other), 'an unrelated file that reused the inode was deleted')
         # no search by the token inode runs after the first removal: one search per base, all before it
-        self.assertEqual(open(log).read().count('call'), 4)
+        self.assertEqual(open(log).read().count('call'), 6)  # fix6: HOME, RUNNER_TEMP, workspace, /var/tmp, /tmp, /dev/shm
         self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
         self.assertEqual(cred_dirs(h), [])
 
@@ -7530,9 +7556,12 @@ class Round5XcleanTests(Sandboxed):
     def write(self, script):
         b = self.box
         path = os.path.join(b.root, "xclean.sh")
-        text = b.SYS_TOOL.sub(lambda m: os.path.join(b.sys, m.group(1)), script)
-        for real, spy in b.sys_map.items():
-            text = re.sub(re.escape(real) + r"(?![\w.-])", spy, text)
+        text = script
+        # fix6: one pass, longest path first, so a replacement (under the box, in /tmp) is never rewritten again
+        if b.sys_map:
+            keys = sorted(b.sys_map, key=len, reverse=True)
+            text = re.sub("|".join(re.escape(k) + r"(?![\w.-])" for k in keys), lambda m: b.sys_map[m.group(0)], text)
+        text = b.SYS_TOOL.sub(lambda m: os.path.join(b.sys, m.group(1)), text)  # fix6: after sys_map
         with open(path, "w") as f:
             f.write(text)
         return path
@@ -7822,10 +7851,144 @@ class BuildWorktreeRootTests(FailClosedFixture):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertTrue(os.path.isdir(self.box.wt_root))
         self.assertNotIn(real, env)
+        # fix6 (Critic): the whole of /var/tmp is mapped to this box, and /tmp and /dev/shm (cleanup search roots) too
+        self.assertEqual(self.box.sys_map.get("/var/tmp"), self.box.var_tmp)
+        self.assertTrue(os.path.realpath(self.box.var_tmp).startswith(os.path.realpath(self.box.root) + os.sep))
+        self.assertEqual(os.path.dirname(self.box.wt_root), self.box.var_tmp)
+        for other in ("/tmp", "/dev/shm"):
+            self.assertTrue(os.path.realpath(self.box.sys_map[other]).startswith(os.path.realpath(self.box.root) + os.sep), other)
         after = os.lstat(real) if os.path.lexists(real) else None
         self.assertEqual(before is None, after is None)
         if before is not None:
             self.assertEqual((before.st_ino, before.st_mode, before.st_mtime_ns), (after.st_ino, after.st_mode, after.st_mtime_ns))
+
+
+class BuildWatchRound6Tests(FailClosedFixture):
+    """#1969 fix round 6 (Shield Codex, both HIGH). 4: the new jobs' Remove the write credential, persist and private-log
+    copies call their tools by absolute path, so a fake tool in RUNNER_TEMP/cli/bin (put on PATH by Write credential)
+    never runs. 5: cleanup fails closed unless the credential is verified gone, and searches /tmp and /dev/shm too."""
+    GOOD = "ghp_" + "A1b2" * 9
+
+    def cred_env(self, home):
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(self.box.tmp, "github-env")
+        open(ge, "w").close()
+        return {"HOME": home, "RUNNER_TEMP": self.box.tmp, "GITHUB_PATH": gp, "GITHUB_ENV": ge}
+
+    def rmcred(self, home, created, cred_id=None, cred_name=None):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(home, "github-env")
+        open(ge, "w").close()
+        if cred_id is None:  # round 5 (Critic Codex 3): never fabricate an identity; use what the Write credential step recorded
+            cred_id = self.box.outputs().get("cred_id", "")
+        if cred_name is None:  # fix4: the directory name the Write credential step recorded
+            ds = cred_dirs(home)
+            cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name})
+        return r, open(ge).read()
+
+    def rmcred_with(self, h, out, tool, stub_lines):
+        """Run Remove the write credential with the real creation outputs and one fixed tool replaced by a stub."""
+        stub = os.path.join(self.box.root, "stub-" + os.path.basename(tool))
+        with open(stub, "w") as f:
+            f.write('\n'.join(stub_lines + [""]))
+        os.chmod(stub, 0o755)
+        self.box.sys_map[tool] = stub
+        try:
+            return self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map[tool]
+
+    def written_cred(self, prefix):
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        return h, self.box.outputs()
+
+
+    HOSTILE = ("cat", "rm", "grep", "sleep", "date", "find", "mktemp", "stat", "id", "sort", "mkdir")
+
+    def hostile_cli(self):
+        cli = os.path.join(self.box.tmp, "cli", "bin")
+        os.makedirs(cli, exist_ok=True)
+        rec = os.path.join(self.box.root, "hostile-ran")
+        for tool in self.HOSTILE:
+            p = os.path.join(cli, tool)
+            with open(p, "w") as f:
+                f.write('#!/bin/bash\necho "' + tool + '" >> "' + rec + '"\nexec /usr/bin/' + tool + ' "$@"\n')
+            os.chmod(p, 0o755)
+        return cli, rec
+
+    def new_job_steps(self, ids):
+        return [(job, st) for job in NEW_JOBS for st in LANES_DOC["jobs"][job]["steps"] if st.get("id") in ids]
+
+    def test_a_hostile_tool_in_the_cli_dir_never_runs_in_cleanup(self):
+        cli, rec = self.hostile_cli()
+        h, out = self.written_cred("cred-hostile-")
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"), "CRED_ID": out.get("cred_id"),
+                                   "CRED_NAME": out.get("cred_name"),
+                                   "PATH": cli + os.pathsep + self.box.env({})["PATH"]})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(cred_dirs(h), [])
+        self.assertFalse(os.path.exists(rec), open(rec).read() if os.path.exists(rec) else "")
+
+    def test_the_new_persist_and_private_log_copies_call_their_tools_by_absolute_path(self):
+        tools = re.compile(r"(?:^|[;&|({!]|\\$\(|\b(?:then|do|else)|\bexec)\s*(" + "|".join(self.HOSTILE) + r")(?=\s|$)")
+        steps = self.new_job_steps(("persist", "privlog"))
+        self.assertEqual(len(steps), 5, [(j, s.get("id")) for j, s in steps])
+        for job, st in steps:
+            inpy = False
+            for line in st["run"].split("\n"):
+                if inpy:
+                    inpy = line.strip() != "EOF"
+                    continue
+                if "<<'EOF'" in line:
+                    inpy = True
+                    continue
+                if line.strip().startswith("#"):
+                    continue
+                self.assertIsNone(tools.search(line), (job, st.get("id"), line))
+
+    def moved_out(self, root_key, prefix):
+        h, out = self.written_cred(prefix)
+        # outside the box, so the workspace search root (the box root) cannot find it: only the new root itself can
+        dest_dir = tempfile.mkdtemp(prefix="fix6-root-" + root_key.strip("/").replace("/", "-"), dir=root_key)
+        self.addCleanup(shutil.rmtree, dest_dir, True)
+        self.box.sys_map[root_key] = dest_dir
+        moved = os.path.join(dest_dir, "moved-token")
+        src = cred_file(h)
+        if os.stat(src).st_dev == os.stat(dest_dir).st_dev:
+            os.rename(src, moved)
+            self.moved_id = out.get("cred_id")
+        else:
+            # another filesystem (a move there copies): the moved file has its own inode, recorded as the identity
+            shutil.copy2(src, moved)
+            os.unlink(src)
+            st = os.stat(moved)
+            self.moved_id = "%d:%d" % (st.st_dev, st.st_ino)
+        return h, out, moved
+
+    def test_a_credential_moved_under_tmp_or_dev_shm_is_found_and_removed(self):
+        for root_key in ("/tmp", "/dev/shm"):
+            with self.subTest(root=root_key):
+                h, out, moved = self.moved_out(root_key, "cred-moved-")
+                r, _ = self.rmcred(h, out.get("created"), self.moved_id, out.get("cred_name"))
+                self.assertFalse(os.path.lexists(moved), (root_key, r.stdout, r.stderr))
+                self.assertEqual(r.returncode, 0, (root_key, r.stdout, r.stderr))
+                self.assertEqual(cred_dirs(h), [])
+
+    def test_zero_matches_with_the_search_skipped_is_not_success(self):
+        # a find stand-in that reports nothing: the recorded path still holds the credential, so the step must end red
+        h, out = self.written_cred("cred-nomatch-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/find", ["#!/bin/bash", "exit 0"])
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
 
 if __name__ == "__main__":
     unittest.main()
