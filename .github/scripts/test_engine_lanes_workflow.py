@@ -6377,7 +6377,7 @@ class BuildWatchRound2Tests(FailClosedFixture):
                 open(ge, "w").close()
                 cid = "0:0"
                 if kind == "file":
-                    stt = os.stat(os.path.join(cfg, "lanes-cred.abc123"))
+                    stt = os.stat(os.path.join(cfg, "lanes-cred.abc123", "write.token"))  # fix3: the token file's identity
                     cid = "%d:%d" % (stt.st_dev, stt.st_ino)
                 r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else "", "CRED_ID": cid})
                 if kind == "symlink-cfg":
@@ -6600,9 +6600,10 @@ class BuildWatchRound3Tests(FailClosedFixture):
         st = step(LANES_DOC, "build", "Remove the write credential")
         ge = os.path.join(home, "github-env")
         open(ge, "w").close()
-        if cred_id is None:  # the identity the Write credential step recorded, from the directory as it is now
-            ds = [d for d in cred_dirs(home) if os.path.isdir(d) and not os.path.islink(d)]
-            cred_id = "%d:%d" % (os.stat(ds[0]).st_dev, os.stat(ds[0]).st_ino) if ds else "0:0"
+        if cred_id is None:  # the identity the Write credential step recorded (fix3: the token file's), from the file as it is now
+            fs = [f for f in glob.glob(os.path.join(home, ".config", "mythos-bot", "lanes-cred.*", "write.token"))
+                  if os.path.isfile(f) and not os.path.islink(f)]
+            cred_id = "%d:%d" % (os.stat(fs[0]).st_dev, os.stat(fs[0]).st_ino) if fs else "0:0"
         r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id})
         return r, open(ge).read()
 
@@ -6847,6 +6848,15 @@ def spy_rows(rec):
     return rows
 
 
+def is_hand_off(row):
+    """fix3: xclean hands the pairs to python3 -I -S, which execs CMD with only those pairs (no /usr/bin/env)."""
+    return row["tool"] == "python3" and any("os.execvpe" in a for a in row["argv"])
+
+
+def hand_offs(rows):
+    return [x for x in rows if is_hand_off(x)]
+
+
 def argv_hits(rows, git_calls=()):
     """Every recorded process argv (spies, the git and gh stubs) that carries a sentinel value."""
     out = [(r["tool"], r["argv"]) for r in rows if any(MARK in a for a in r["argv"])]
@@ -6988,8 +6998,40 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 os.rename(d, moved)
                 r2, ge = self.rmcred(h, 'true', out.get('cred_id'))
                 self.assertEqual(r2.returncode, 0, (where, r2.stdout, r2.stderr))
-                self.assertFalse(os.path.lexists(moved), (where, 'the renamed credential directory stayed'))
+                # fix3: cleanup tracks the token file, not the directory: the token is gone wherever the directory went
+                self.assertFalse(os.path.lexists(os.path.join(moved, 'write.token')), (where, 'the token stayed'))
+                left = [os.path.join(dp, f) for dp, _, fs in os.walk(h) for f in fs
+                        if self.GOOD in open(os.path.join(dp, f), errors='replace').read()]
+                self.assertEqual(left, [], where)
                 self.assertIn('NOGROK_BOT_CONFIG=\n', ge)
+
+    def test_cleanup_removes_the_token_file_moved_or_hard_linked_elsewhere(self):
+        # Shield round 3: the token file moved out of its directory, or hard-linked, into the places later steps save
+        # (state under the workspace, RUNNER_TEMP) is found by its identity and removed
+        st = step(LANES_DOC, 'build', 'Write credential')
+        for how in ('moved', 'hard-linked'):
+            with self.subTest(how=how):
+                h = tempfile.mkdtemp(prefix='cred-moved-')
+                self.addCleanup(shutil.rmtree, h, True)
+                open(self.box.out, 'w').close()
+                r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                out = self.box.outputs()
+                src = cred_file(h)
+                targets = []
+                for base in (os.path.join(self.box.root, 'state', 'logs'), self.box.tmp):
+                    os.makedirs(base, exist_ok=True)
+                    dst = os.path.join(base, 'notes-%s.txt' % how)
+                    if how == 'moved' and not targets:
+                        os.rename(src, dst)
+                    else:
+                        os.link(src if os.path.exists(src) else targets[0], dst)
+                    targets.append(dst)
+                r2, _ = self.rmcred(h, 'true', out.get('cred_id'))
+                self.assertEqual(r2.returncode, 0, (how, r2.stdout, r2.stderr))
+                for dst in targets:
+                    self.assertFalse(os.path.lexists(dst), (how, dst))
+                self.assertFalse(os.path.lexists(src), how)
 
     def test_cleanup_without_the_credential_identity_still_removes_by_name_and_ends_red(self):
         st = step(LANES_DOC, 'build', 'Write credential')
@@ -7115,7 +7157,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 os.makedirs(d, mode=0o700)
                 with open(os.path.join(d, "write.token"), "w") as f:
                     f.write("tok\n")
-                stt = os.stat(d)
+                stt = os.stat(os.path.join(d, "write.token"))  # fix3: the token file's identity
                 env = {"HOME": h, "CREATED": "true", "CRED_ID": "%d:%d" % (stt.st_dev, stt.st_ino)}
                 if label == "GITHUB_ENV is a dir":
                     env["GITHUB_ENV"] = h
@@ -7154,10 +7196,11 @@ class BuildWatchRound5Tests(FailClosedFixture):
         return r, spy_rows(rec), self.box.tool_calls()
 
     def assert_clean(self, label, rows, calls, recipients=()):
-        self.assertTrue([x for x in rows if x["tool"] == "env"] or not calls, (label, "the env spy never fired"))
+        self.assertTrue(hand_offs(rows) or not calls, (label, "the xclean hand-off spy never fired"))
         self.assertEqual(argv_hits(rows, calls), [], label)
         # an unrelated command never sees a token in its environment (only env, the hand-off, and the named recipients)
-        seen = [(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] not in ("env",) + recipients]
+        seen = [(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] not in ("env",) + recipients
+                and not is_hand_off(x)]
         self.assertEqual(seen, [], label)
 
     def test_no_token_value_in_any_argv_for_the_added_consumers(self):
@@ -7194,10 +7237,10 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 seen = [json.loads(l) for l in open(envf).read().splitlines()]
                 os.remove(envf)
                 self.assertEqual([(x["watch_token"], x["control"]) for x in seen], [(SENTINELS["ENGINE_WATCH_TOKEN"], None)])
-                # the XPY hand-off went through the env spy with the watch token in its environment, not its argv
-                hand = [x for x in rows if x["tool"] == "env" and any(a.endswith("engine_watch.py") for a in x["argv"])]
+                # the XPY hand-off went through the python3 spy, with the watch token neither in its argv nor its environment
+                hand = [x for x in hand_offs(rows) if any(a.endswith("engine_watch.py") for a in x["argv"])]
                 self.assertEqual(len(hand), 1, rows)
-                self.assertEqual(hand[0]["env_hits"], ["ENGINE_WATCH_TOKEN"])
+                self.assertEqual(hand[0]["env_hits"], [])
         with self.subTest(consumer="build/Write credential"):
             h = tempfile.mkdtemp(prefix="cred-argv-")
             self.addCleanup(shutil.rmtree, h, True)
@@ -7227,7 +7270,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 mk = [x for x in rows if x["tool"] == "mktemp"]
                 self.assertTrue(mk, rows)
                 self.assertEqual([x["env_hits"] for x in mk], [[]] * len(mk), label)
-                self.assertEqual([x for x in rows if x["tool"] == "env" and "CONTROL" in x["env_hits"]], [], label)
+                self.assertEqual([x for x in hand_offs(rows) if "CONTROL" in x["env_hits"]], [], label)
 
 
 # xclean, the CLEANTOOLS hand-off, by itself: the exact env -i result, and nothing secret in any argv.
@@ -7272,37 +7315,44 @@ class Round5XcleanTests(Sandboxed):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         got = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(got, {"A": "1", "LANG": "C.UTF-8", "TOK": f"ghs_{MARK}x"})  # nothing else at all
-        self.assertTrue([x for x in rows if x["tool"] == "env"], rows)  # the intermediary ran and was observed
+        self.assertTrue(hand_offs(rows), rows)  # the intermediary ran and was observed
         self.assertEqual(argv_hits(rows), [])
-        hand = [x for x in rows if x["tool"] == "env"]
-        self.assertEqual([x["env_hits"] for x in hand], [["TOK"]])
+        hand = hand_offs(rows)
+        # fix3: the pairs reach the python3 hand-off through fd 3, not its argv and not its environment
+        self.assertEqual([x["env_hits"] for x in hand], [[]] * len(hand))
 
-    def test_xclean_fails_closed_when_it_cannot_unexport(self):
-        # a readonly exported variable bash cannot unexport stops the call (nothing runs with a partial scrub)
-        b = self.box
-        script = CLEAN_BLOCK + 'declare -rx RO_SECRET=x\nexport() { [ "$1" = -n ] && [ "$2" = RO_SECRET ] && return 1; builtin export "$@"; }\n' \
-            + "xclean A=1 /usr/bin/true && echo RAN || echo REFUSED\n"
+    def probe_script(self, pre):
+        return CLEAN_BLOCK + pre + "xclean A=1 /usr/bin/true && echo RAN || echo REFUSED\n"
+
+    def run_script(self, script, mk):
         path = self.write(script)
-        mk = os.path.join(b.root, "mk2")
-        os.makedirs(mk)
-        r = subprocess.run(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", f"RUNNER_TEMP={mk}", "bash", "--noprofile",
-                            "--norc", path], capture_output=True, text=True, timeout=60)
+        os.makedirs(mk, exist_ok=True)
+        return subprocess.run(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", f"RUNNER_TEMP={mk}", "SECRET=leaked",
+                               "bash", "--noprofile", "--norc", path], capture_output=True, text=True, timeout=60)
+
+    def test_xclean_fails_closed_when_the_hand_off_fails(self):
+        # fix3: the python3 hand-off failing (here it exits 3 before exec) stops the call; CMD never runs
+        b = self.box
+        fake = os.path.join(b.root, "fail-python3")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexit 3\n")
+        os.chmod(fake, 0o755)
+        b.sys_map["/usr/bin/python3"] = fake
+        try:
+            r = self.run_script(self.probe_script(""), os.path.join(b.root, "mk2"))
+        finally:
+            del b.sys_map["/usr/bin/python3"]
         self.assertIn("REFUSED", r.stdout, (r.stdout, r.stderr))
+        self.assertNotIn("RAN", r.stdout)
 
-
-    def test_xclean_fails_closed_when_an_enumeration_fails(self):
-        # compgen failing (exit 2) must stop the call, not leave inherited variables exported
-        for bad in ("-e", "-Afunction"):
-            with self.subTest(enumeration=bad):
-                script = CLEAN_BLOCK + f'compgen() {{ [ "$*" = "{bad}" ] && return 2; builtin compgen "$@"; }}\n' \
-                    + "xclean A=1 /usr/bin/true && echo RAN || echo REFUSED\n"
-                path = self.write(script)
-                mk = os.path.join(self.box.root, "mk3")
-                os.makedirs(mk, exist_ok=True)
-                r = subprocess.run(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", f"RUNNER_TEMP={mk}", "bash", "--noprofile",
-                                    "--norc", path], capture_output=True, text=True, timeout=60)
-                self.assertIn("REFUSED", r.stdout, (bad, r.stdout, r.stderr))
-                self.assertEqual([n for n in os.listdir(mk) if n.startswith("xclean-list.")], [], bad)  # list file removed
+    def test_xclean_ignores_inherited_names_whatever_an_enumeration_would_report(self):
+        # fix3 (Shield round 3): xclean builds the environment from its own pairs only, so an enumeration that fails
+        # or comes back cut short cannot leave an inherited variable in CMD's environment
+        pre = 'compgen() { return 2; }\n'  # any enumeration fails: xclean must not depend on it
+        script = CLEAN_BLOCK + pre + "xclean A=1 /usr/bin/env && echo RAN || echo REFUSED\n"
+        r = self.run_script(script, os.path.join(self.box.root, "mk3"))
+        self.assertEqual(r.stdout.split(), ["A=1", "RAN"], (r.stdout, r.stderr))
+        self.assertNotIn("SECRET", r.stdout)
 
 
 class Round5ArgvEveryCleanToolsCopy(R6CleanTools):
@@ -7329,13 +7379,13 @@ class Round5ArgvEveryCleanToolsCopy(R6CleanTools):
                 rows, calls = spy_rows(rec), self.box.tool_calls()
                 self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
                 self.assertTrue(calls, label)
-                self.assertTrue([x for x in rows if x["tool"] == "env"], (label, "the env spy never fired"))
+                self.assertTrue(hand_offs(rows), (label, "the xclean hand-off spy never fired"))
                 self.assertEqual(argv_hits(rows, calls), [], label)
                 self.assertNotIn(MARK, r.stdout + r.stderr, label)
                 if label in ("persist/build", "persist/watch"):  # added consumers: neither of its own tokens exported
                     own = {"DATA_TOKEN", "CONTROL"}  # the step's secrets (the fixture hands every sentinel to every step)
                     self.assertEqual([(x["tool"], x["env_hits"]) for x in rows
-                                      if own & set(x["env_hits"]) and x["tool"] != "env"], [], label)
+                                      if own & set(x["env_hits"]) and x["tool"] != "env" and not is_hand_off(x)], [], label)
                     self.assertTrue([x for x in rows if x["tool"] == "mktemp"], label)
         self.assertEqual(n, 25)
 

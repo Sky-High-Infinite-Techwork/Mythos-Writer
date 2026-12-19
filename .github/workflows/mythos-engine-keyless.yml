@@ -101,32 +101,30 @@ jobs:
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline). The
-          # pairs are this function's own arguments, exported in a subshell that first unexports everything it inherited,
-          # so a token reaches CMD through its environment only; names bash cannot hold are dropped by name (env -u).
+          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
+          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
+          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
+          # there is no enumeration that could fail or come back cut short.
           xclean() (
-            # each enumeration is written to a private file and its own exit status checked (1 = no names), so a failed
-            # enumeration stops the call instead of leaving inherited names exported
-            xl="${RUNNER_TEMP:?}/xclean-list.$BASHPID.$RANDOM$RANDOM"  # made by a shell redirection; holds names only
-            ( set -o noclobber; : > "$xl" ) || exit 1
-            for xa in -e -Afunction; do
-              xrc=0; compgen $xa > "$xl" || xrc=$?
-              [ "$xrc" -le 1 ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
-              # a failed write leaves the list empty or cut short: with names (status 0) the file cannot be empty
-              if [ "$xrc" -eq 0 ] && [ ! -s "$xl" ]; then /usr/bin/rm -f -- "$xl"; exit 1; fi
-              xbad=""
-              while IFS= read -r x; do
-                if [ "$xa" = -e ]; then export -n "${x?}" || xbad=1; else export -fn "${x?}" || xbad=1; fi
-              done < "$xl" || xbad=1
-              [ -z "$xbad" ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
-            done
-            /usr/bin/rm -f -- "$xl" || exit 1
-            odd=()
-            while IFS= read -r -d '' x; do
-              x="${x%%=*}"; [[ "$x" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || odd+=(-u "$x")
-            done < "/proc/$BASHPID/environ" || exit 1
-            while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "${1?}" || exit 1; shift; done
-            exec /usr/bin/env "${odd[@]}" "$@"
+          xp=()
+          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
+          [ "$#" -gt 0 ] || exit 1
+          /usr/bin/python3 -I -S -c '
+          import os, signal, sys
+          d = b""
+          while True:
+              c = os.read(3, 1 << 16)
+              if not c: break
+              d += c
+          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
+          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
+          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
+          os.close(3)
+          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
+          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
+          except OSError: sys.exit(127)
+          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
           )
           xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
@@ -260,32 +258,30 @@ jobs:
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline). The
-          # pairs are this function's own arguments, exported in a subshell that first unexports everything it inherited,
-          # so a token reaches CMD through its environment only; names bash cannot hold are dropped by name (env -u).
+          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
+          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
+          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
+          # there is no enumeration that could fail or come back cut short.
           xclean() (
-            # each enumeration is written to a private file and its own exit status checked (1 = no names), so a failed
-            # enumeration stops the call instead of leaving inherited names exported
-            xl="${RUNNER_TEMP:?}/xclean-list.$BASHPID.$RANDOM$RANDOM"  # made by a shell redirection; holds names only
-            ( set -o noclobber; : > "$xl" ) || exit 1
-            for xa in -e -Afunction; do
-              xrc=0; compgen $xa > "$xl" || xrc=$?
-              [ "$xrc" -le 1 ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
-              # a failed write leaves the list empty or cut short: with names (status 0) the file cannot be empty
-              if [ "$xrc" -eq 0 ] && [ ! -s "$xl" ]; then /usr/bin/rm -f -- "$xl"; exit 1; fi
-              xbad=""
-              while IFS= read -r x; do
-                if [ "$xa" = -e ]; then export -n "${x?}" || xbad=1; else export -fn "${x?}" || xbad=1; fi
-              done < "$xl" || xbad=1
-              [ -z "$xbad" ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
-            done
-            /usr/bin/rm -f -- "$xl" || exit 1
-            odd=()
-            while IFS= read -r -d '' x; do
-              x="${x%%=*}"; [[ "$x" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || odd+=(-u "$x")
-            done < "/proc/$BASHPID/environ" || exit 1
-            while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "${1?}" || exit 1; shift; done
-            exec /usr/bin/env "${odd[@]}" "$@"
+          xp=()
+          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
+          [ "$#" -gt 0 ] || exit 1
+          /usr/bin/python3 -I -S -c '
+          import os, signal, sys
+          d = b""
+          while True:
+              c = os.read(3, 1 << 16)
+              if not c: break
+              d += c
+          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
+          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
+          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
+          os.close(3)
+          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
+          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
+          except OSError: sys.exit(127)
+          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
           )
           xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
