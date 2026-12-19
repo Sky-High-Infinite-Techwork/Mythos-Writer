@@ -33,11 +33,9 @@ name: mythos-engine-lanes
 # custom branch rule, main; admit (and keyless) read it back every run and stop red on any other policy (ENVPOLICY),
 # so a loosened policy is loud. That policy, not this file, is what keeps a dispatch on another ref away from them.
 # R6 (Codex Shield S2): every git and gh this file's own shell runs with a token is /usr/bin/git or /usr/bin/gh in a
-# scrubbed env with no system or global git config and a fresh HOME (CLEANTOOLS). #1967 FB-5: the scrub (xclean) is
-# env -i without values in argv: a token reaches git, gh or an XPY child through its environment only, never through any
-# process's argument list (/proc/<pid>/cmdline), the xclean hand-off included.
+# scrubbed env with no system or global git config and a fresh HOME (CLEANTOOLS).
 # R7 (Critic HARD-1, Shield F1): Engine scripts look gh and git up on PATH while they hold a token. Every step that hands
-# a token to an Engine script (Gate App key, publish, plan pass, PROOF, arm, fix push, watch) runs "$PY" under xclean with PATH
+# a token to an Engine script (Gate App key, publish, plan pass, PROOF, arm, fix push) runs "$PY" in env -i with PATH
 # /usr/bin:/bin (the plan pass adds /usr/local/bin after them for node), a fresh HOME, no system or global git config,
 # a fixed list of non-secret settings and only that call's token (XPY). Every other step that runs Engine code holds no
 # token in its env when it does, and puts a dir of links to /usr/bin/git and /usr/bin/gh first on PATH (PATHPIN).
@@ -134,39 +132,14 @@ jobs:
             exit 1
           fi
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -692,39 +665,14 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -734,11 +682,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -746,10 +693,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -777,39 +724,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -819,11 +741,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -831,10 +752,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -878,39 +799,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -920,11 +816,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -932,10 +827,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -1033,39 +928,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -1176,39 +1046,14 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -1372,39 +1217,14 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -1889,39 +1709,14 @@ jobs:
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -2028,39 +1823,14 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -2224,39 +1994,14 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -2638,39 +2383,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -2680,11 +2400,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -2692,10 +2411,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -2812,39 +2531,14 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -3008,39 +2702,14 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -3325,39 +2994,14 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -3367,11 +3011,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -3379,10 +3022,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -3409,39 +3052,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -3451,11 +3069,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -3463,10 +3080,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -3575,39 +3192,14 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -3905,39 +3497,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -3947,11 +3514,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -3959,10 +3525,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -4009,39 +3575,14 @@ jobs:
         run: |
           set -uo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -4051,11 +3592,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -4063,10 +3603,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -4159,39 +3699,14 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -4635,39 +4150,14 @@ jobs:
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -4734,39 +4224,14 @@ jobs:
           fi
           if [ ! -f "$RUNNER_TEMP/fix-stage/round.json" ]; then echo "no staged round: nothing to push"; exit 0; fi
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -4776,11 +4241,10 @@ jobs:
           # XPY-BEGIN (R7, Critic HARD-1 / Shield F1: the same text wherever an Engine script runs with a token). Engine
           # scripts look gh and git up on PATH while they hold one (shutil.which in gh_ro, gh_auth, gate_arm_automerge and
           # nogrok_engine_proof), and engine-setup or any earlier step can put another dir (the cached npm bin dir) first on
-          # PATH. So "$PY" (an absolute path) runs under xclean: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
+          # PATH. So "$PY" (an absolute path) runs in env -i: PATH /usr/bin:/bin (xpy; /usr/bin/gh and /usr/bin/git were
           # checked above, in CLEANTOOLS), or, for the plan pass's model CLIs (xpy_model: Codex is a node script), a fresh dir of
           # links to /usr/bin/git and /usr/bin/gh, then /usr/bin:/bin:/usr/local/bin; a fresh HOME, no system or global git
-          # config, the non-secret Engine settings below when set, and only the one token the call names (CLEANTOOLS' xclean:
-          # the token is never a process argument).
+          # config, the non-secret Engine settings below when set, and only the one token the call names.
           # shellcheck disable=SC2317  # called only through xpy and xpy_model
           xpy_run() {
             local xpath="$1" v
@@ -4788,10 +4252,10 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
-            xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            /usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
               GIT_TERMINAL_PROMPT=0 "${keep[@]}" "$@"
           }
           # shellcheck disable=SC2317,SC2329  # a step that runs no model CLI (or only one) still carries the whole block
@@ -4900,39 +4364,14 @@ jobs:
           # engine-state when a push races (gate, plan, fix and tick push the same branch), up to 5 tries (Engine).
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -5096,39 +4535,14 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -6012,12 +5426,15 @@ jobs:
           cred_dir="$(/usr/bin/mktemp -d "$cfg/lanes-cred.XXXXXX")" \
             || { echo "::error title=No write token::cannot make the credential directory; nothing claimed"; exit 1; }
           echo "created=true" >> "$GITHUB_OUTPUT"  # owned from here: cleanup removes the directory whatever happens next
+          echo "cred_name=${cred_dir##*/}" >> "$GITHUB_OUTPUT"  # round 4: cleanup removes only this directory by name
           # FB-4: one descriptor from create to close. python3 walks $HOME/.config/mythos-bot/<credential dir> without
           # following a link, checks the dir is this user's and private, creates write.token with O_EXCL|O_NOFOLLOW
           # (mode 0600), then writes the token
           # (from its environment, never argv) through that same descriptor. No path is opened twice.
           wrc=0
-          WRITE_TOKEN="$write_token" /usr/bin/python3 -I -S -c '
+          # the token file's identity (device:inode) comes from the descriptor python holds, before it writes, and is
+          # printed to stdout (captured below), so a file swapped in at the path afterwards cannot redirect cleanup
+          cred_id="$(WRITE_TOKEN="$write_token" /usr/bin/python3 -I -S -c '
           import os, sys
           tok = os.environ.pop("WRITE_TOKEN")
           try:
@@ -6031,6 +5448,8 @@ jobs:
                       sys.exit("::error title=No write token::a config dir on the way is not private to this user; nothing claimed")
               fd = os.open("write.token", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
               os.fchmod(fd, 0o600)
+              st = os.fstat(fd)
+              print(f"{st.st_dev}:{st.st_ino}", flush=True)
               data = (tok + "\n").encode()
               while data:
                   data = data[os.write(fd, data):]
@@ -6038,13 +5457,12 @@ jobs:
               os.close(fd)
           except OSError as e:
               sys.exit(f"::error title=No write token::cannot write the credential ({e.strerror}); nothing claimed")
-          ' "$HOME" "${cred_dir##*/}" || wrc=$?
+          ' "$HOME" "${cred_dir##*/}")" || wrc=$?
           unset write_token
-          # the token file's identity (device:inode), recorded even if the write failed part way, so cleanup finds the file
-          # even if it was moved or hard-linked under HOME, RUNNER_TEMP, the workspace or /var/tmp, whatever its name
-          if [ -f "$cred_dir/write.token" ] && [ ! -L "$cred_dir/write.token" ]; then
-            cred_id="$(/usr/bin/stat -c %d:%i "$cred_dir/write.token")" \
-              || { echo "::error title=No write token::cannot identify the credential file"; exit 1; }
+          # recorded even if the write failed part way, so cleanup finds the file even if it was moved or hard-linked
+          # under HOME, RUNNER_TEMP, the workspace or /var/tmp, whatever its name. No identity means the file was not
+          # created; cleanup then removes by name and still ends red if the identity is missing.
+          if [[ "$cred_id" =~ ^[0-9]+:[0-9]+$ ]]; then
             echo "cred_id=$cred_id" >> "$GITHUB_OUTPUT"
           fi
           [ "${wrc:-0}" -eq 0 ] || exit "$wrc"
@@ -6165,6 +5583,7 @@ jobs:
         env:
           CREATED: ${{ steps.cred.outputs.created }}
           CRED_ID: ${{ steps.cred.outputs.cred_id }}
+          CRED_NAME: ${{ steps.cred.outputs.cred_name }}
         run: |
           set -uo pipefail
           # The file backend is off before anything else, on every exit path. A failed GITHUB_ENV write (bookkeeping) does
@@ -6178,32 +5597,45 @@ jobs:
             # base (-inum), whatever its name or place, including every hard link; a remove pass, then a check pass. This runs
             # while the file still holds its inode, so a reused inode cannot point at another file.
             if [[ "${CRED_ID:-}" =~ ^[0-9]+:[0-9]+$ ]]; then
+              # a find that fails (an unreadable directory, an I/O error) leaves the search incomplete: fail closed
+              find_rc="$(/usr/bin/mktemp "${RUNNER_TEMP:-/tmp}/cred-find.XXXXXX")" || find_rc=""
+              [ -n "$find_rc" ] || bad="cannot make the credential search status file"
               for pass in remove check; do
                 for base in "$HOME" "${RUNNER_TEMP:-}" "${GITHUB_WORKSPACE:-}" /var/tmp; do
                   [ -d "$base" ] || continue
+                  : > "$find_rc" 2>/dev/null
+                  # a directory this user neither owns, can read nor can write into (on hosted runners /var/tmp holds root-owned
+                  # systemd-private-* dirs, mode 0700) cannot hold this user's token file, so it is skipped; any other
+                  # find error still makes the search incomplete
                   while IFS= read -r -d '' f; do
-                    [ "$(/usr/bin/stat -c %d "$f" 2>/dev/null)" = "${CRED_ID%%:*}" ] || continue
+                    fdev="$(/usr/bin/stat -c %d "$f" 2>/dev/null)" || { bad="cannot inspect a file found by the credential search"; continue; }
+                    [ "$fdev" = "${CRED_ID%%:*}" ] || continue
                     if [ "$pass" = remove ]; then
                       /usr/bin/rm -f -- "$f" || bad="cannot remove the credential file"
                     else
                       bad="the credential file is still present"
                     fi
-                  done < <(/usr/bin/find "$base" -xdev -type f -inum "${CRED_ID##*:}" -print0 2>/dev/null)
+                  done < <(/usr/bin/find "$base" -xdev \( -type d ! -readable ! -writable ! -uid "$(/usr/bin/id -u)" -prune \) -o \
+                    \( -type f -inum "${CRED_ID##*:}" -print0 \) 2>/dev/null; echo "$?" > "$find_rc")
+                  [ "$(cat "$find_rc" 2>/dev/null)" = 0 ] || bad="the credential search did not complete"
                 done
               done
+              [ -z "$find_rc" ] || /usr/bin/rm -f -- "$find_rc"
             else
               bad="the credential file identity is missing"
             fi
-            # then this run's credential directory by name (recursive, so a copy renamed inside it goes too), unless the
-            # config dir is a link (then nothing is removed by path)
+            # then this run's own credential directory, by the name it recorded (recursive, so a copy renamed inside it
+            # goes too), unless the config dir is a link (then nothing is removed by path). Any other lanes-cred.* is not
+            # this job's and stays; the leftover check below ends the step red if one is there.
             if [ -L "$HOME/.config" ] || [ -L "$cfg" ]; then
               bad="the config dir is a link"
+            elif [[ "${CRED_NAME:-}" =~ ^lanes-cred\.[A-Za-z0-9]+$ ]]; then
+              d="$cfg/$CRED_NAME"
+              if [ -e "$d" ] || [ -L "$d" ]; then
+                /usr/bin/rm -rf -- "$d" || bad="cannot remove the credential directory"
+              fi
             else
-              for d in "$cfg"/lanes-cred.*; do
-                if [ -e "$d" ] || [ -L "$d" ]; then
-                  /usr/bin/rm -rf -- "$d" || bad="cannot remove the credential directory"
-                fi
-              done
+              bad="the credential directory name is missing"
             fi
           else
             echo "write credential: not created by this job; nothing removed"
@@ -6904,7 +6336,7 @@ jobs:
             shift
             for v in TZ PYTHONUNBUFFERED RUNNER_TEMP GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID MYTHOS_ENGINE_HERE \
                 MYTHOS_DATA_REPO MYTHOS_DATA_ROOT MYTHOS_NOTES_ROOT MYTHOS_GATE_APP_DIR NOGROK_HOME CODEX_HOME NOGROK_CODEX_LANE \
-                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0 MYTHOS_STATE_SEEDED; do
+                CC_ASK_CLAUDE_BIN CX_ASK_CODEX_BIN NOGROK_SKILL_STORE NOGROK_SESSION_TIMEOUT_S JOB_T0; do
               [ -z "${!v+x}" ] || keep+=("$v=${!v}")
             done
             xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
@@ -6951,7 +6383,7 @@ jobs:
           fi
           # GitHub does not let a step env replace the default GITHUB_REPOSITORY, so the Engine repo is set as an
           # assignment before the command on the xpy call (after XPY's keep list, so it wins over the runner value).
-          rc=0; xpy ENGINE_WATCH_TOKEN="${ENGINE_WATCH_TOKEN:-}" ENGINE_SECRET_EXPIRY="${ENGINE_SECRET_EXPIRY:-}" GITHUB_REPOSITORY=SkyyPlayz/Mythos-Engine "$PY" code/scripts/engine_watch.py run --root state --code code $noissue >>"$LANES_LOG/watch.log" 2>&1 || rc=$?
+          rc=0; xpy ENGINE_WATCH_TOKEN="${ENGINE_WATCH_TOKEN:-}" ENGINE_SECRET_EXPIRY="${ENGINE_SECRET_EXPIRY:-}" MYTHOS_STATE_SEEDED="${MYTHOS_STATE_SEEDED:-}" GITHUB_REPOSITORY=SkyyPlayz/Mythos-Engine "$PY" code/scripts/engine_watch.py run --root state --code code $noissue >>"$LANES_LOG/watch.log" 2>&1 || rc=$?
           echo "watch: exit $rc"; [ "$rc" -eq 0 ] || exit "$rc"
           echo "ran=true" >> "$GITHUB_OUTPUT"  # only after engine_watch exited 0; a switched-host skip above exits 0 without it
 
@@ -7513,39 +6945,14 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline).
-          # The pairs are this function's own arguments. They go through fd 3 (process substitution, printf is a builtin) to python3 -I -S,
-          # which execs CMD with an environment made only of those pairs. No inherited variable is listed or kept, so
-          # there is no enumeration that could fail or come back cut short.
-          xclean() (
-          xp=()
-          while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do xp+=("$1"); shift; done
-          [ "$#" -gt 0 ] || exit 1
-          /usr/bin/python3 -I -S -c '
-          import os, signal, sys
-          d = b""
-          while True:
-              c = os.read(3, 1 << 16)
-              if not c: break
-              d += c
-          d = d.split(b"\0"); kv = [x.partition(b"=") for x in d if x]
-          env = {os.fsdecode(k): os.fsdecode(v) for k, sep, v in kv if sep}  # a repeated name: the later value wins, as with env
-          if len([1 for k, sep, v in kv if sep]) != len(kv): sys.exit(1)
-          os.close(3)
-          signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # python ignores SIGPIPE and SIGXFSZ; CMD gets the defaults
-          signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-          try: os.execvpe(sys.argv[1], sys.argv[1:], env)
-          except OSError: sys.exit(127)
-          ' "$@" 3< <(printf '%s\0' ${xp[@]+"${xp[@]}"})
-          )
-          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
