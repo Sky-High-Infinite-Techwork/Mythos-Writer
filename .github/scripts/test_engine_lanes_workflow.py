@@ -5695,15 +5695,18 @@ ENGINE_SETUP = "./code/.github/actions/engine-setup"
 
 
 class AptSourcesStepTests(unittest.TestCase):
-    """PR #1968: the apt step that switches off the packages.microsoft.com feed and retries apt-get update.
+    """PR #1968: the apt step that switches off the runner image's known Microsoft source files by exact name
+    (microsoft-prod.list, azure-cli.sources, azure-cli.list in /etc/apt/sources.list.d, moved aside with mv)
+    and retries apt-get update.
 
-    Static rows pin every copy (placement, identical text, never fails the job, no env or expressions).
-    Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub
-    sudo, apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed. The sudo stub
-    records each command it runs (self.sudo_calls). Optional stubs: awk (logs its file arguments, can fail with
-    exit 2 for one file), mv and sed (fail quietly, or with real_tool_errors print the real tools' error text,
-    or with noisy_both print a path-containing marker on both stdout and stderr). LANES_LOG points at a temp dir
-    unless a row asks for it to be unset.
+    Static rows pin every copy (placement, identical text, never fails the job, no env or expressions, and each
+    copy's guard equals the guard of the setup step after it).
+    Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub sudo,
+    apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed. The sudo stub records
+    each command's argv NUL-separated (self.sudo_argv). Optional mv stubs: fail_mv (every mv fails quietly),
+    fail_mv_once (only the first mv fails), real_tool_errors (a failing mv prints the real tool's error text)
+    and noisy_both (a failing mv prints a path-containing marker on both stdout and stderr). LANES_LOG points at
+    a temp dir unless a row asks for it to be unset.
     """
 
     @classmethod
@@ -5771,8 +5774,7 @@ class AptSourcesStepTests(unittest.TestCase):
     # streams on every try, and no row may see them in the step's (public) output.
     APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
 
-    def run_step(self, files, apt_fail_times=0, symlink=None, fifos=(), dirs=(), fail_sed=False,
-                awk_error_for=None, fail_mv=False, awk_log=False,
+    def run_step(self, files, apt_fail_times=0, fifos=(), dirs=(), fail_mv=False,
                 extra_symlinks=(), real_tool_errors=False, lanes_log="dir", noisy_both=False, fail_mv_once=False):
         """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
         end only once something has opened it for reading (a non-blocking open fails until then), records that, and
@@ -5784,8 +5786,6 @@ class AptSourcesStepTests(unittest.TestCase):
         for rel, content in files.items():
             with open(os.path.join(apt, rel), "w") as f:
                 f.write(content)
-        if symlink:
-            os.symlink(os.path.join(apt, symlink[1]), os.path.join(apt, symlink[0]))
         for link, target in extra_symlinks:
             os.symlink(target if target.startswith("/") else os.path.join(apt, target), os.path.join(apt, link))
         for rel in dirs:
@@ -5797,11 +5797,9 @@ class AptSourcesStepTests(unittest.TestCase):
         log = os.path.join(root, "calls.log")
         self.lanes_root = root
         os.makedirs(os.path.join(root, "lanes-log"))  # the private log dir the lanes point LANES_LOG at
-        sudo_log = os.path.join(root, "sudo.log")
         stubs = {
-            # Fix round 6 (Shield FB-11): record sudo's argv NUL-separated, so argument boundaries survive names
-            # with spaces or glob characters (the flattened "sudo $*" lines in sudo.log stay for the older rows).
-            "sudo": ('#!/bin/bash\necho "sudo $*" >> "$SUDO_LOG"\n'
+            # Record sudo's argv NUL-separated, so argument boundaries survive exactly as passed.
+            "sudo": ('#!/bin/bash\n'
                      'printf "%s\\0" "$@" >> "$SUDO_ARGV"; printf "\\036" >> "$SUDO_ARGV"\nexec "$@"\n'),
             "apt-get": ('#!/bin/bash\necho "apt-get $*" >> "$APT_CALLS"\n'
                         f'echo "{self.APT_OUT_MARK}"\necho "{self.APT_ERR_MARK}" >&2\n'
@@ -5809,20 +5807,7 @@ class AptSourcesStepTests(unittest.TestCase):
                         'if [ "$n" -le "$' + '{APT_FAIL_TIMES:-0}" ]; then echo "E: 403" >&2; exit 100; fi\nexit 0\n'),
             "sleep": '#!/bin/bash\necho "sleep $*" >> "$APT_CALLS"\nexit 0\n',
         }
-        if fail_sed:
-            stubs["sed"] = '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\nexit 4\n'
-        # Fix round 1: optional stubs. grep logs its file arguments (to see whether a symlink is inspected)
-        # and can exit 2 (a read error) for one file; mv can fail.
-        if awk_log or awk_error_for:
-            # Fix round 12: the step parses sources with awk (no grep), so the stub observes awk: it logs the file
-            # arguments, records the full argv NUL-separated, and exits 2 (a read error, with a diagnostic on stderr
-            # that the step must hide) for one file. A read failure is not a match. (A file made unreadable with
-            # chmod 000 is no read error when the tests run as root, hence the stub.)
-            stubs["awk"] = ('#!/bin/bash\nfor a in "$@"; do case "$a" in /*) echo "$a" >> "$AWK_LOG";; esac; done\n'
-                            'printf "%s\\0" "$@" >> "$AWK_ARGV"; printf "\\036" >> "$AWK_ARGV"\n'
-                            'if [ -n "$AWK_ERROR_FOR" ]; then for a in "$@"; do'
-                            ' if [ "$a" = "$AWK_ERROR_FOR" ]; then echo "awk: $a: AWK-DIAG-SENTINEL" >&2; exit 2; fi; done; fi\n'
-                            'exec /usr/bin/awk "$@"\n')
+        # Optional mv stubs: mv can fail on every call, or only on its first call.
         if fail_mv:
             stubs["mv"] = '#!/bin/bash\nexit 1\n'
         if fail_mv_once:
@@ -5839,13 +5824,11 @@ class AptSourcesStepTests(unittest.TestCase):
                 f.write(text)
             os.chmod(p, 0o755)
         if real_tool_errors:
-            # Fix round 2: failing mv/sed stand-ins that print the real tools' own error text, with the paths,
-            # so a row can see whether that text reaches the public log. The fail_mv/fail_sed stubs stay unchanged.
+            # A failing mv stand-in that prints the real tool's own error text, with the paths, so a row can see
+            # whether that text reaches the public log. The quiet fail_mv stub stays unchanged.
             noisy = {
                 "mv": '#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
                       'echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied" >&2\nexit 1\n',
-                "sed": '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\n'
-                       'echo "sed: couldn\'t open temporary file ${@: -1}: Permission denied" >&2\nexit 4\n',
             }
             for name, text in noisy.items():
                 p = os.path.join(binn, name)
@@ -5853,15 +5836,12 @@ class AptSourcesStepTests(unittest.TestCase):
                     f.write(text)
                 os.chmod(p, 0o755)
         if noisy_both:
-            # Fix round 4: failing mv/sed stand-ins that print a path-containing marker on BOTH stdout and stderr,
-            # so a dropped stdout or stderr discard on either command shows up in the public output.
+            # A failing mv stand-in that prints a path-containing marker on BOTH stdout and stderr, so a dropped
+            # stdout or stderr discard on mv shows up in the public output.
             loud = {
                 "mv": '#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
                       'echo "renamed \'${@: -2:1}\' -> \'${@: -1}\' MV-OUT-SENTINEL"\n'
                       'echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied MV-ERR-SENTINEL" >&2\nexit 1\n',
-                "sed": '#!/bin/bash\necho "sed $*" >> "$APT_CALLS"\n'
-                       'echo "${@: -1}: SED-OUT-SENTINEL"\n'
-                       'echo "sed: couldn\'t open temporary file ${@: -1}: Permission denied SED-ERR-SENTINEL" >&2\nexit 4\n',
             }
             for name, text in loud.items():
                 p = os.path.join(binn, name)
@@ -5872,10 +5852,10 @@ class AptSourcesStepTests(unittest.TestCase):
         script = self.body().replace("/etc/apt", apt)
         self.assertNotIn("/etc/apt", script)
         env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log, "MV_COUNT": os.path.join(root, "mv.count"),
-               "LANES_LOG": os.path.join(root, "lanes-log"), "APT_FAIL_TIMES": str(apt_fail_times), "SUDO_LOG": sudo_log}
+               "LANES_LOG": os.path.join(root, "lanes-log"), "APT_FAIL_TIMES": str(apt_fail_times)}
         if lanes_log == "unset":
             del env["LANES_LOG"]
-        env.update(SUDO_ARGV=os.path.join(root, "sudo.argv"), AWK_ARGV=os.path.join(root, "awk.argv"))
+        env["SUDO_ARGV"] = os.path.join(root, "sudo.argv")
         # Fix round 6 (Critic H1, Shield FB-12): the runner's public step summary and its output/env/path files sit
         # outside lanes-log, pre-filled with known bytes; the step must never write to any of them.
         sinks = {}
@@ -5885,8 +5865,6 @@ class AptSourcesStepTests(unittest.TestCase):
             with open(sinks[var], "wb") as f:
                 f.write(("pre-filled " + var + " SINK-PREFILL\n").encode())
             env[var] = sinks[var]
-        env.update(AWK_LOG=os.path.join(root, "awk.log"),
-                   AWK_ERROR_FOR=os.path.join(apt, awk_error_for) if awk_error_for else "")
         self.fifo_reads, done = [], threading.Event()
 
         def watch():
@@ -5916,7 +5894,6 @@ class AptSourcesStepTests(unittest.TestCase):
             done.set()
             watcher.join(5)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
-        self.sudo_calls = open(sudo_log).read().splitlines() if os.path.exists(sudo_log) else []
 
         def records(name):
             p = os.path.join(root, name)
@@ -5925,12 +5902,12 @@ class AptSourcesStepTests(unittest.TestCase):
             with open(p, "rb") as f:
                 data = f.read()
             return [[a.decode() for a in rec.split(b"\0")[:-1]] for rec in data.split(b"\x1e") if rec]
-        self.sudo_argv, self.awk_argv = records("sudo.argv"), records("awk.argv")
+        self.sudo_argv = records("sudo.argv")
         for var, p in sinks.items():
             with open(p, "rb") as f:
                 self.assertEqual(f.read(), ("pre-filled " + var + " SINK-PREFILL\n").encode(),
                                  var + " was written by the apt step")
-        # Fix round 5 (Shield FB-10): mv/sed diagnostics are discarded, never kept in the private log dir, which the
+        # mv diagnostics are discarded, never kept in the private log dir, which the
         # Private log step can save. The temp lanes-log dir must still be empty after every run, also when LANES_LOG is unset.
         self.assertEqual(os.listdir(os.path.join(root, "lanes-log")), [], "private log dir is not empty")
         for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
