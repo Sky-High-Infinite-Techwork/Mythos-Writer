@@ -5750,9 +5750,9 @@ class AptSourcesStepTests(unittest.TestCase):
                     setups += 1
                     self.assertGreater(i, 0, jn)
                     self.assertEqual(steps[i - 1].get("name"), APT_STEP, (jn, st.get("name")))
-        self.assertEqual(setups, 6)
-        self.assertEqual(len(self.copies()), 6)
-        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix"})
+        self.assertEqual(setups, 8)
+        self.assertEqual(len(self.copies()), 8)
+        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix", "build-scan", "build"})
 
     def test_all_copies_are_identical_and_can_never_fail_the_job(self):
         runs = {st.get("run") for _, _, st in self.copies()}
