@@ -383,6 +383,34 @@ jobs:
             exit "$rc"
           fi
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        if: steps.mode.outputs.mode != 'off'
+        run: |
+          set -uo pipefail
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
+          done
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (read)
         if: steps.mode.outputs.mode != 'off'
         uses: ./code/.github/actions/engine-setup
@@ -1473,6 +1501,33 @@ jobs:
           set -euo pipefail
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
+          done
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (gate)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -2227,6 +2282,33 @@ jobs:
           set -euo pipefail
           echo "MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes" >> "$GITHUB_ENV"
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
+          done
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (gate kind, Claude + Codex logins)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -2872,6 +2954,33 @@ jobs:
             exit "$rc"
           fi
 
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
+          done
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
+
       - name: Setup (read)
         uses: ./code/.github/actions/engine-setup
         with:
@@ -3344,6 +3453,33 @@ jobs:
             echo "::error title=Cutover marker::the data repo's engine-state has no valid cutover marker (exit $rc); nothing read or written (docs/DATA-REPO-CUTOVER.md)"
             exit "$rc"
           fi
+
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        run: |
+          set -uo pipefail
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
+          done
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
 
       - name: Setup (read)
         uses: ./code/.github/actions/engine-setup
@@ -3862,6 +3998,34 @@ jobs:
             echo "::notice title=Fix lane off::MYTHOS_WRITE_TOKEN is not set: no fix round (nothing recorded)"
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # Apt fix: engine-setup runs `sudo apt-get update`, which failed on a packages.microsoft.com 403 ("no longer
+      # signed") in Writer lane runs 49656410862 and 49676281173 and stopped the fix lane and the chain. Nothing the
+      # engine installs comes from that feed, so it is switched off here, then apt-get update is retried up to 3 times
+      # with backoff. Never fails the job itself: setup's own apt-get update decides.
+      - name: Apt sources (drop the Microsoft feed, retry apt-get update)
+        if: steps.token.outputs.ok == 'true'
+        run: |
+          set -uo pipefail
+          # Fix round 13: no source-file parsing. Only the Microsoft source files the ubuntu-24.04 runner image
+          # installs are switched off, by exact file name: microsoft-prod.list (packages-microsoft-prod, from
+          # install-ms-repos.sh) and azure-cli.sources (the Azure CLI installer; azure-cli.list is its older name).
+          # install-microsoft-edge.sh removes its own edge source again. Every other apt source is never touched.
+          for name in microsoft-prod.list azure-cli.sources azure-cli.list; do
+            f="/etc/apt/sources.list.d/$name"
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            # an earlier backup is never overwritten: the first free .disabled-mythos[.N] name takes the file
+            dest="$f.disabled-mythos"; n=0
+            while [ -e "$dest" ] || [ -L "$dest" ]; do n=$((n + 1)); dest="$f.disabled-mythos.$n"; done
+            # mv output can carry filesystem paths: both streams are discarded, never printed.
+            if { sudo mv "$f" "$dest" >/dev/null 2>&1 && echo "apt: switched off $name"; }; then :; fi
+          done
+          for i in 1 2 3; do
+            if sudo apt-get update -q >/dev/null 2>&1; then echo "apt-get update: ok (try $i)"; break; fi
+            echo "apt-get update: failed (try $i)"
+            [ "$i" -lt 3 ] && sleep $(( i * 10 ))
+          done
+          exit 0
 
       - name: Setup (fix)
         if: steps.token.outputs.ok == 'true'

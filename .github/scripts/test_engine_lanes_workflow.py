@@ -18,10 +18,12 @@ import py_compile
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import warnings
@@ -5687,6 +5689,449 @@ class R9XpyKeepList(FailClosedFixture):
         for name in ("NOGROK_HOME", "CODEX_HOME", "NOGROK_CODEX_LANE"):
             self.assertNotIn(name, env)
 
+
+APT_STEP = "Apt sources (drop the Microsoft feed, retry apt-get update)"
+ENGINE_SETUP = "./code/.github/actions/engine-setup"
+
+
+class AptSourcesStepTests(unittest.TestCase):
+    """PR #1968: the apt step that switches off the runner image's known Microsoft source files by exact name
+    (microsoft-prod.list, azure-cli.sources, azure-cli.list in /etc/apt/sources.list.d, moved aside with mv)
+    and retries apt-get update.
+
+    Static rows pin every copy (placement, identical text, never fails the job, no env or expressions, and each
+    copy's guard equals the guard of the setup step after it).
+    Behaviour rows run the step's own script under bash with /etc/apt pointed at a temp dir and stub sudo,
+    apt-get and sleep on PATH, so nothing on this machine's apt config is read or changed. The sudo stub records
+    each command's argv NUL-separated (self.sudo_argv). Optional mv stubs: fail_mv (every mv fails quietly),
+    fail_mv_once (only the first mv fails), real_tool_errors (a failing mv prints the real tool's error text)
+    and noisy_both (a failing mv prints a path-containing marker on both stdout and stderr). LANES_LOG points at
+    a temp dir unless a row asks for it to be unset.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text, cls.doc = load(LANES)
+
+    def copies(self):
+        out = []
+        for jn, job in self.doc["jobs"].items():
+            for i, st in enumerate(job.get("steps") or []):
+                if st.get("name") == APT_STEP:
+                    out.append((jn, i, st))
+        return out
+
+    def test_every_engine_setup_is_directly_preceded_by_the_apt_step(self):
+        setups = 0
+        for jn, job in self.doc["jobs"].items():
+            steps = job.get("steps") or []
+            for i, st in enumerate(steps):
+                if st.get("uses") == ENGINE_SETUP:
+                    setups += 1
+                    self.assertGreater(i, 0, jn)
+                    self.assertEqual(steps[i - 1].get("name"), APT_STEP, (jn, st.get("name")))
+        self.assertEqual(setups, 6)
+        self.assertEqual(len(self.copies()), 6)
+        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix"})
+
+    def test_all_copies_are_identical_and_can_never_fail_the_job(self):
+        runs = {st.get("run") for _, _, st in self.copies()}
+        self.assertEqual(len(runs), 1)
+        for jn, _, st in self.copies():
+            self.assertLessEqual({"name", "run"}, set(st), jn)  # the guard is pinned in the next row
+            run = st["run"]
+            self.assertNotIn("$" + "{{", run, jn)
+            lines = [l.strip() for l in run.strip().splitlines()]
+            self.assertEqual(lines[-1], "exit 0", jn)
+            self.assertIn("set -uo pipefail", lines, jn)
+            self.assertFalse(any(re.match(r"set -[a-z]*e", l) for l in lines), jn)
+
+    # fix round 9 (engine final gate): each apt copy runs only when the setup step it prepares runs.
+    def test_every_copy_has_exactly_the_guard_of_the_setup_step_after_it(self):
+        guards = {}
+        for jn, i, st in self.copies():
+            nxt = self.doc["jobs"][jn]["steps"][i + 1]
+            self.assertEqual(nxt.get("uses"), ENGINE_SETUP, jn)
+            if "if" in nxt:
+                self.assertIn("if", st, jn)
+                self.assertEqual(st["if"], nxt["if"], jn)
+                self.assertIs(type(st["if"]), type(nxt["if"]), jn)
+                self.assertEqual(set(st), {"name", "if", "run"}, jn)  # no env, continue-on-error or timeout override
+            else:
+                self.assertNotIn("if", st, jn)
+                self.assertEqual(set(st), {"name", "run"}, jn)
+            guards[jn] = st.get("if")
+        self.assertEqual(guards["tick"], "steps.mode.outputs.mode != 'off'")
+        self.assertEqual(guards["fix"], "steps.token.outputs.ok == 'true'")
+
+    # ---- behaviour ----
+    def body(self):
+        runs = {st.get("run") for _, _, st in self.copies()}
+        self.assertEqual(len(runs), 1)
+        return runs.pop()
+
+    # apt-get's own output can carry mirror URLs, proxy details and paths: the stub prints these markers on both
+    # streams on every try, and no row may see them in the step's (public) output.
+    APT_OUT_MARK, APT_ERR_MARK = "Hit:1 https://user:APT-OUT-SENTINEL@mirror.example", "W: APT-ERR-SENTINEL proxy"
+
+    def run_step(self, files, apt_fail_times=0, fifos=(), dirs=(), fail_mv=False,
+                extra_symlinks=(), real_tool_errors=False, lanes_log="dir", noisy_both=False, fail_mv_once=False):
+        """Run the step's script; fifos are named pipes in sources.list.d. A watcher thread opens each pipe's write
+        end only once something has opened it for reading (a non-blocking open fails until then), records that, and
+        feeds it a Microsoft line, so a read attempt is seen and never hangs the row (self.fifo_reads)."""
+        root = tempfile.mkdtemp(prefix="apt-step-")
+        self.addCleanup(shutil.rmtree, root, True)
+        apt = os.path.join(root, "apt")
+        os.makedirs(os.path.join(apt, "sources.list.d"))
+        for rel, content in files.items():
+            with open(os.path.join(apt, rel), "w") as f:
+                f.write(content)
+        for link, target in extra_symlinks:
+            os.symlink(target if target.startswith("/") else os.path.join(apt, target), os.path.join(apt, link))
+        for rel in dirs:
+            os.makedirs(os.path.join(apt, rel))
+        for rel in fifos:
+            os.mkfifo(os.path.join(apt, rel))
+        binn = os.path.join(root, "bin")
+        os.makedirs(binn)
+        log = os.path.join(root, "calls.log")
+        self.lanes_root = root
+        os.makedirs(os.path.join(root, "lanes-log"))  # the private log dir the lanes point LANES_LOG at
+        stubs = {
+            # Record sudo's argv NUL-separated, so argument boundaries survive exactly as passed.
+            "sudo": ('#!/bin/bash\n'
+                     'printf "%s\\0" "$@" >> "$SUDO_ARGV"; printf "\\036" >> "$SUDO_ARGV"\nexec "$@"\n'),
+            "apt-get": ('#!/bin/bash\necho "apt-get $*" >> "$APT_CALLS"\n'
+                        f'echo "{self.APT_OUT_MARK}"\necho "{self.APT_ERR_MARK}" >&2\n'
+                        'n=$(grep -c "^apt-get" "$APT_CALLS")\n'
+                        'if [ "$n" -le "$' + '{APT_FAIL_TIMES:-0}" ]; then echo "E: 403" >&2; exit 100; fi\nexit 0\n'),
+            "sleep": '#!/bin/bash\necho "sleep $*" >> "$APT_CALLS"\nexit 0\n',
+        }
+        # Optional mv stubs: mv can fail on every call, or only on its first call.
+        if fail_mv:
+            stubs["mv"] = '#!/bin/bash\nexit 1\n'
+        if fail_mv_once:
+            # Fix round 8 (Critic H1): an mv that fails only its first call (counted in MV_COUNT, next to APT_CALLS)
+            # and runs the real mv afterwards, so a row can see the loop go on after one failed mv.
+            stubs["mv"] = ('#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
+                           'n=$(( $(cat "$MV_COUNT" 2>/dev/null || echo 0) + 1 ))\necho "$n" > "$MV_COUNT"\n'
+                           'if [ "$n" -eq 1 ]; then\n'
+                           '  echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied" >&2\n  exit 1\nfi\n'
+                           'exec /usr/bin/mv "$@"\n')
+        for name, text in stubs.items():
+            p = os.path.join(binn, name)
+            with open(p, "w") as f:
+                f.write(text)
+            os.chmod(p, 0o755)
+        if real_tool_errors:
+            # A failing mv stand-in that prints the real tool's own error text, with the paths, so a row can see
+            # whether that text reaches the public log. The quiet fail_mv stub stays unchanged.
+            noisy = {
+                "mv": '#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
+                      'echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied" >&2\nexit 1\n',
+            }
+            for name, text in noisy.items():
+                p = os.path.join(binn, name)
+                with open(p, "w") as f:
+                    f.write(text)
+                os.chmod(p, 0o755)
+        if noisy_both:
+            # A failing mv stand-in that prints a path-containing marker on BOTH stdout and stderr, so a dropped
+            # stdout or stderr discard on mv shows up in the public output.
+            loud = {
+                "mv": '#!/bin/bash\necho "mv $*" >> "$APT_CALLS"\n'
+                      'echo "renamed \'${@: -2:1}\' -> \'${@: -1}\' MV-OUT-SENTINEL"\n'
+                      'echo "mv: cannot move \'${@: -2:1}\' to \'${@: -1}\': Permission denied MV-ERR-SENTINEL" >&2\nexit 1\n',
+            }
+            for name, text in loud.items():
+                p = os.path.join(binn, name)
+                with open(p, "w") as f:
+                    f.write(text)
+                os.chmod(p, 0o755)
+
+        script = self.body().replace("/etc/apt", apt)
+        self.assertNotIn("/etc/apt", script)
+        env = {"PATH": binn + ":/usr/bin:/bin", "HOME": root, "APT_CALLS": log, "MV_COUNT": os.path.join(root, "mv.count"),
+               "LANES_LOG": os.path.join(root, "lanes-log"), "APT_FAIL_TIMES": str(apt_fail_times)}
+        if lanes_log == "unset":
+            del env["LANES_LOG"]
+        env["SUDO_ARGV"] = os.path.join(root, "sudo.argv")
+        # Fix round 6 (Critic H1, Shield FB-12): the runner's public step summary and its output/env/path files sit
+        # outside lanes-log, pre-filled with known bytes; the step must never write to any of them.
+        sinks = {}
+        os.makedirs(os.path.join(root, "runner"))
+        for var in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH"):
+            sinks[var] = os.path.join(root, "runner", var.lower())
+            with open(sinks[var], "wb") as f:
+                f.write(("pre-filled " + var + " SINK-PREFILL\n").encode())
+            env[var] = sinks[var]
+        self.fifo_reads, done = [], threading.Event()
+
+        def watch():
+            while not done.is_set():
+                for rel in fifos:
+                    if rel in self.fifo_reads:
+                        continue
+                    try:
+                        fd = os.open(os.path.join(apt, rel), os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:  # ENXIO: no reader yet; ENOENT: moved away
+                        continue
+                    self.fifo_reads.append(rel)
+                    try:
+                        os.write(fd, self.MS_LIST.encode())
+                    except OSError:
+                        pass
+                    os.close(fd)
+                done.wait(0.01)
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            # GitHub's default run shell is bash -e {0}; pipefail is added by the step's own set line.
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                               env=env, capture_output=True, text=True, timeout=60)
+        finally:
+            done.set()
+            watcher.join(5)
+        calls = open(log).read().splitlines() if os.path.exists(log) else []
+
+        def records(name):
+            p = os.path.join(root, name)
+            if not os.path.exists(p):
+                return []
+            with open(p, "rb") as f:
+                data = f.read()
+            return [[a.decode() for a in rec.split(b"\0")[:-1]] for rec in data.split(b"\x1e") if rec]
+        self.sudo_argv = records("sudo.argv")
+        for var, p in sinks.items():
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), ("pre-filled " + var + " SINK-PREFILL\n").encode(),
+                                 var + " was written by the apt step")
+        # mv diagnostics are discarded, never kept in the private log dir, which the
+        # Private log step can save. The temp lanes-log dir must still be empty after every run, also when LANES_LOG is unset.
+        self.assertEqual(os.listdir(os.path.join(root, "lanes-log")), [], "private log dir is not empty")
+        for mark in (self.APT_OUT_MARK, self.APT_ERR_MARK, "E: 403"):
+            self.assertNotIn(mark, r.stdout + r.stderr)
+        return r, calls, apt
+
+    MS_LIST = "deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+    AZ_SOURCES = "Types: deb\nURIs: https://packages.microsoft.com/repos/azure-cli/\nSuites: noble\nComponents: main\n"
+    UB_SOURCES = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates\n"
+    UB_LIST = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+    KNOWN = ("microsoft-prod.list", "azure-cli.sources", "azure-cli.list")
+
+    def _runner_files(self):
+        return {
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,
+            "sources.list.d/azure-cli.sources": self.AZ_SOURCES,
+            "sources.list.d/ubuntu.sources": self.UB_SOURCES,
+            "sources.list": self.UB_LIST,
+        }
+
+    def assert_public_output_exact(self, r, want):
+        self.assertEqual(r.stdout.splitlines(), want, (r.stdout, r.stderr))
+        self.assertEqual(r.stderr, "")
+
+    def _read(self, apt, rel):
+        with open(os.path.join(apt, rel), "rb") as f:
+            return f.read()
+
+    def _mv_calls(self):
+        return [a for a in self.sudo_argv if a[:1] == ["mv"]]
+
+    # fix round 13: the step switches off only the runner image's known Microsoft source files, by exact name.
+    def test_the_step_has_no_parser_and_names_exactly_the_known_microsoft_files(self):
+        body = self.body()
+        for word in ("awk", "sed", "grep", "shopt", "nullglob", "sources.list\n", "*.list", "*.sources"):
+            self.assertNotIn(word, body, word)
+        m = re.search(r"for name in ([^;]+); do", body)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1).split(), list(self.KNOWN))
+        self.assertIn('f="/etc/apt/sources.list.d/$name"', body)
+
+    def test_known_microsoft_files_are_switched_off_and_others_untouched(self):
+        files = self._runner_files()
+        files["sources.list.d/azure-cli.list"] = self.MS_LIST
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))), sorted([
+            "microsoft-prod.list.disabled-mythos", "azure-cli.sources.disabled-mythos",
+            "azure-cli.list.disabled-mythos", "ubuntu.sources"]))
+        self.assertEqual(self._read(apt, "sources.list.d/microsoft-prod.list.disabled-mythos"), self.MS_LIST.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/azure-cli.sources.disabled-mythos"), self.AZ_SOURCES.encode())
+        self.assertEqual(self._read(apt, "sources.list.d/ubuntu.sources"), self.UB_SOURCES.encode())
+        self.assertEqual(self._read(apt, "sources.list"), self.UB_LIST.encode())
+        self.assert_public_output_exact(r, ["apt: switched off microsoft-prod.list", "apt: switched off azure-cli.sources",
+                                            "apt: switched off azure-cli.list", "apt-get update: ok (try 1)"])
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_the_runner_layout_switches_off_only_the_two_microsoft_files(self):
+        r, calls, apt = self.run_step(self._runner_files())
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
+                         ["azure-cli.sources.disabled-mythos", "microsoft-prod.list.disabled-mythos", "ubuntu.sources"])
+        self.assert_public_output_exact(r, ["apt: switched off microsoft-prod.list", "apt: switched off azure-cli.sources",
+                                            "apt-get update: ok (try 1)"])
+
+    def test_other_files_are_never_touched_whatever_they_contain_or_are_named(self):
+        # a Microsoft line under another name, lookalike names, backups and unrelated files all stay as they are
+        files = {
+            "sources.list.d/vendor-ms.list": self.MS_LIST,
+            "sources.list.d/microsoft-prod.list.bak": self.MS_LIST,
+            "sources.list.d/microsoft-prod.sources": self.AZ_SOURCES,
+            "sources.list.d/Microsoft-prod.list": self.MS_LIST,
+            "sources.list.d/azure-cli.sources.disabled-mythos": "OLD\n",
+            "sources.list.d/ubuntu.sources": self.UB_SOURCES,
+            "sources.list": self.UB_LIST + self.MS_LIST,
+        }
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
+                         sorted(k.split("/", 1)[1] for k in files if k.startswith("sources.list.d/")))
+        for k, v in files.items():
+            self.assertEqual(self._read(apt, k), v.encode(), k)
+        self.assertEqual(self._mv_calls(), [])
+        self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+
+    def test_sources_list_is_never_edited(self):
+        line = self.UB_LIST + self.MS_LIST
+        r, calls, apt = self.run_step({"sources.list": line, "sources.list.d/microsoft-prod.list": self.MS_LIST})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self._read(apt, "sources.list"), line.encode())
+        self.assertFalse(any(a[:1] == ["sed"] for a in self.sudo_argv), self.sudo_argv)
+
+    def test_a_symlinked_known_file_is_left_alone(self):
+        outside_dir = tempfile.mkdtemp(prefix="apt-outside-")
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        outside = os.path.join(outside_dir, "target")
+        with open(outside, "w") as f:
+            f.write(self.MS_LIST)
+        for name in self.KNOWN:
+            with self.subTest(name=name):
+                r, calls, apt = self.run_step({}, extra_symlinks=[("sources.list.d/" + name, outside)])
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertTrue(os.path.islink(os.path.join(apt, "sources.list.d", name)))
+                self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))), [name])
+                with open(outside) as f:
+                    self.assertEqual(f.read(), self.MS_LIST)
+                self.assertEqual(self._mv_calls(), [])
+                self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+
+    def test_a_directory_or_fifo_with_a_known_name_is_never_moved(self):
+        r, calls, apt = self.run_step({}, dirs=["sources.list.d/microsoft-prod.list"],
+                                      fifos=["sources.list.d/azure-cli.sources"])
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.fifo_reads, [])
+        self.assertTrue(os.path.isdir(os.path.join(apt, "sources.list.d/microsoft-prod.list")))
+        self.assertTrue(stat.S_ISFIFO(os.stat(os.path.join(apt, "sources.list.d/azure-cli.sources")).st_mode))
+        self.assertEqual(self._mv_calls(), [])
+        self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+
+    def test_no_microsoft_source_changes_nothing(self):
+        r, calls, apt = self.run_step({"sources.list.d/ubuntu.sources": self.UB_SOURCES, "sources.list": self.UB_LIST})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(apt, "sources.list.d")), ["ubuntu.sources"])
+        self.assertNotIn("switched off", r.stdout)
+        self.assertEqual(calls, ["apt-get update -q"])
+
+    def test_a_failed_mv_prints_no_success_message_and_does_not_stop_the_next_file(self):
+        r, calls, apt = self.run_step(self._runner_files(), fail_mv_once=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
+                         ["azure-cli.sources.disabled-mythos", "microsoft-prod.list", "ubuntu.sources"])
+        self.assert_public_output_exact(r, ["apt: switched off azure-cli.sources", "apt-get update: ok (try 1)"])
+
+    def test_every_mv_failing_prints_no_success_message_and_the_step_goes_on(self):
+        r, calls, apt = self.run_step(self._runner_files(), fail_mv=True)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(sorted(os.listdir(os.path.join(apt, "sources.list.d"))),
+                         ["azure-cli.sources", "microsoft-prod.list", "ubuntu.sources"])
+        self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+
+    def _retry_row(self, apt_fail_times, update_lines, trace):
+        r, calls, apt = self.run_step(self._runner_files(), apt_fail_times=apt_fail_times)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assert_public_output_exact(r, ["apt: switched off microsoft-prod.list",
+                                            "apt: switched off azure-cli.sources"] + update_lines)
+        for mark in (apt, self.lanes_root, "ubuntu.sources", "/"):
+            self.assertNotIn(mark, r.stdout + r.stderr, (mark, r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(self.lanes_root, "lanes-log")), [])
+        self.assertEqual(calls, trace)
+
+    def test_failed_updates_print_exact_lines_and_no_paths(self):
+        self._retry_row(99, ["apt-get update: failed (try 1)", "apt-get update: failed (try 2)",
+                             "apt-get update: failed (try 3)"],
+                        ["apt-get update -q", "sleep 10", "apt-get update -q", "sleep 20", "apt-get update -q"])
+
+    def test_recovered_update_prints_exact_lines_and_no_paths(self):
+        self._retry_row(1, ["apt-get update: failed (try 1)", "apt-get update: ok (try 2)"],
+                        ["apt-get update -q", "sleep 10", "apt-get update -q"])
+
+    def test_failing_mv_output_on_both_streams_is_hidden(self):
+        for kw in ({"real_tool_errors": True}, {"noisy_both": True}):
+            for lanes_log in ("dir", "unset"):
+                with self.subTest(kw=kw, lanes_log=lanes_log):
+                    r, calls, apt = self.run_step(self._runner_files(), lanes_log=lanes_log, **kw)
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assert_public_output_exact(r, ["apt-get update: ok (try 1)"])
+                    for mark in ("SENTINEL", "Permission denied", "cannot move", apt, "microsoft-prod"):
+                        self.assertNotIn(mark, r.stdout + r.stderr, mark)
+
+    def test_source_file_contents_never_reach_the_public_log(self):
+        files = self._runner_files()
+        files["sources.list.d/microsoft-prod.list"] = "# SRC-LINE-SENTINEL\n" + self.MS_LIST
+        r, calls, apt = self.run_step(files)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("SRC-LINE-SENTINEL", r.stdout + r.stderr)
+        self.assertNotIn("packages.microsoft.com", r.stdout + r.stderr)
+
+    def test_mv_and_update_run_under_sudo_with_exact_arguments(self):
+        r, calls, apt = self.run_step(self._runner_files())
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(self._mv_calls(), [
+            ["mv", os.path.join(d, "microsoft-prod.list"), os.path.join(d, "microsoft-prod.list.disabled-mythos")],
+            ["mv", os.path.join(d, "azure-cli.sources"), os.path.join(d, "azure-cli.sources.disabled-mythos")]],
+            self.sudo_argv)
+        self.assertIn(["apt-get", "update", "-q"], self.sudo_argv)
+        self.assertEqual(len(self.sudo_argv), 3, self.sudo_argv)
+
+    def test_a_recreated_source_never_overwrites_an_existing_backup(self):
+        r, calls, apt = self.run_step({
+            "sources.list.d/microsoft-prod.list.disabled-mythos": "OLD-BACKUP\n",
+            "sources.list.d/microsoft-prod.list": self.MS_LIST,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["microsoft-prod.list.disabled-mythos", "microsoft-prod.list.disabled-mythos.1"])
+        self.assertEqual(self._read(apt, "sources.list.d/microsoft-prod.list.disabled-mythos"), b"OLD-BACKUP\n")
+        self.assertEqual(self._read(apt, "sources.list.d/microsoft-prod.list.disabled-mythos.1"), self.MS_LIST.encode())
+        self.assertEqual(self._mv_calls(), [["mv", os.path.join(d, "microsoft-prod.list"),
+                                             os.path.join(d, "microsoft-prod.list.disabled-mythos.1")]])
+
+    def test_a_recreated_source_skips_every_taken_backup_name(self):
+        r, calls, apt = self.run_step({
+            "sources.list.d/azure-cli.sources.disabled-mythos": "OLD0\n",
+            "sources.list.d/azure-cli.sources.disabled-mythos.1": "OLD1\n",
+            "sources.list.d/azure-cli.sources.disabled-mythos.2": "OLD2\n",
+            "sources.list.d/azure-cli.sources": self.AZ_SOURCES,
+        })
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertEqual(sorted(os.listdir(d)), ["azure-cli.sources.disabled-mythos", "azure-cli.sources.disabled-mythos.1",
+                                                 "azure-cli.sources.disabled-mythos.2", "azure-cli.sources.disabled-mythos.3"])
+        for i, old in enumerate(("OLD0\n", "OLD1\n", "OLD2\n")):
+            rel = "sources.list.d/azure-cli.sources.disabled-mythos" + ("" if i == 0 else ".%d" % i)
+            self.assertEqual(self._read(apt, rel), old.encode(), rel)
+        self.assertEqual(self._mv_calls(), [["mv", os.path.join(d, "azure-cli.sources"),
+                                             os.path.join(d, "azure-cli.sources.disabled-mythos.3")]])
+
+    def test_a_dangling_symlink_backup_name_is_never_replaced(self):
+        r, calls, apt = self.run_step({"sources.list.d/microsoft-prod.list": self.MS_LIST}, extra_symlinks=[
+            ("sources.list.d/microsoft-prod.list.disabled-mythos", "/nonexistent/apt-dangling-target")])
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        d = os.path.join(apt, "sources.list.d")
+        self.assertTrue(os.path.islink(os.path.join(d, "microsoft-prod.list.disabled-mythos")))
+        self.assertEqual(self._read(apt, "sources.list.d/microsoft-prod.list.disabled-mythos.1"), self.MS_LIST.encode())
 
 if __name__ == "__main__":
     unittest.main()
