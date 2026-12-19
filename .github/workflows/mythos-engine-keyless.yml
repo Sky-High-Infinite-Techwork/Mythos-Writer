@@ -94,14 +94,27 @@ jobs:
         run: |
           set -euo pipefail
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline). The
+          # pairs are this function's own arguments, exported in a subshell that first unexports everything it inherited,
+          # so a token reaches CMD through its environment only; names bash cannot hold are dropped by name (env -u).
+          xclean() (
+            for x in $(compgen -e); do export -n "${x?}" || exit 1; done
+            for x in $(compgen -A function); do export -fn "${x?}" || exit 1; done
+            odd=()
+            while IFS= read -r -d '' x; do
+              x="${x%%=*}"; [[ "$x" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || odd+=(-u "$x")
+            done < "/proc/$BASHPID/environ" || exit 1
+            while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "${1?}" || exit 1; shift; done
+            exec /usr/bin/env "${odd[@]}" "$@"
+          )
+          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
@@ -226,14 +239,27 @@ jobs:
           fi
           export GIT_TERMINAL_PROMPT=0
           # CLEANTOOLS-BEGIN (R6, Codex Shield S2: the same text wherever git or gh gets a token). git and gh run from
-          # fixed paths in a scrubbed env (env -i: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
+          # fixed paths in a scrubbed env (xclean: no inherited PATH, GIT_*, proxy, LD_*, GH_*, XDG_* or GITHUB_ENV value),
           # system and global git config off, no lazy fetch, a fresh HOME; only the call's own one-command token passes.
           for xtool in /usr/bin/env /usr/bin/git /usr/bin/gh /usr/bin/mktemp; do
             [ -x "$xtool" ] || { echo "::error title=Clean tools::$xtool is missing; nothing ran with a token"; exit 1; }
           done
           xhome="$(/usr/bin/mktemp -d "${RUNNER_TEMP:?}/clean-home.XXXXXX")" \
             || { echo "::error title=Clean tools::cannot make a clean HOME; nothing ran with a token"; exit 1; }
-          xenv() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+          # FB-5: xclean NAME=VALUE... CMD ARGS... is env -i with no value in any process's argv (/proc/<pid>/cmdline). The
+          # pairs are this function's own arguments, exported in a subshell that first unexports everything it inherited,
+          # so a token reaches CMD through its environment only; names bash cannot hold are dropped by name (env -u).
+          xclean() (
+            for x in $(compgen -e); do export -n "${x?}" || exit 1; done
+            for x in $(compgen -A function); do export -fn "${x?}" || exit 1; done
+            odd=()
+            while IFS= read -r -d '' x; do
+              x="${x%%=*}"; [[ "$x" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || odd+=(-u "$x")
+            done < "/proc/$BASHPID/environ" || exit 1
+            while [ "$#" -gt 0 ] && [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do export "${1?}" || exit 1; shift; done
+            exec /usr/bin/env "${odd[@]}" "$@"
+          )
+          xenv() { xclean PATH=/usr/bin:/bin HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "$@"; }
           # shellcheck disable=SC2329  # a step that runs no git (or no gh) still carries the whole block
           git() { xenv ${DATA_TOKEN+"DATA_TOKEN=$DATA_TOKEN"} /usr/bin/git "$@"; }
