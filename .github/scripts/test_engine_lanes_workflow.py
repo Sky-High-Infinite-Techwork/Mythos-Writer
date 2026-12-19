@@ -5167,7 +5167,7 @@ class R7EngineChildStatic(unittest.TestCase):
                         m = re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s+((?:[A-Z_]+=\S+\s+)*)(?:timeout -s TERM -k 120 \"\$\{left\}m\" )?\"\$PY\" ", l)
                         self.assertTrue(m, (name, st.get("name"), l))
                         passed = re.findall(r"([A-Z_]+)=", m.group(1))
-                        allowed = set(held) | ({"GITHUB_REPOSITORY"} if name == "watch" else set())
+                        allowed = set(held) | ({"GITHUB_REPOSITORY", "ENGINE_SECRET_EXPIRY"} if name == "watch" else set())
                         self.assertTrue(set(passed) <= allowed and "CONTROL" not in passed, (st.get("name"), passed))
                         self.assertEqual(set(passed), allowed, (st.get("name"), passed, held))
                         want_args = " ".join(f'{k}="${{{k}:-}}"' for k in passed)
@@ -6375,7 +6375,11 @@ class BuildWatchRound2Tests(FailClosedFixture):
                             f.write("tok\n")
                 ge = os.path.join(home, "github-env")
                 open(ge, "w").close()
-                r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else ""})
+                cid = "0:0"
+                if kind == "file":
+                    stt = os.stat(os.path.join(cfg, "lanes-cred.abc123"))
+                    cid = "%d:%d" % (stt.st_dev, stt.st_ino)
+                r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else "", "CRED_ID": cid})
                 if kind == "symlink-cfg":
                     self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
                     self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
@@ -6475,6 +6479,19 @@ class BuildWatchRound3Tests(FailClosedFixture):
         r, ran = self.watch(rc="3")
         self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
         self.assertNotEqual(ran, "true")
+
+    def test_watch_child_sees_the_secret_expiry_setting(self):
+        # ENGINE_SECRET_EXPIRY (repo variable MYTHOS_SECRET_EXPIRY) is set on the watch step; the xpy call hands it on
+        log = self.argv_log + '.xenv'
+        self.script('engine_watch.py', "import json, os, sys\nwith open(%r, 'a') as f:\n"
+                    "    f.write(json.dumps({k: os.environ.get(k) for k in ('ENGINE_SECRET_EXPIRY',)}) + '\\n')\n"
+                    'sys.exit(0)\n' % log)
+        dates = '{"MYTHOS_WRITE_TOKEN": "2027-01-31"}'
+        r = self.run_named('watch', 'Watch (rows', {'ENGINE_WATCH_TOKEN': 'wt-token', 'CONTROL': 'ctl-token',
+                                                    'LANES_LOG': self.box.log, 'ENGINE_SECRET_EXPIRY': dates})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = [json.loads(l) for l in open(log).read().splitlines()]
+        self.assertEqual([x['ENGINE_SECRET_EXPIRY'] for x in rows], [dates])
 
     def test_watch_child_sees_state_seeded_and_the_kept_settings(self):
         log = self.argv_log + ".wenv"
@@ -6579,11 +6596,14 @@ class BuildWatchRound3Tests(FailClosedFixture):
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(self.box.outputs().get("created"), "true")
 
-    def rmcred(self, home, created):
+    def rmcred(self, home, created, cred_id=None):
         st = step(LANES_DOC, "build", "Remove the write credential")
         ge = os.path.join(home, "github-env")
         open(ge, "w").close()
-        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created})
+        if cred_id is None:  # the identity the Write credential step recorded, from the directory as it is now
+            ds = [d for d in cred_dirs(home) if os.path.isdir(d) and not os.path.islink(d)]
+            cred_id = "%d:%d" % (os.stat(ds[0]).st_dev, os.stat(ds[0]).st_ino) if ds else "0:0"
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id})
         return r, open(ge).read()
 
     def test_cleanup_removes_only_a_credential_this_job_created_and_turns_the_file_token_off(self):
@@ -6950,6 +6970,39 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
         self.assertFalse(os.path.lexists(moved), "the renamed copy stayed")
 
+    def test_cleanup_removes_the_credential_directory_renamed_out_of_its_name(self):
+        # the whole credential directory renamed to a name outside lanes-cred.*, inside the config dir and elsewhere
+        # under HOME: cleanup finds it by the identity the Write credential step recorded and removes it
+        st = step(LANES_DOC, 'build', 'Write credential')
+        for where in ('cfg', 'home'):
+            with self.subTest(renamed_to=where):
+                h = tempfile.mkdtemp(prefix='cred-dirswap-')
+                self.addCleanup(shutil.rmtree, h, True)
+                open(self.box.out, 'w').close()
+                r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                out = self.box.outputs()
+                self.assertEqual(out.get('created'), 'true')
+                d = os.path.dirname(cred_file(h))
+                moved = os.path.join(os.path.join(h, '.config', 'mythos-bot') if where == 'cfg' else h, 'moved-dir')
+                os.rename(d, moved)
+                r2, ge = self.rmcred(h, 'true', out.get('cred_id'))
+                self.assertEqual(r2.returncode, 0, (where, r2.stdout, r2.stderr))
+                self.assertFalse(os.path.lexists(moved), (where, 'the renamed credential directory stayed'))
+                self.assertIn('NOGROK_BOT_CONFIG=\n', ge)
+
+    def test_cleanup_without_the_credential_identity_still_removes_by_name_and_ends_red(self):
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-noid-')
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        r2, _ = self.rmcred(h, 'true', '')
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn('identity is missing', r2.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
     def test_a_partial_write_is_owned_and_cleaned_up(self):
         # a 20-byte file-size limit: the shell records created=true first, so the token write stops after 20 bytes
         st = step(LANES_DOC, "build", "Write credential")
@@ -7062,7 +7115,8 @@ class BuildWatchRound5Tests(FailClosedFixture):
                 os.makedirs(d, mode=0o700)
                 with open(os.path.join(d, "write.token"), "w") as f:
                     f.write("tok\n")
-                env = {"HOME": h, "CREATED": "true"}
+                stt = os.stat(d)
+                env = {"HOME": h, "CREATED": "true", "CRED_ID": "%d:%d" % (stt.st_dev, stt.st_ino)}
                 if label == "GITHUB_ENV is a dir":
                     env["GITHUB_ENV"] = h
                 elif label == "GITHUB_ENV in a missing dir":
@@ -7087,7 +7141,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.addCleanup(shutil.rmtree, h, True)
         r, ge = self.rmcred(h, "")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertEqual(ge, "NOGROK_ENABLE_FILE_TOKEN=\nNOGROK_ENABLE_FILE_TOKEN=\n")
+        self.assertEqual(ge, "NOGROK_ENABLE_FILE_TOKEN=\nNOGROK_BOT_CONFIG=\nNOGROK_ENABLE_FILE_TOKEN=\n")
 
     # ---- FB-5 / Critic S3
     def spied(self, fn):
@@ -7236,6 +7290,21 @@ class Round5XcleanTests(Sandboxed):
         self.assertIn("REFUSED", r.stdout, (r.stdout, r.stderr))
 
 
+    def test_xclean_fails_closed_when_an_enumeration_fails(self):
+        # compgen failing (exit 2) must stop the call, not leave inherited variables exported
+        for bad in ("-e", "-Afunction"):
+            with self.subTest(enumeration=bad):
+                script = CLEAN_BLOCK + f'compgen() {{ [ "$*" = "{bad}" ] && return 2; builtin compgen "$@"; }}\n' \
+                    + "xclean A=1 /usr/bin/true && echo RAN || echo REFUSED\n"
+                path = self.write(script)
+                mk = os.path.join(self.box.root, "mk3")
+                os.makedirs(mk, exist_ok=True)
+                r = subprocess.run(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", f"RUNNER_TEMP={mk}", "bash", "--noprofile",
+                                    "--norc", path], capture_output=True, text=True, timeout=60)
+                self.assertIn("REFUSED", r.stdout, (bad, r.stdout, r.stderr))
+                self.assertEqual([n for n in os.listdir(mk) if n.startswith("xclean-list.")], [], bad)  # list file removed
+
+
 class Round5ArgvEveryCleanToolsCopy(R6CleanTools):
     """FB-5 over every CLEANTOOLS copy the R6 fixture runs (persist for all six producers incl. the new build and watch
     Persist steps, every private log, admit, keyless, the XPY host steps): with sentinel tokens, no process argv ever
@@ -7344,11 +7413,16 @@ class Round5EngineWorkerIsolation(unittest.TestCase):
             os.makedirs(d)
         cfg = os.path.join(home, ".config", "mythos-bot")
         os.makedirs(cfg, mode=0o700)
-        tok = os.path.join(cfg, "write.token")
+        # the production layout: the token is in this run's lanes-cred.* directory, which gh_auth reads through
+        # NOGROK_BOT_CONFIG
+        cred = os.path.join(cfg, "lanes-cred.r5iso")
+        os.makedirs(cred, mode=0o700)
+        tok = os.path.join(cred, "write.token")
         with open(tok, "w") as f:
             f.write("SENTINEL-R5-WRITE-TOKEN\n")
         os.chmod(tok, 0o600)
-        env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": tmpd, "LANG": "C.UTF-8"}
+        env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": tmpd, "LANG": "C.UTF-8", "NOGROK_BOT_CONFIG": cred,
+                       "NOGROK_ENABLE_FILE_TOKEN": "1"}
         probe = f'cat "{tok}" 2>&1; echo "CONTROL-RAN"'
         plain = subprocess.run(["/bin/bash", "-c", probe], capture_output=True, text=True, env=env, timeout=60)
         self.assertIn("SENTINEL-R5-WRITE-TOKEN", plain.stdout)  # control: the same read works outside the sandbox

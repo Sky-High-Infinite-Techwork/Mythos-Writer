@@ -105,8 +105,22 @@ jobs:
           # pairs are this function's own arguments, exported in a subshell that first unexports everything it inherited,
           # so a token reaches CMD through its environment only; names bash cannot hold are dropped by name (env -u).
           xclean() (
-            for x in $(compgen -e); do export -n "${x?}" || exit 1; done
-            for x in $(compgen -A function); do export -fn "${x?}" || exit 1; done
+            # each enumeration is written to a private file and its own exit status checked (1 = no names), so a failed
+            # enumeration stops the call instead of leaving inherited names exported
+            xl="${RUNNER_TEMP:?}/xclean-list.$BASHPID.$RANDOM$RANDOM"  # made by a shell redirection; holds names only
+            ( set -o noclobber; : > "$xl" ) || exit 1
+            for xa in -e -Afunction; do
+              xrc=0; compgen $xa > "$xl" || xrc=$?
+              [ "$xrc" -le 1 ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
+              # a failed write leaves the list empty or cut short: with names (status 0) the file cannot be empty
+              if [ "$xrc" -eq 0 ] && [ ! -s "$xl" ]; then /usr/bin/rm -f -- "$xl"; exit 1; fi
+              xbad=""
+              while IFS= read -r x; do
+                if [ "$xa" = -e ]; then export -n "${x?}" || xbad=1; else export -fn "${x?}" || xbad=1; fi
+              done < "$xl" || xbad=1
+              [ -z "$xbad" ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
+            done
+            /usr/bin/rm -f -- "$xl" || exit 1
             odd=()
             while IFS= read -r -d '' x; do
               x="${x%%=*}"; [[ "$x" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || odd+=(-u "$x")
@@ -250,8 +264,22 @@ jobs:
           # pairs are this function's own arguments, exported in a subshell that first unexports everything it inherited,
           # so a token reaches CMD through its environment only; names bash cannot hold are dropped by name (env -u).
           xclean() (
-            for x in $(compgen -e); do export -n "${x?}" || exit 1; done
-            for x in $(compgen -A function); do export -fn "${x?}" || exit 1; done
+            # each enumeration is written to a private file and its own exit status checked (1 = no names), so a failed
+            # enumeration stops the call instead of leaving inherited names exported
+            xl="${RUNNER_TEMP:?}/xclean-list.$BASHPID.$RANDOM$RANDOM"  # made by a shell redirection; holds names only
+            ( set -o noclobber; : > "$xl" ) || exit 1
+            for xa in -e -Afunction; do
+              xrc=0; compgen $xa > "$xl" || xrc=$?
+              [ "$xrc" -le 1 ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
+              # a failed write leaves the list empty or cut short: with names (status 0) the file cannot be empty
+              if [ "$xrc" -eq 0 ] && [ ! -s "$xl" ]; then /usr/bin/rm -f -- "$xl"; exit 1; fi
+              xbad=""
+              while IFS= read -r x; do
+                if [ "$xa" = -e ]; then export -n "${x?}" || xbad=1; else export -fn "${x?}" || xbad=1; fi
+              done < "$xl" || xbad=1
+              [ -z "$xbad" ] || { /usr/bin/rm -f -- "$xl"; exit 1; }
+            done
+            /usr/bin/rm -f -- "$xl" || exit 1
             odd=()
             while IFS= read -r -d '' x; do
               x="${x%%=*}"; [[ "$x" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || odd+=(-u "$x")
