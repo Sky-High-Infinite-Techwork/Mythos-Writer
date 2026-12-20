@@ -1,0 +1,114 @@
+name: Section soft checks
+
+# Soft, fast checks for part PRs whose base is a section/** branch (Skyy, Dec 19, 2026, 6:13 PM MT).
+# Part PRs merge into their section branch on these checks only. The full CI (ci.yml) and the
+# tip-bound mythos/final-gate run on the one PR from the section branch into main.
+# Steps are copied from ci.yml (setup, lint, typecheck) and its diff-guard job.
+# The job name "section-soft" is the check the section/** ruleset requires.
+
+on:
+  pull_request:
+    branches: ['section/**']
+
+concurrency:
+  group: section-soft-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  section-soft:
+    name: section-soft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      BASE_REF: ${{ github.base_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard, the base is a section branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE_REF" =~ ^section/[A-Za-z0-9._/-]+$ ]] || [[ "$BASE_REF" == *..* ]]; then
+            echo "::error::base '$BASE_REF' is not a section/** branch"
+            exit 1
+          fi
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+
+      - name: Scan the diff for committed secrets
+        run: node .github/scripts/diff-guard.js
+
+      - name: Guard, no Windows-illegal filenames in repo
+        run: |
+          if git ls-files | grep -Pq '[\\<>:"|?*]'; then
+            echo 'ERROR: tracked filenames contain Windows-illegal characters (one of: \ < > : " | ? *):'
+            git ls-files | grep -P '[\\<>:"|?*]'
+            exit 1
+          fi
+          echo "Guard passed: no Windows-illegal filenames tracked."
+
+      - name: Guard, all .github/workflows/*.yml files must parse as valid YAML
+        run: python3 .github/scripts/check-workflow-yaml.py
+
+      - name: Deinit stale git submodule registrations
+        run: git submodule deinit --all -f 2>/dev/null || true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            frontend/node_modules
+            electron-main/node_modules
+            shared/node_modules
+            ~/.cache/electron
+          key: nm-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: source scripts/ci-retry.sh && retry npm ci
+
+      - name: Lint (frontend)
+        run: npm run lint -w frontend
+
+      - name: Type-check (frontend)
+        run: npm run typecheck -w frontend
+
+      - name: Type-check (electron-main)
+        run: npm run typecheck -w electron-main
+
+      # Quick tests: only the test files vitest sees as affected by the changes since the
+      # merge-base with the section branch. The full unit suites run in ci.yml on the section-to-main PR.
+      - name: Quick tests (electron-main, changed only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mb=$(git merge-base "origin/${BASE_REF}" HEAD)
+          npm run test -w electron-main -- --changed "$mb" --passWithNoTests \
+            --exclude src/uninstallVaultsNsh.oracleClassSweep.*.test.ts \
+            --exclude src/uninstallVaultsNsh.guardRegionSweep.equiv*.test.ts \
+            --exclude src/uninstallVaultsNsh.hardAC.nestedDownloads.test.ts
+
+      - name: Quick tests (frontend, changed only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mb=$(git merge-base "origin/${BASE_REF}" HEAD)
+          npm run test -w frontend -- --changed "$mb" --passWithNoTests
