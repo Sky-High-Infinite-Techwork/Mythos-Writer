@@ -8292,5 +8292,42 @@ class BuildWatchFix9Tests(FailClosedFixture):
         self.screen_case("embedded", "state")
 
 
+class BuildWatchFix10Tests(unittest.TestCase):
+    """#1969 fix round 10 (Shield HIGH, fix9 gate): Write credential no longer puts $RUNNER_TEMP/cli/bin on PATH through
+    GITHUB_PATH, so no later step (cleanup, persist, private log) can run a planted tool or interpreter from it. Only
+    Selftest and Build add cli/bin to their own PATH, after /usr/bin:/bin as before."""
+
+    CLI = 'export PATH="$PATH:${RUNNER_TEMP:?}/cli/bin"'
+
+    def code_lines(self, run):
+        return [l.strip() for l in logical_lines(run) if l.strip() and not l.strip().startswith("#")]
+
+    def test_no_build_or_watch_step_writes_github_path(self):
+        for job in ("build", "watch"):
+            for st in LANES_DOC["jobs"][job]["steps"]:
+                run = "\n".join(self.code_lines(str(st.get("run") or "")))  # comments may name GITHUB_PATH
+                with self.subTest(job=job, step=st.get("name")):
+                    self.assertNotIn("GITHUB_PATH", run)
+                    self.assertNotIn("GITHUB_PATH", str(st.get("env") or ""))
+
+    def test_cli_bin_is_added_only_inside_selftest_and_build(self):
+        want = {("build", "Selftest"), ("build", "Build")}
+        got = set()
+        for job in ("build", "watch"):
+            for st in LANES_DOC["jobs"][job]["steps"]:
+                lines = self.code_lines(str(st.get("run") or ""))
+                hits = [l for l in lines if "cli/bin" in l]
+                if not hits:
+                    continue
+                name = str(st.get("name") or "")
+                key = "Selftest" if name.startswith("Selftest") else "Build" if name.startswith("Build (") else name
+                got.add((job, key))
+                self.assertEqual(hits, [self.CLI], (job, name))
+                # after PATHPIN, so cli/bin stays behind /usr/bin:/bin, as when GITHUB_PATH had put it on PATH
+                run = st["run"]
+                self.assertLess(run.index("# PATHPIN-END"), run.index(self.CLI), (job, name))
+        self.assertEqual(got, want)
+
+
 if __name__ == "__main__":
     unittest.main()

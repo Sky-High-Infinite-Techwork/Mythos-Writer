@@ -5510,7 +5510,8 @@ jobs:
             echo "NOGROK_BOT_CONFIG=$cred_dir"
             echo "NOGROK_WT_ROOT=$wt_root"
           } >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/cli/bin" >> "$GITHUB_PATH"
+          # fix10 (Shield HIGH): cli/bin is not added to GITHUB_PATH, so no later step (cleanup, persist, private log)
+          # gets it on PATH or runs a planted interpreter from it; Selftest and Build add it to their own PATH only.
 
       - name: Selftest (sandbox, write credential; no claim, nothing written)
         if: needs.build-scan.outputs.mode == 'selftest'
@@ -5539,6 +5540,8 @@ jobs:
           fi
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
+          # fix10: the cached CLI dir (claude, node), after /usr/bin:/bin as when GITHUB_PATH put it on PATH; this step only
+          export PATH="$PATH:${RUNNER_TEMP:?}/cli/bin"
           (
           set -euo pipefail
           install -d -m 0700 "$MYTHOS_DATA_ROOT"
@@ -5582,6 +5585,8 @@ jobs:
           fi
           export PATH="$xpin:/usr/bin:/bin:$PATH"
           # PATHPIN-END
+          # fix10: the cached CLI dir (claude, node), after /usr/bin:/bin as when GITHUB_PATH put it on PATH; this step only
+          export PATH="$PATH:${RUNNER_TEMP:?}/cli/bin"
           # The state base is read on its own line and checked (never inside echo, where a failed rev-parse is masked).
           if ! base="$(git -C state rev-parse --verify -q HEAD 2>/dev/null)" || [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error title=State base::cannot read the engine-state base commit; nothing ran, packed or pushed"
