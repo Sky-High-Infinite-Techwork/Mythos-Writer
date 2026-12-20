@@ -6411,7 +6411,10 @@ class BuildWatchRound2Tests(FailClosedFixture):
                     if kind == "file":
                         os.makedirs(os.path.join(cfg, "lanes-cred.abc123"), mode=0o700)
                         with open(os.path.join(cfg, "lanes-cred.abc123", "write.token"), "w") as f:
-                            f.write("tok\n")
+                            f.write("fixture-credential\n")
+                        with open(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), "w") as f:  # fix9: the screen file Write credential leaves
+                            f.write("fixture-credential")
+                        os.chmod(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), 0o600)
                 ge = os.path.join(home, "github-env")
                 open(ge, "w").close()
                 cid = "0:0"
@@ -6419,7 +6422,7 @@ class BuildWatchRound2Tests(FailClosedFixture):
                     stt = os.stat(os.path.join(cfg, "lanes-cred.abc123", "write.token"))  # fix3: the token file's identity
                     cid = "%d:%d" % (stt.st_dev, stt.st_ino)
                 r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else "", "CRED_ID": cid, "CRED_NAME": "lanes-cred.abc123",
-                                   "CRED_SUM": "4 75c76cabaf6d2660fc8ca59c054baba2b7884b02eac4d687ef2a6d855ea67146"})  # fix7: length and sha256 of the fixture
+                                   "CRED_SUM": "19 a005bf5a614f1f028f1f2189f5fccf87febbd4296f92a004dd9a34f6fd15dcfa"})  # fix7: length and sha256 of the fixture  # fix9: fixture value not a substring of sample files
                 if kind == "symlink-cfg":
                     self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
                     self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
@@ -6657,11 +6660,14 @@ class BuildWatchRound3Tests(FailClosedFixture):
         d = os.path.join(cfg, "lanes-cred.abc123")
         os.makedirs(d, mode=0o700)
         with open(os.path.join(d, "write.token"), "w") as f:
-            f.write("tok\n")
+            f.write("fixture-credential\n")
         with open(os.path.join(d, "renamed-copy"), "w") as f:  # a copy renamed inside the directory
-            f.write("tok\n")
+            f.write("fixture-credential\n")
+        with open(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), "w") as f:  # fix9: the screen file Write credential leaves
+            f.write("fixture-credential")
+        os.chmod(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), 0o600)
         stt = os.stat(os.path.join(d, "write.token"))
-        open(self.box.out, "w").write("cred_sum=4 75c76cabaf6d2660fc8ca59c054baba2b7884b02eac4d687ef2a6d855ea67146\n")  # fix7: fixture length and sha256
+        open(self.box.out, "w").write("cred_sum=19 a005bf5a614f1f028f1f2189f5fccf87febbd4296f92a004dd9a34f6fd15dcfa\n")  # fix7: fixture length and sha256  # fix9: fixture value not a substring of sample files
         r, ge = self.rmcred(h, "true", "%d:%d" % (stt.st_dev, stt.st_ino), "lanes-cred.abc123")
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(cred_dirs(h), [])
@@ -8154,6 +8160,136 @@ class BuildWatchFix8Tests(FailClosedFixture):
         self.assertTrue(os.path.exists(moved))
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
         self.assertIn("still present", r.stdout)
+
+
+class BuildWatchFix9Tests(FailClosedFixture):
+    """#1969 fix round 9 (final gate b07ce3dc, Codex Critic/Shield): credential cleanup re-checks every candidate right
+    before removal (regular file, same dev:inode, credential content), fails closed when a written credential's removal
+    is not verified, and screens the outgoing logs and state for the credential value (raw or newline-trimmed) before
+    any upload. Each row goes red when its fix is reverted."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+
+    def reuse_inode(self, path, ino, data):
+        """Create files at and beside path until one gets inode ino (freed by the unlinked credential)."""
+        for k in range(4000):
+            p = path if k == 0 else "%s.%d" % (path, k)
+            with open(p, "wb") as f:
+                f.write(data)
+            if os.stat(p).st_ino == ino:
+                if p != path:
+                    os.rename(p, path)
+                return True
+        return False
+
+    def test_an_unrelated_file_that_reused_the_inode_before_the_search_survives(self):
+        h, out = self.written_cred("cred-reuse9-")
+        src = cred_file(h)
+        dev, ino = (int(x) for x in out["cred_id"].split(":"))
+        os.unlink(src)
+        other = os.path.join(h, "notes.txt")
+        data = b"keep me, unrelated\n"
+        if not self.reuse_inode(other, ino, data):
+            self.skipTest("could not reuse the inode on this filesystem")
+        self.assertEqual(os.stat(other).st_ino, ino)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertTrue(os.path.exists(other), "an unrelated file that reused the inode was deleted")
+        self.assertEqual(open(other, "rb").read(), data)
+        # nothing of the credential was verified removed, so cleanup fails closed
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("the credential removal is not verified", r.stdout)
+
+    def test_a_path_replaced_after_it_was_listed_is_not_removed(self):
+        # the credential is moved out; a find stand-in lists the moved copy and, once every inode search has run (the
+        # listing is done), swaps an unrelated file in at that path before the removal loop
+        h, out = self.written_cred("cred-repl9-")
+        moved = os.path.join(h, "moved-token")
+        os.rename(cred_file(h), moved)
+        log = os.path.join(self.box.root, "find-calls9")
+        open(log, "w").close()
+        stub = os.path.join(self.box.root, "stub-find9")
+        with open(stub, "w") as f:
+            f.write("\n".join([
+                "#!/bin/bash",
+                'ino=""; prev=""; for a in "$@"; do [ "$prev" = -inum ] && ino="$a"; prev="$a"; done',
+                'if [ "$ino" = "' + out["cred_id"].split(":")[1] + '" ]; then',
+                '  echo call >> "' + log + '"',
+                '  if [ "$(wc -l < "' + log + '")" -ge 6 ] && [ -e "' + moved + '" ]; then',
+                '    /usr/bin/find "$@"; rc=$?',
+                '    rm -f "' + moved + '"; printf "replacement, unrelated\\n" > "' + moved + '"; exit $rc',
+                '  fi',
+                'fi',
+                'exec /usr/bin/find "$@"', ""]))
+        os.chmod(stub, 0o755)
+        self.box.sys_map["/usr/bin/find"] = stub
+        try:
+            r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map["/usr/bin/find"]
+        self.assertTrue(os.path.exists(moved), "a path replaced after listing was removed")
+        self.assertEqual(open(moved).read(), "replacement, unrelated\n")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_a_moved_original_changed_after_the_move_with_a_copy_left_turns_cleanup_red(self):
+        # self-review: the original is moved (same inode) and changed, and a byte copy is left; the copy is verified
+        # and removed, and the changed original still holds the value, so cleanup must end red
+        h, out = self.written_cred("cred-chg9-")
+        src = cred_file(h)
+        copy = os.path.join(h, "copy-token")
+        shutil.copy2(src, copy)
+        moved = os.path.join(h, "moved-token")
+        os.rename(src, moved)
+        with open(moved, "a") as f:
+            f.write("appended\n")
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertFalse(os.path.exists(copy), (r.stdout, r.stderr))
+        self.assertTrue(os.path.exists(moved))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_a_missing_original_with_no_matches_turns_cleanup_red(self):
+        h, out = self.written_cred("cred-gone9-")
+        os.unlink(cred_file(h))  # moved out of every search root, or lost: nothing to find, nothing verified
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("the credential removal is not verified", r.stdout)
+
+    def screen_case(self, how, where="log"):
+        h, out = self.written_cred("cred-emb9-")
+        if where == "log":
+            base = self.box.log
+        else:
+            base = os.path.join(self.box.root, "state", "logs")
+        os.makedirs(base, exist_ok=True)
+        leak = os.path.join(base, "leak-%s-%s.log" % (how, where))
+        if how == "embedded":
+            data = ("start\nGH_TOKEN=%s\nend\n" % self.GOOD).encode()
+        elif how == "binary":  # embedded in a log grep would call binary (NUL and invalid UTF-8 bytes)
+            data = b"start\x00\xff GH_TOKEN=" + self.GOOD.encode() + b"\nend\n"
+        else:
+            data = self.GOOD.encode()  # copied without its trailing newline
+        with open(leak, "wb") as f:
+            f.write(data)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+        self.assertIn("the credential value is in outgoing logs or state", r.stdout)
+        self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.box.tmp, "lanes-cred-screen." + out["cred_name"])),
+                         "the screen file is left behind")
+
+    def test_a_credential_embedded_in_a_larger_log_turns_cleanup_red(self):
+        self.screen_case("embedded")
+
+    def test_a_credential_copied_without_its_trailing_newline_turns_cleanup_red(self):
+        self.screen_case("trimmed")
+
+    def test_a_credential_embedded_in_a_log_grep_sees_as_binary_turns_cleanup_red(self):
+        self.screen_case("binary")
+
+    def test_a_credential_embedded_in_state_turns_cleanup_red(self):
+        self.screen_case("embedded", "state")
 
 
 if __name__ == "__main__":

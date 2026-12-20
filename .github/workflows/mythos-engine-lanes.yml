@@ -5471,6 +5471,11 @@ jobs:
           except OSError as e:
               sys.exit(f"::error title=No write token::cannot write the credential ({e.strerror}); nothing claimed")
           ' "$HOME" "${cred_dir##*/}")" || wrc=$?
+          # fix9 (Shield Codex HIGH): the value for cleanup's outgoing screen (the raw and newline-trimmed values are the
+          # same fixed string), 0600 in RUNNER_TEMP, never argv; cleanup screens with it and removes it. A failure here is
+          # left to cleanup, which ends red when the screen file is missing.
+          screen="${RUNNER_TEMP:?}/lanes-cred-screen.${cred_dir##*/}"
+          ( umask 077 && printf '%s' "$write_token" > "$screen" ) || true
           unset write_token
           # recorded even if the write failed part way, so cleanup finds the file even if it was moved or hard-linked
           # under HOME, RUNNER_TEMP, the workspace or /var/tmp, whatever its name. No identity means the file was not
@@ -5627,6 +5632,12 @@ jobs:
               # inode, so a file that later reuses that inode is never matched. The matches go to a private list; then they
               # are removed, and the check looks only at the listed paths (no new search by inode).
               cred_list=""
+              # fix9: whether the recorded credential is still at its own path (same identity) before any search
+              orig_here=0
+              if [[ "${CRED_NAME:-}" =~ ^lanes-cred\.[A-Za-z0-9]+$ ]]; then
+                rec0="$cfg/$CRED_NAME/write.token"
+                if [ -f "$rec0" ] && [ ! -L "$rec0" ] && [ "$(/usr/bin/stat -c %d:%i "$rec0" 2>/dev/null)" = "$CRED_ID" ]; then orig_here=1; fi
+              fi
               [ -z "$find_rc" ] || { cred_list="$(/usr/bin/mktemp "${RUNNER_TEMP:-/tmp}/cred-list.XXXXXX")" || cred_list=""; }
               [ -n "$cred_list" ] || bad="cannot make the credential search list"
               if [ -n "$find_rc" ] && [ -n "$cred_list" ]; then
@@ -5639,7 +5650,9 @@ jobs:
                   while IFS= read -r -d '' f; do
                     fdev="$(/usr/bin/stat -c %d "$f" 2>/dev/null)" || { bad="cannot inspect a file found by the credential search"; continue; }
                     [ "$fdev" = "${CRED_ID%%:*}" ] || continue
-                    printf '%s\0' "$f" >> "$cred_list" || bad="cannot record a file found by the credential search"
+                    # fix9: the identity seen now, re-checked right before removal
+                    fid="$(/usr/bin/stat -c %d:%i "$f" 2>/dev/null)" || { bad="cannot inspect a file found by the credential search"; continue; }
+                    printf '%s\0%s\0' "$f" "$fid" >> "$cred_list" || bad="cannot record a file found by the credential search"
                   done < <(/usr/bin/find "$base" -xdev \( -type d ! -readable ! -writable ! -uid "$(/usr/bin/id -u)" -prune \) -o \
                     \( -type f -inum "${CRED_ID##*:}" -print0 \) 2>/dev/null; echo "$?" > "$find_rc")
                   [ "$(/usr/bin/cat "$find_rc" 2>/dev/null)" = 0 ] || bad="the credential search did not complete"
@@ -5677,7 +5690,7 @@ jobs:
                       if not c: break
                       h.update(c)
                   if h.hexdigest() == want:
-                      sys.stdout.buffer.write(raw + b"\0")
+                      sys.stdout.buffer.write(raw + b"\0" + f"{st.st_dev}:{st.st_ino}".encode() + b"\0")
               except OSError:
                   bad = 1
               finally:
@@ -5691,13 +5704,120 @@ jobs:
                 else
                   [ -n "$bad" ] || bad="the credential content record is missing"
                 fi
-                while IFS= read -r -d '' f; do
-                  /usr/bin/rm -f -- "$f" || bad="cannot remove the credential file"
+                # fix9 (Critic/Shield Codex): right before each removal, the candidate must still be a regular file, still
+                # the same dev:inode as when it was listed, and still hold the credential content (same length and sha256).
+                # Otherwise it is skipped (an inode reused by an unrelated file, or a replaced path) and the step ends red.
+                verified=0
+                csum="${CRED_SUM:-}"
+                seen=""; gone=""
+                if [[ "$csum" =~ ^[0-9]+\ [0-9a-f]{64}$ ]]; then
+                while IFS= read -r -d '' f && IFS= read -r -d '' fid; do
+                  case "$seen" in *$'\n'"$f"$'\n'*) continue ;; esac  # listed by both passes: check once
+                  seen="$seen"$'\n'"$f"$'\n'
+                  # 0 = verified credential, removed; 2 = unrelated file that reused the inode (left alone);
+                  # 1 = changed, replaced or unreadable (left alone, fail closed)
+                  vrc=0
+                  CRED_SHA="${csum##* }" CRED_SIZE="${csum%% *}" CRED_REC="${CRED_ID:-}" CRED_ORIG="${orig_here:-0}" /usr/bin/python3 -I -S -c '
+          import hashlib, os, stat, sys
+          want = os.environ.pop("CRED_SHA"); size = int(os.environ.pop("CRED_SIZE"))
+          rec = os.environ.pop("CRED_REC"); orig = os.environ.pop("CRED_ORIG") == "1"
+          path, fid = sys.argv[1], sys.argv[2]
+          try:
+              lst = os.lstat(path)
+          except FileNotFoundError:
+              sys.exit(1)
+          except OSError:
+              sys.exit(1)
+          if not stat.S_ISREG(lst.st_mode) or f"{lst.st_dev}:{lst.st_ino}" != fid:
+              sys.exit(1)
+          try:
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+          except OSError:
+              sys.exit(1)
+          try:
+              st = os.fstat(fd)
+              if not stat.S_ISREG(st.st_mode) or f"{st.st_dev}:{st.st_ino}" != fid:
+                  sys.exit(1)
+              data = b""
+              while True:
+                  c = os.read(fd, 65536)
+                  if not c: break
+                  data += c
+                  if len(data) > size: break
+          except OSError:
+              sys.exit(1)
+          finally:
+              os.close(fd)
+          if len(data) == size and hashlib.sha256(data).hexdigest() == want:
+              sys.exit(0)
+          # a partly written credential keeps the recorded identity; that identity cannot have been reused while
+          # the original was still at its path when cleanup began
+          if orig and fid == rec:
+              sys.exit(0)
+          if fid == rec:
+              sys.exit(2)
+          sys.exit(1)
+          ' "$f" "$fid" || vrc=$?
+                  if [ "$vrc" -eq 2 ]; then
+                    # fix9: left alone, but if it still holds the credential value (e.g. the original moved and changed)
+                    # the step ends red; an unrelated file that reused the inode does not hold it
+                    vscreen="${RUNNER_TEMP:-}/lanes-cred-screen.${CRED_NAME:-}"
+                    vhit=0
+                    if [ -f "$vscreen" ] && [ ! -L "$vscreen" ]; then
+                      LC_ALL=C /usr/bin/grep -a -q -F -f "$vscreen" -- "$f" 2>/dev/null || vhit=$?
+                    fi
+                    if [ "$vhit" -ne 1 ]; then [ -n "$bad" ] || bad="a file with the credential's identity changed before removal"; fi
+                    continue
+                  fi
+                  if [ "$vrc" -ne 0 ]; then
+                    [ -n "$bad" ] || bad="a credential candidate changed before removal"
+                    continue
+                  fi
+                  if /usr/bin/rm -f -- "$f"; then verified=$((verified + 1)); gone="$gone"$'\n'"$f"$'\n'; else bad="cannot remove the credential file"; fi
                 done < "$cred_list"
-                while IFS= read -r -d '' f; do
-                  if [ -e "$f" ] || [ -L "$f" ]; then bad="the credential file is still present"; fi
+                fi
+                seen=""
+                while IFS= read -r -d '' f && IFS= read -r -d '' fid; do
+                  case "$seen" in *$'\n'"$f"$'\n'*) continue ;; esac
+                  seen="$seen"$'\n'"$f"$'\n'
+                  removed=""
+                  case "$gone" in *$'\n'"$f"$'\n'*) removed=1 ;; esac
+                  # still present only if the path still holds the listed identity and the credential content (or the
+                  # recorded identity of a partial write); an unrelated file that reused the inode does not count
+                  if [ -n "$removed" ] && { [ -e "$f" ] || [ -L "$f" ]; }; then [ -n "$bad" ] || bad="the credential file is still present"
+                  elif { [ -e "$f" ] || [ -L "$f" ]; } && [ "$(/usr/bin/stat -c %d:%i "$f" 2>/dev/null)" = "$fid" ]; then
+                    left=0
+                    if [[ "$csum" =~ ^[0-9]+\ [0-9a-f]{64}$ ]]; then
+                      CRED_SHA="${csum##* }" CRED_SIZE="${csum%% *}" /usr/bin/python3 -I -S -c '
+          import hashlib, os, sys
+          want = os.environ.pop("CRED_SHA"); size = int(os.environ.pop("CRED_SIZE"))
+          try:
+              fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+          except OSError:
+              sys.exit(1)
+          data = b""
+          try:
+              while True:
+                  c = os.read(fd, 65536)
+                  if not c: break
+                  data += c
+          finally:
+              os.close(fd)
+          sys.exit(0 if len(data) == size and hashlib.sha256(data).hexdigest() == want else 1)
+          ' "$f" || left=$?
+                      if [ "$left" -eq 0 ]; then [ -n "$bad" ] || bad="the credential file is still present"
+                      elif [ "${orig_here:-0}" = 1 ] && [ "$fid" = "${CRED_ID:-}" ]; then [ -n "$bad" ] || bad="the credential file is still present"; fi
+                    else
+                      [ -n "$bad" ] || bad="the credential file is still present"
+                    fi
+                  fi
                 done < "$cred_list"
               fi
+              # fix9 (Shield Codex HIGH): a credential that was written must be verified removed: found and removed by
+              # identity or content, or present at its recorded path when cleanup began and gone now. Otherwise (original
+              # missing, nothing matched) the step ends red and later uploads are skipped.
+              need_verified=1
+              [ "${orig_here:-0}" = 1 ] && need_verified=0
               # fix6 (Shield Codex HIGH): zero matches is not proof the credential is gone (it may have been moved out of
               # every search root). The path it was written to must be gone too; the directory removal below does not
               # count, because a file moved out of it would stay. Otherwise the step ends red.
@@ -5739,9 +5859,38 @@ jobs:
             if [ -e "$d" ] || [ -L "$d" ]; then left=1; fi
           done
           if [ -n "$left" ] || [ -e "$cfg/write.token" ] || [ -L "$cfg/write.token" ]; then
+            screen="${RUNNER_TEMP:-}/lanes-cred-screen.${CRED_NAME:-}"  # fix9: the screen file holds the value; never leave it
+            if [[ "${CRED_NAME:-}" =~ ^lanes-cred\.[A-Za-z0-9]+$ ]] && { [ -e "$screen" ] || [ -L "$screen" ]; }; then /usr/bin/rm -f -- "$screen"; fi
             echo "::error title=Write credential::the write credential is still present"; exit 1
           fi
           echo "NOGROK_ENABLE_FILE_TOKEN=" >> "${GITHUB_ENV:-}" || bad="cannot turn the file token off (GITHUB_ENV)"  # and off again at the end
+          if [ "${CREATED:-}" = true ] && [ "${need_verified:-1}" = 1 ] && [ "${verified:-0}" -eq 0 ]; then
+            [ -n "$bad" ] || bad="the credential removal is not verified"
+          fi
+          # fix9 (Shield Codex HIGH): a credential embedded in a larger log, or copied without its trailing newline, is
+          # not an exact-size whole-file match. After the removals and before anything is uploaded, screen the outgoing
+          # logs and state for the value (fixed string, raw or trimmed) with the 0600 screen file, never argv, never
+          # printed. A hit or an error ends the step red, which skips every later upload step (they need rmcred success).
+          if [ "${CREATED:-}" = true ]; then
+            screen="${RUNNER_TEMP:-}/lanes-cred-screen.${CRED_NAME:-}"
+            if [[ "${CRED_NAME:-}" =~ ^lanes-cred\.[A-Za-z0-9]+$ ]] && [ -f "$screen" ] && [ ! -L "$screen" ] && [ -s "$screen" ]; then
+              for sdir in "${LANES_LOG:-}" "${GITHUB_WORKSPACE:-}/state"; do
+                [ -n "$sdir" ] && [ -d "$sdir" ] || continue
+                src=0; LC_ALL=C /usr/bin/grep -r -a -q -F -f "$screen" -- "$sdir" 2>/dev/null || src=$?  # -a: a NUL or invalid UTF-8 byte must not hide a hit
+                if [ "$src" -eq 0 ]; then
+                  [ -n "$bad" ] || bad="the credential value is in outgoing logs or state"
+                elif [ "$src" -ne 1 ]; then
+                  [ -n "$bad" ] || bad="the outgoing screen did not complete"
+                fi
+              done
+            else
+              [ -n "$bad" ] || bad="the credential screen file is missing"
+            fi
+          fi
+          screen="${RUNNER_TEMP:-}/lanes-cred-screen.${CRED_NAME:-}"
+          if [[ "${CRED_NAME:-}" =~ ^lanes-cred\.[A-Za-z0-9]+$ ]] && { [ -e "$screen" ] || [ -L "$screen" ]; }; then
+            /usr/bin/rm -f -- "$screen" || bad="cannot remove the credential screen file"
+          fi
           if [ -n "$bad" ]; then
             echo "::error title=Write credential::cleanup did not complete: $bad"; exit 1
           fi
