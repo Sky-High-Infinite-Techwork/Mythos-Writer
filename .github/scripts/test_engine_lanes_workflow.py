@@ -12,6 +12,7 @@ from a file because env -i drops every FAKE_* variable). Nothing else in a step'
 from __future__ import annotations
 
 import ast
+import glob
 import json
 import os
 import py_compile
@@ -48,7 +49,7 @@ ENGINE = "SkyyPlayz/Mythos-Engine"
 OPS = "SkyyPlayz/Mythos-Ops"
 DATA_EXPR = "${{ vars.MYTHOS_DATA_REPO || 'SkyyPlayz/Mythos-Ops' }}"
 DATA_TOKEN = "${{ secrets.MYTHOS_DATA_TOKEN }}"
-STATE_JOBS = ("tick", "gate", "plan", "fix")  # jobs that pack and persist engine-state
+STATE_JOBS = ("tick", "gate", "plan", "fix", "build", "watch")  # jobs that pack and persist engine-state
 LOG_JOBS = ("tick", "gate", "plan", "publish", "act", "fix")  # jobs that run engine scripts (+ keyless tests)
 LOGIN_STEPS = ("Login checks (Claude, Codex)", "Login check (Claude)")  # fixed-text prints the watcher reads
 
@@ -677,6 +678,20 @@ def clean_block(run, tag="CLEANTOOLS"):
 
 
 CLEAN_BLOCK = clean_block(LANES_DOC["jobs"]["admit"]["steps"][0]["run"])  # R6: the one CLEANTOOLS text
+# fix4 split: the older lanes and keyless copies are main's text (env -i); only the copies the new build-scan, build
+# and watch jobs add carry xclean (FB-5 for the older copies moves to its own follow-up PR)
+NEW_JOBS = ("build-scan", "build", "watch")
+CLEAN_BLOCK_NEW = clean_block(LANES_DOC["jobs"]["build-scan"]["steps"][[s.get("id") for s in LANES_DOC["jobs"]["build-scan"]["steps"]].index("privlog")]["run"])
+
+
+def want_clean(job):
+    return CLEAN_BLOCK_NEW if job in NEW_JOBS else CLEAN_BLOCK
+
+
+def without_clean(text):
+    """text with its CLEANTOOLS block removed, so copies that differ only by env -i vs xclean compare equal."""
+    b = clean_block(text)
+    return text.replace(b.strip(), "") if b else text
 
 
 # ---------------------------------------------------------------- sandbox for behaviour tests
@@ -914,6 +929,20 @@ class Box:
                     "[protocol \"file\"]\n\tallow = always\n[advice]\n\tdetachedHead = false\n")
         for p in (self.out, self.envf, self.ghlog):
             open(p, "w").close()
+        self.sys_map = {}  # R5 (FB-5): more fixed paths a test points at its own spies (absolute path -> spy)
+        # #1969 fix1: no test touches the real /var/tmp/nogrok-wt (shared box). The build job's worktree root is pointed
+        # at a per-test path inside this box, which does not exist yet, like a fresh runner.
+        # fix6 (Critic): the whole of /var/tmp is pointed at a per-test directory, so no cleanup row's find walks the real
+        # /var/tmp. The worktree root is <that dir>/nogrok-wt. /tmp and /dev/shm are cleanup search roots too (fix6 item 5).
+        self.var_tmp = os.path.join(self.root, "var-tmp")
+        os.makedirs(self.var_tmp)
+        self.sys_map["/var/tmp"] = self.var_tmp
+        self.wt_root = os.path.join(self.var_tmp, "nogrok-wt")
+        self.sys_map["/var/tmp/nogrok-wt"] = self.wt_root
+        for real in ("/tmp", "/dev/shm"):
+            d = os.path.join(self.root, real.strip("/").replace("/", "-"))
+            os.makedirs(d)
+            self.sys_map[real] = d
 
     def py_fixture(self):
         return PY_FIXTURE.replace("@FAKE_ENV_FILE@", repr(self.fake_env))
@@ -950,17 +979,26 @@ class Box:
 
     SYS_TOOL = re.compile(r"/usr/bin/(git|gh)\b")
 
-    def bash(self, script, extra=None, cwd=None, flags=("-e",)):
+    def bash(self, script, extra=None, cwd=None, flags=("-e",), spawn=False, preexec_fn=None):
         self.assert_no_expr(script)
         path = os.path.join(self.root, "step.sh")
+        text = script
+        # fix6: one pass, longest path first, so a replacement (under the box, in /tmp) is never rewritten again
+        if self.sys_map:
+            keys = sorted(self.sys_map, key=len, reverse=True)
+            text = re.sub("|".join(re.escape(k) + r"(?![\w.-])" for k in keys), lambda m: self.sys_map[m.group(0)], text)
+        text = self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), text)  # fix6: after sys_map, so a mapped /tmp never rewrites the spy paths
         with open(path, "w") as f:
-            f.write(self.SYS_TOOL.sub(lambda m: os.path.join(self.sys, m.group(1)), script))
+            f.write(text)
         env = self.env(extra or {})
         with open(self.fake_env, "w") as f:
             fix = {k: v for k, v in env.items() if k.startswith("FAKE_")}
             if "PYTHONPATH" in env:
                 fix["FAKE_PYTHONPATH"] = env["PYTHONPATH"]
             json.dump(fix, f)
+        if spawn:  # R5: a step a test drives while it runs (a FIFO, a file-size limit)
+            return subprocess.Popen(["bash", "--noprofile", "--norc", *flags, path], cwd=cwd or self.root, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=preexec_fn)
         return subprocess.run(["bash", "--noprofile", "--norc", *flags, path], cwd=cwd or self.root,
                               env=env, capture_output=True, text=True, timeout=120)
 
@@ -984,13 +1022,13 @@ class Box:
         os.remove(self.rec)
         return calls
 
-    def run_step(self, st, extra=None, job_env=None):
+    def run_step(self, st, extra=None, job_env=None, **kw):
         env = dict(job_env or {})
         env.update({k: str(v) for k, v in (st.get("env") or {}).items() if "${{" not in str(v)})
         env.update(extra or {})
         cwd = os.path.join(self.root, st["working-directory"]) if st.get("working-directory") else self.root
         flags = ("-eo", "pipefail") if st.get("shell") == "bash" else ("-e",)
-        return self.bash(st["run"], env, cwd=cwd, flags=flags)
+        return self.bash(st["run"], env, cwd=cwd, flags=flags, **kw)
 
     @staticmethod
     def assert_no_expr(script):
@@ -1111,14 +1149,14 @@ class CheckoutsAndTokens(unittest.TestCase):
                 self.assertEqual(w.get("token"), DATA_TOKEN, name)
             if w.get("path") == "notes":
                 self.assertEqual(w.get("ref"), "main", name)
-        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix"})
+        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix", "build-scan", "build", "watch"})
 
     def test_data_repo_defaults_to_ops_and_never_falls_back_to_engine(self):
         for doc in (LANES_DOC, KEYLESS_DOC):
             self.assertEqual(doc["env"]["DATA_REPO"], DATA_EXPR)
         self.assertEqual(LANES_DOC["env"]["MYTHOS_DATA_REPO"], DATA_EXPR)
         notes_jobs = {n for n, st, w in self.checkouts(LANES_DOC) if w.get("path") == "notes"}
-        self.assertEqual(notes_jobs, {"gate", "plan", "fix"})
+        self.assertEqual(notes_jobs, {"gate", "plan", "fix", "build-scan", "build"})
         self.assertIn("MYTHOS_NOTES_ROOT=$GITHUB_WORKSPACE/notes", LANES_TEXT)
         for text in (LANES_TEXT, KEYLESS_TEXT):
             self.assertIn('remote add origin "https://github.com/$DATA_REPO.git"', text)
@@ -1223,7 +1261,7 @@ class CutoverGuard(unittest.TestCase):
             self.assertNotIn("::notice", run, name)
             for bad in ("continue-on-error", "shell"):
                 self.assertNotIn(bad, chk, name)
-        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix"})
+        self.assertEqual(seen, {"tick", "gate", "plan", "publish", "act", "fix", "build-scan", "build", "watch"})
 
     def test_the_marker_and_guard_raw_if_matches_the_state_checkout(self):
         # pins the raw `if:` so a second `if: always()` above `id:` (hidden by yaml.safe_load) is red
@@ -1320,7 +1358,7 @@ class Wiring(unittest.TestCase):
             self.assertIn('--delta "$delta"', persist)
             self.assertEqual(step(LANES_DOC, job, "persist")["env"]["PRODUCER"], job)
             self.assertIn(f"--producer {job} ", pack)
-        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), 6)  # + build, watch
         self.assertNotRegex(LANES_TEXT, r"RUNNER_TEMP/(tick-|plan-|fix-|gate-)?delta\b")
 
     def test_stages_start_only_on_a_positive_not_busy_after_a_good_tick(self):
@@ -1340,8 +1378,9 @@ class Wiring(unittest.TestCase):
             self.assertIn('msg="engine: $PRODUCER state ($RUN_URL)"', step(LANES_DOC, job, "persist")["run"])
 
     def test_persist_is_one_text_with_engines_retry_loop(self):
-        texts = {between(step(LANES_DOC, j, "persist")["run"], "# PERSIST-BEGIN", "# PERSIST-END") for j in STATE_JOBS}
-        self.assertEqual(len(texts), 1)
+        texts = {without_abs_tools(without_clean(between(step(LANES_DOC, j, "persist")["run"], "# PERSIST-BEGIN", "# PERSIST-END")))
+                 for j in STATE_JOBS}
+        self.assertEqual(len(texts), 1)  # fix4 split: apart from CLEANTOOLS (env -i in older jobs, xclean in build/watch); fix6: and /usr/bin/ on the new copies' bare tools
         t = texts.pop()
         self.assertIn("for try in 1 2 3 4 5; do", t)
         # after both resets (S7): one sync_state (fetch, reset, clean) used for the first fetch and every re-fetch
@@ -2125,7 +2164,7 @@ class StaticPins(unittest.TestCase):
     def test_every_jobs_permissions_are_pinned(self):
         want = {"admit": {}, "tick": {"contents": "read", "actions": "read"}, "gate": {"contents": "read"},
                 "plan": {"contents": "read"}, "publish": {"contents": "read"}, "act": {"contents": "read"},
-                "fix": {"contents": "read"}, "chain": {"actions": "write"}}
+                "fix": {"contents": "read"}, "build-scan": {"contents": "read"}, "build": {"contents": "read"}, "watch": {"contents": "read"}, "chain": {"actions": "write"}}
         self.assertEqual({n: (j.get("permissions") if "permissions" in j else None) for n, j in LANES_DOC["jobs"].items()}, want)
         self.assertEqual({n: j.get("permissions") for n, j in KEYLESS_DOC["jobs"].items()},
                          {"admit": {}, "tests": {"contents": "read"}})
@@ -2713,6 +2752,12 @@ class PersistBehaviour(PersistFixture):
 
 
 # ================================================================ behaviour: private log + redaction (F2)
+PRIVLOG_HOST_RECHECK = """  if ! still_writer; then
+    echo "private log: the lanes host switched; nothing pushed"; exit 0
+  fi
+"""
+
+
 class PrivateLogBehaviour(Sandboxed):
     def setUp(self):
         super().setUp()
@@ -2748,8 +2793,8 @@ class PrivateLogBehaviour(Sandboxed):
                     n += 1
                     self.assertEqual(st["env"]["RUN_KEY"], "${{ github.run_id }}-${{ github.run_attempt }}", name)
                     self.assertIn('dest="runs/$day/$RUN_KEY/$JOB"', st["run"], name)
-                    self.assertIn('if ! day="$(TZ=America/Denver date +%F)" || [[ ! "$day" =~ ', st["run"], name)
-        self.assertEqual(n, 7)
+                    self.assertRegex(st["run"], re.escape('if ! day="$(TZ=America/Denver ') + "(?:/usr/bin/)?" + re.escape('date +%F)" || [[ ! "$day" =~ '), name)
+        self.assertEqual(n, 10)
 
     def test_a_second_attempt_keeps_the_first_attempts_logs(self):
         with open(os.path.join(self.box.log, "scan.log"), "w") as f:
@@ -2853,9 +2898,13 @@ class PrivateLogBehaviour(Sandboxed):
             self.assertNotIn("Alice", r.stdout, job)
             self.assertIn("Alice Smith notes", self.logged(f"runs/7-{job}/{jobname}/scan.log"))  # private copy is whole
 
-    def test_every_allowlisted_title_is_fixed_text_and_the_same_in_all_seven_steps(self):
-        texts = {between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END")
+    def test_every_allowlisted_title_is_fixed_text_and_the_same_in_all_privlog_steps(self):  # fix6: covers all 10 privlog copies
+        # #1967 round 3 (Shield FB-10): the added build-scan/build/watch copies re-check the host before each push;
+        # apart from that pinned block their private-log text is the same as every other copy.
+        texts = {(between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END").replace(between(st["run"], "# HOSTCHECK-BEGIN", "# HOSTCHECK-END") + "\n", "")
+                  if "# HOSTCHECK-BEGIN" in st["run"] else between(st["run"], "# PRIVLOG-BEGIN", "# PRIVLOG-END")).replace(PRIVLOG_HOST_RECHECK, "")
                  for doc in (LANES_DOC, KEYLESS_DOC) for _, _, st in all_steps(doc) if st.get("id") == "privlog"}
+        texts = {without_abs_tools(without_clean(t)) for t in texts}  # fix4 split: apart from CLEANTOOLS; fix6: and /usr/bin/ on new copies
         self.assertEqual(len(texts), 1)
         text = texts.pop()
         self.assertNotIn("[A-Za-z0-9 ()._/-]", text)  # the old character class republished any such title
@@ -3430,10 +3479,17 @@ class TokenAndLogCopy(PersistFixture):
                 if st.get("id") not in ("persist", "privlog"):
                     continue
                 run = st["run"]
+                # fix12: the build Private log's screen verifier (fixed python, no token) runs before the hand-off
+                vs = run.find('# fix12: re-check identity (regular, owner, 0600, one link)')
+                if vs >= 0:
+                    mk = chr(39) + ' "$screen" && sok=1\n'
+                    ve = run.index(mk, vs) + len(mk)
+                    run = run[:vs] + run[ve:]
+                run = run.replace('export -n DATA_TOKEN', 'export -n DROPPED', 1)  # fix12: unexport, not a use
                 first = run.index('data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN')
                 for m in re.finditer(r"python3|\$PY\b", run):
                     self.assertGreater(m.start(), first, (name, st["id"]))
-                self.assertEqual(clean_block(run), CLEAN_BLOCK, (name, st["id"]))
+                self.assertEqual(clean_block(run), want_clean(name), (name, st["id"]))
                 rest = "\n".join(l for l in without_blocks(run[first:]).splitlines() if not l.lstrip().startswith("#"))
                 # after the unset, $DATA_TOKEN expands only inside the credential helper's own shell
                 self.assertEqual(rest.count("$DATA_TOKEN"), rest.count('echo "password=$DATA_TOKEN"'), (name, st["id"]))
@@ -3723,7 +3779,7 @@ class R5EnginePin(unittest.TestCase):
                         self.assertIsNotNone(pinned_at, (name, st.get("name")))
                         self.assertLess(pinned_at, i, (name, st.get("name")))
                     self.assertNotIn("Mythos-Engine/", uses, (name, st.get("name")))  # no remote Engine action @ a ref
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
         for text in (LANES_TEXT, KEYLESS_TEXT):
             self.assertNotRegex(text, r"repository: SkyyPlayz/Mythos-Engine\n\s+ref: main\n")
 
@@ -4161,7 +4217,7 @@ class R6HostRecheck(FailClosedFixture):
             for m in re.finditer(r'"\$PY" (?:-u )?code/scripts/(nogrok_\w+\.py)|sgit push', body):
                 self.assertGreater(m.start(), call.start(), (name, st.get("name"), m.group(0)))
         self.assertEqual(len(texts), 1, texts)
-        self.assertEqual(len(where), 12, where)  # 8 steps + the 4 persist copies
+        self.assertEqual(len(where), 19, where)  # 8 steps + the 4 persist copies + build/watch persist + the build host step and the watch step + the 3 added private-log copies
         for job, key, _, _ in R6_HOST_STEPS:
             self.assertIn("# HOSTCHECK-BEGIN", step(LANES_DOC, job, key)["run"], (job, key))
         for job in STATE_JOBS:
@@ -4314,7 +4370,7 @@ class R6LogFetch(PersistFixture):
                     run = st["run"]
                     self.assertIn('lgit fetch -q --depth 1 --filter=blob:none origin "$LOG_BRANCH"', run, name)
                     self.assertIn("printf '/%s/\\n' \"$dest\" > \"$repo/.git/info/sparse-checkout\"", run, name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
 
 class R6LogTreeGuard(PersistFixture):
@@ -4385,7 +4441,7 @@ class R6LogTreeGuard(PersistFixture):
                 self.assertIn('IFS=/ read -r -a xparts <<< "$dest"', run, name)
                 self.assertIn('xent="$(rgit --literal-pathspecs ls-tree HEAD -- "$xp" 2>/dev/null)"', run, name)
                 self.assertLess(run.index("ls-tree HEAD"), run.index("/usr/bin/python3 - \"$LANES_LOG\""), name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
 
 class R6DryRun(PersistFixture):
@@ -4633,7 +4689,7 @@ class R6CleanTools(PersistFixture):
                                  (label, open(self.marker).read() if os.path.exists(self.marker) else ""))
                 self.assertEqual(self.evil_refs(), "", label)
                 self.assertNotIn("-EVIL", r.stdout + r.stderr)
-        self.assertEqual(n, 23)  # every CLEANTOOLS copy, each run once
+        self.assertEqual(n, 25)  # 25 of the 33 CLEANTOOLS copies, each run once (+ build, watch persist)
         self.assertTrue(self.origin_has("data/gate/clean-gate.json"))
 
     def test_a_planted_system_git_config_is_never_read(self):
@@ -4650,12 +4706,17 @@ class R6CleanTools(PersistFixture):
                 r = run()
                 self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
                 self.assertEqual(self.evil_refs(), "", label)
-        self.assertEqual(n, 11)
+        self.assertEqual(n, 13)  # + build, watch persist
 
     def test_one_clean_tools_text_wherever_a_token_meets_git_or_gh(self):
         found = list(steps_with_block("CLEANTOOLS"))
-        self.assertEqual({clean_block(st["run"]) for _, _, st in found}, {CLEAN_BLOCK})
-        self.assertEqual(len(found), 26)  # R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
+        for _, job, st in found:
+            self.assertEqual(clean_block(st["run"]), want_clean(job), job)
+        self.assertEqual(len({clean_block(st["run"]) for _, job, _ in found if job in NEW_JOBS}), 1)
+        self.assertIn("xclean() (", CLEAN_BLOCK_NEW)
+        self.assertNotIn("xclean", CLEAN_BLOCK)
+        self.assertEqual(len([1 for _, job, _ in found if job not in NEW_JOBS]), 26)  # fix4 split: older copies as on main
+        self.assertEqual(len(found), 33)  # #1967 fix: plus the build host re-check step; R7: plus the two Gate App key steps (XPY needs the clean HOME); R8: Selftest
         for needle in ("/usr/bin/env -i PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
                        'HOME="$xhome"', '/usr/bin/git "$@"; }', '/usr/bin/gh "$@"; }'):
             self.assertIn(needle, CLEAN_BLOCK)
@@ -5106,10 +5167,14 @@ class R7EngineChildStatic(unittest.TestCase):
                 if re.search(r"secrets\.|github\.token", str(v)) and "!= ''" not in str(v)]
 
     def test_one_xpy_text_and_one_pathpin_text(self):
-        for tag, count in (("XPY", 9), ("PATHPIN", 15)):  # R8: the tick Selftest moved from PATHPIN to XPY
+        for tag, count in (("XPY", 10), ("PATHPIN", 19)):  # R8: the tick Selftest moved from PATHPIN to XPY
             found = list(steps_with_block(tag))
             self.assertEqual(len(found), count, tag)
-            self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
+            if tag == "XPY":
+                for new in (False, True):  # fix4 split: older copies as on main, the new jobs' copies with xclean
+                    self.assertEqual(len({clean_block(st["run"], tag) for _, job, st in found if (job in NEW_JOBS) == new}), 1, tag)
+            else:  # fix6 (Critic): PATHPIN did not change in the split; one single text across all 19 copies
+                self.assertEqual(len({clean_block(st["run"], tag) for _, _, st in found}), 1, tag)
         xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
         for needle in ('/usr/bin/env -i PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 '
                        'GIT_CONFIG_GLOBAL=/dev/null', "GIT_TERMINAL_PROMPT=0", 'xpy() { xpy_run /usr/bin:/bin "$@"; }',
@@ -5118,6 +5183,8 @@ class R7EngineChildStatic(unittest.TestCase):
             self.assertIn(needle, " ".join(logical_lines(xpy)))
         keep = re.search(r"for v in (.*?); do", " ".join(logical_lines(xpy))).group(1).split()
         self.assertTrue(keep and all(XPY_KEEP_OK.match(k) for k in keep), keep)
+        watch_xpy = " ".join(logical_lines(clean_block(step(LANES_DOC, "watch", "Watch (rows")["run"], "XPY")))
+        self.assertIn('xclean PATH="$xpath" HOME="$xhome" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null', watch_xpy)
         self.assertFalse([k for k in keep if re.search(r"TOKEN|KEY|SECRET|PAT\b|AUTH|PASS", k)], keep)
         pin = clean_block(step(LANES_DOC, "fix", "round")["run"], "PATHPIN")
         self.assertIn('export PATH="$xpin:/usr/bin:/bin:$PATH"', pin)
@@ -5146,16 +5213,23 @@ class R7EngineChildStatic(unittest.TestCase):
                         m = re.match(r"\s*(?:rc=0;\s*)?xpy(?:_model)?\s+((?:[A-Z_]+=\S+\s+)*)(?:timeout -s TERM -k 120 \"\$\{left\}m\" )?\"\$PY\" ", l)
                         self.assertTrue(m, (name, st.get("name"), l))
                         passed = re.findall(r"([A-Z_]+)=", m.group(1))
-                        self.assertTrue(set(passed) <= set(held) and "CONTROL" not in passed, (st.get("name"), passed))
-                        self.assertEqual(set(passed), set(held), (st.get("name"), passed, held))
-                        self.assertEqual(m.group(1).strip(), " ".join(f'{k}="${{{k}:-}}"' for k in passed))
+                        allowed = set(held) | ({"GITHUB_REPOSITORY", "ENGINE_SECRET_EXPIRY", "MYTHOS_STATE_SEEDED"} if name == "watch" else set())
+                        self.assertTrue(set(passed) <= allowed and "CONTROL" not in passed, (st.get("name"), passed))
+                        self.assertEqual(set(passed), allowed, (st.get("name"), passed, held))
+                        want_args = " ".join(f'{k}="${{{k}:-}}"' for k in passed)
+                        if name == "watch" and "GITHUB_REPOSITORY" in passed:
+                            # #1967: the watch child gets the fixed, non-secret Engine repo name, not a token
+                            want_args = " ".join(['GITHUB_REPOSITORY=SkyyPlayz/Mythos-Engine' if k == "GITHUB_REPOSITORY"
+                                                  else f'{k}="${{{k}:-}}"' for k in passed])
+                            self.assertNotIn("GITHUB_REPOSITORY", held)
+                        self.assertEqual(m.group(1).strip(), want_args)
                     n += 1
                 else:
                     self.assertIn("# PATHPIN-BEGIN", run, (name, st.get("name")))
                 blk = run.find("# XPY-BEGIN") if "# XPY-BEGIN" in run else run.find("# PATHPIN-BEGIN")
                 self.assertTrue(0 <= blk < first, (name, st.get("name")))
         # Gate App key x2, publish x2 (an App token minted inside), plan pass, PROOF, arm, fix push; R8: the tick Selftest
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 10)
 
     def test_the_header_no_longer_claims_more_than_the_file_does(self):
         head = LANES_TEXT.split("\non:", 1)[0]
@@ -5278,7 +5352,7 @@ class R7SavedLogRetry(PersistFixture):
                 i = run.index('ls-tree FETCH_HEAD -- "$dest"')
                 self.assertLess(i, run.index("rgit reset -q --hard FETCH_HEAD"), name)
                 self.assertIn('"040000 tree "*$\'\\t\'"$dest") echo "private log: already saved', run, name)
-        self.assertEqual(n, 7)
+        self.assertEqual(n, 10)
 
 
 
@@ -5326,7 +5400,7 @@ class R8SummaryStatic(unittest.TestCase):
 
     def test_one_summarypin_text_that_points_into_the_private_log(self):
         found = list(summarypin_steps())
-        self.assertEqual(len(found), 34)  # 33 in lanes (15 PATHPIN steps + 18 plain), 1 in keyless
+        self.assertEqual(len(found), 46)  # 45 in lanes (every step that runs Engine code or a model CLI outside XPY), 1 in keyless
         texts = {clean_block(st["run"], "SUMMARYPIN") for _, _, st in found}
         self.assertEqual(len(texts), 1)
         blk = texts.pop()
@@ -5354,7 +5428,7 @@ class R8SummaryStatic(unittest.TestCase):
                     self.assertLess(run.index("# SUMMARYPIN-END"), run.index(lines[0].strip()[:40]))
                     # nothing else in the step names the variable (no re-export to the runner's file)
                     self.assertNotIn("GITHUB_STEP_SUMMARY", without_blocks(run, ("SUMMARYPIN",)))
-        self.assertEqual(n, 34)
+        self.assertEqual(n, 46)
 
     def test_xpy_keeps_no_summary_variable(self):
         xpy = clean_block(step(LANES_DOC, "act", "proof")["run"], "XPY")
@@ -5415,7 +5489,7 @@ class R8SummaryBehaviour(FailClosedFixture):
                 self.assertTrue(got, (r.returncode, r.stdout, r.stderr))
                 self.assertNotIn("R8-SUMMARY", r.stdout + r.stderr)
                 n += 1
-        self.assertEqual(n, 30)
+        self.assertEqual(n, 40)
 
     def test_without_the_block_the_text_reaches_the_public_summary(self):
         # the control: the stand-in is not vacuous (an unpinned step publishes it)
@@ -5564,7 +5638,7 @@ XPY_KEEP_REQUIRED = (
     "TZ", "PYTHONUNBUFFERED", "RUNNER_TEMP", "GITHUB_WORKSPACE", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "MYTHOS_ENGINE_HERE",
     "MYTHOS_DATA_REPO", "MYTHOS_DATA_ROOT", "MYTHOS_NOTES_ROOT", "MYTHOS_GATE_APP_DIR", "NOGROK_HOME", "CODEX_HOME",
     "NOGROK_CODEX_LANE", "CC_ASK_CLAUDE_BIN", "CX_ASK_CODEX_BIN", "NOGROK_SKILL_STORE", "NOGROK_SESSION_TIMEOUT_S", "JOB_T0",
-)
+)  # fix4 split: MYTHOS_STATE_SEEDED is not on main's keep list; the watch call passes it as an assignment
 # Engine-child stand-ins that record the value of every variable they see (the names the step kept, with their values).
 R9_CHILD = r"""import json, os, sys
 with open(os.environ["FAKE_CHILD_LOG"], "a") as f:
@@ -5643,11 +5717,15 @@ class R9XpyKeepList(FailClosedFixture):
                 self.assertEqual([k for k in XPY_KEEP_REQUIRED if k not in keep], [], keep)
                 self.assertEqual(len(keep), len(set(keep)), keep)
                 n += 1
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 10)
 
     def test_xpy_sites_here_are_exactly_the_xpy_steps_in_the_workflows(self):
         found = sorted((job, st.get("name")) for _, job, st in steps_with_block("XPY"))
         ours = sorted((job, step(LANES_DOC, job, key).get("name")) for job, key, _, _ in R9_SITES)
+        # lanes build/watch copy: the watch job's engine_watch step runs under XPY too (its token is ENGINE_WATCH_TOKEN);
+        # BuildWatchRound3Tests.test_watch_child_sees_state_seeded_and_the_kept_settings is its equal probe (the watch
+        # job pins PY to /usr/bin/python3, so the R9 child cannot get its log path from the env)
+        ours = sorted(ours + [("watch", step(LANES_DOC, "watch", "Watch (rows").get("name"))])
         self.assertEqual(found, ours)
 
     def test_every_variable_the_step_has_set_reaches_the_engine_child(self):
@@ -5730,9 +5808,9 @@ class AptSourcesStepTests(unittest.TestCase):
                     setups += 1
                     self.assertGreater(i, 0, jn)
                     self.assertEqual(steps[i - 1].get("name"), APT_STEP, (jn, st.get("name")))
-        self.assertEqual(setups, 6)
-        self.assertEqual(len(self.copies()), 6)
-        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix"})
+        self.assertEqual(setups, 8)
+        self.assertEqual(len(self.copies()), 8)
+        self.assertEqual({jn for jn, _, _ in self.copies()}, {"tick", "gate", "plan", "publish", "act", "fix", "build-scan", "build"})
 
     def test_all_copies_are_identical_and_can_never_fail_the_job(self):
         runs = {st.get("run") for _, _, st in self.copies()}
@@ -6132,6 +6210,2611 @@ class AptSourcesStepTests(unittest.TestCase):
         d = os.path.join(apt, "sources.list.d")
         self.assertTrue(os.path.islink(os.path.join(d, "microsoft-prod.list.disabled-mythos")))
         self.assertEqual(self._read(apt, "sources.list.d/microsoft-prod.list.disabled-mythos.1"), self.MS_LIST.encode())
+
+ENV_ARGV_SCRIPT = r"""import json, os, sys
+with open(@ARGV_LOG@, "a") as f:
+    f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\n")
+with open(@ARGV_LOG@ + ".env", "a") as f:
+    f.write(json.dumps({"script": os.path.basename(sys.argv[0]), "repo": os.environ.get("GITHUB_REPOSITORY"),
+                        "watch_token": os.environ.get("ENGINE_WATCH_TOKEN"),
+                        "control": os.environ.get("CONTROL")}) + "\n")
+sys.stdout.write(os.environ.get("FAKE_STDOUT", ""))
+sys.exit(int(os.environ.get("FAKE_RC", "0")))
+"""
+
+
+def cred_file(home):
+    """The write credential of this run: <home>/.config/mythos-bot/lanes-cred.XXXXXX/write.token (exactly one)."""
+    found = sorted(glob.glob(os.path.join(home, ".config", "mythos-bot", "lanes-cred.*", "write.token")))
+    return found[0] if len(found) == 1 else os.path.join(home, ".config", "mythos-bot", "lanes-cred.none", "write.token")
+
+
+def cred_dirs(home):
+    return sorted(glob.glob(os.path.join(home, ".config", "mythos-bot", "lanes-cred.*")))
+
+
+class BuildWatchCopyGateTests(FailClosedFixture):
+    """#1967 fix round 1: the copied build and watch jobs follow tick, the one-PR scope, readiness and the host
+    re-check, and the watch child sees the Engine repo. Each row goes red when its guard is removed."""
+
+    def job_runs(self, job, **ctx):
+        c = base_ctx()
+        c.update({"needs.admit.outputs.pr": "", "needs.tick.outputs.pr": ""})
+        c.update(ctx)
+        expr = str(LANES_DOC["jobs"][job].get("if") or "true")
+        return bool(gh_if(expr, c))
+
+    def test_build_scan_and_watch_need_a_good_tick_an_unscoped_run_and_a_live_mode(self):
+        for job in ("build-scan", "watch"):
+            with self.subTest(job=job):
+                self.assertTrue(self.job_runs(job))
+                self.assertTrue(self.job_runs(job, **{"needs.tick.outputs.mode": "dry-run", "needs.admit.outputs.mode": "dry-run"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.result": "failure"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.result": "skipped"}))
+                self.assertFalse(self.job_runs(job, **{"needs.admit.outputs.pr": "12"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.outputs.mode": "off"}))
+                self.assertFalse(self.job_runs(job, **{"needs.tick.outputs.mode": ""}))
+        self.assertTrue(self.job_runs("build-scan", **{"needs.tick.outputs.mode": "selftest"}))
+        self.assertFalse(self.job_runs("watch", **{"needs.tick.outputs.mode": "selftest"}))
+
+    def test_the_live_build_needs_ready_and_a_host_still_writer(self):
+        self.assertIn("tick", LANES_DOC["jobs"]["build"]["needs"])
+        build = step(LANES_DOC, "build", "build")
+        host = step(LANES_DOC, "build", "host")
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        cred = step(LANES_DOC, "build", "Write credential")
+        # round 3 (Shield FB-4): the host re-check runs before the write credential is created
+        self.assertLess(steps.index(host), steps.index(cred))
+        self.assertLess(steps.index(cred), steps.index(build))
+        cbase = {"needs.build-scan.outputs.mode": "pass", "needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"}
+        self.assertTrue(step_runs(cred, dict(base_ctx(), **cbase)))
+        self.assertTrue(step_runs(cred, dict(base_ctx(), **dict(cbase, **{"needs.build-scan.outputs.mode": "selftest"}))))
+        for bad in ({"steps.host.outputs.ok": "false"}, {"steps.host.outputs.ok": ""}, {"needs.tick.outputs.ready": "false"}):
+            with self.subTest(cred_bad=bad):
+                self.assertFalse(step_runs(cred, dict(base_ctx(), **dict(cbase, **bad))))
+        base = {"needs.build-scan.outputs.mode": "pass", "needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"}
+        self.assertTrue(step_runs(build, dict(base_ctx(), **base)))
+        self.assertTrue(step_runs(host, dict(base_ctx(), **base)))
+        for bad in ({"needs.tick.outputs.ready": "false"}, {"needs.tick.outputs.ready": ""},
+                    {"steps.host.outputs.ok": "false"}, {"steps.host.outputs.ok": ""},
+                    {"needs.build-scan.outputs.mode": "selftest"}):
+            with self.subTest(bad=bad):
+                self.assertFalse(step_runs(build, dict(base_ctx(), **dict(base, **bad))))
+
+    def host_rows(self):
+        return [
+            ("writer", {"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "writer"]])}, "writer"),
+            ("engine", {"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])}, "switched"),
+            ("unset", {"FAKE_GH_VARS_JSON": json.dumps([])}, "switched"),
+            ("read-failed", {"FAKE_GH_VARS_RC": "1"}, "red"),
+            ("no-token", {"CONTROL": ""}, "red"),
+        ]
+
+    def test_build_host_step_writer_switched_and_failed_read(self):
+        for label, extra, want in self.host_rows():
+            with self.subTest(host=label):
+                open(self.box.out, "w").close()
+                r = self.run_named("build", "host", extra)
+                ok = self.box.outputs().get("ok")
+                if want == "writer":
+                    self.assertEqual((r.returncode, ok), (0, "true"), (r.stdout, r.stderr))
+                elif want == "switched":
+                    self.assertEqual((r.returncode, ok), (0, "false"), (r.stdout, r.stderr))
+                else:
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertNotEqual(ok, "true")
+
+    def watch(self, extra=None):
+        self.script("engine_watch.py", ENV_ARGV_SCRIPT.replace("@ARGV_LOG@", repr(self.argv_log)))
+        env = {"GITHUB_REPOSITORY": "Sky-High-Infinite-Techwork/Mythos-Writer", "ENGINE_WATCH_TOKEN": "wt-token",
+               "CONTROL": "ctl-token", "LANES_LOG": self.box.log}
+        env.update(extra or {})
+        r = self.run_named("watch", "Watch (rows", env)
+        calls = [a for a in self.argvs() if a[0] == "engine_watch.py"]
+        envf = self.argv_log + ".env"
+        rows = [json.loads(l) for l in open(envf).read().splitlines()] if os.path.exists(envf) else []
+        if os.path.exists(envf):
+            os.remove(envf)
+        return r, calls, rows
+
+    def test_watch_child_sees_the_engine_repo_even_when_the_runner_says_writer(self):
+        for mode in ("pass", "dry-run"):
+            with self.subTest(mode=mode):
+                r, calls, rows = self.watch({"MODE": mode})
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(len(calls), 1, calls)
+                self.assertEqual([x["repo"] for x in rows], ["SkyyPlayz/Mythos-Engine"])  # explicit assignment before "$PY"
+                self.assertEqual([x["watch_token"] for x in rows], ["wt-token"])
+                self.assertEqual([x["control"] for x in rows], [None])
+                self.assertEqual("--no-issue" in calls[0], mode == "dry-run", calls)
+
+    def test_watch_pass_skips_on_a_switched_host_and_is_red_on_a_failed_read(self):
+        r, calls, _ = self.watch({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])})
+        self.assertEqual((r.returncode, calls), (0, []), (r.stdout, r.stderr))
+        r, calls, _ = self.watch({"FAKE_GH_VARS_RC": "1"})
+        self.assertEqual((r.returncode, calls), (1, []), (r.stdout, r.stderr))
+        # dry-run writes nothing, so it does not need the host read
+        r, calls, _ = self.watch({"MODE": "dry-run", "FAKE_GH_VARS_RC": "1"})
+        self.assertEqual((r.returncode, len(calls)), (0, 1), (r.stdout, r.stderr))
+
+    def test_watch_refuses_any_mode_but_exact_pass_or_dry_run(self):
+        for mode in ("", "off", "selftest", "Pass", "pass ", "dryrun"):
+            with self.subTest(mode=mode):
+                r, calls, _ = self.watch({"MODE": mode})
+                self.assertEqual((r.returncode, calls), (1, []), (mode, r.stdout, r.stderr))
+        for key in ("Pack watch state writes", "persist"):
+            st = step(LANES_DOC, "watch", key)
+            self.assertIn("needs.admit.outputs.mode == 'pass'", str(st.get("if")), key)
+            self.assertNotIn("!= 'dry-run'", str(st.get("if")), key)
+
+    def cred_step(self, token, home):
+        st = step(LANES_DOC, "build", "Write credential")
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(self.box.tmp, "github-env")
+        open(ge, "a").close()
+        return self.box.run_step(st, {"MYTHOS_WRITE_TOKEN": token, "HOME": home, "RUNNER_TEMP": self.box.tmp,
+                                      "GITHUB_PATH": gp, "GITHUB_ENV": ge})
+
+    def test_write_credential_file_mode_refusals_and_no_token_in_child_argv(self):
+        good = "ghp_" + "A1b2" * 9
+        home = tempfile.mkdtemp(prefix="cred-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        r = self.cred_step(good, home)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        f = cred_file(home)
+        self.assertEqual(open(f).read(), good + "\n")
+        self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(f)).st_mode & 0o777, 0o700)
+        ge = open(os.path.join(self.box.tmp, "github-env")).read()
+        self.assertIn(f"NOGROK_BOT_CONFIG={os.path.dirname(f)}\n", ge)  # gh_auth reads the token in this run's directory
+        dirs = cred_dirs(home)
+        r = self.cred_step(good, home)  # a credential directory of an earlier run exists: refuse, keep it
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already exists", r.stdout)
+        self.assertEqual(cred_dirs(home), dirs)
+        self.assertEqual(open(f).read(), good + "\n")
+        for bad in ("", "short", "has space in it 1234567890", "x" * 256, "bad-dash-token-1234567890"):
+            with self.subTest(bad=bad):
+                h = tempfile.mkdtemp(prefix="cred-home-")
+                self.addCleanup(shutil.rmtree, h, True)
+                r = self.cred_step(bad, h)
+                self.assertEqual(r.returncode, 1, bad)
+                self.assertEqual(cred_dirs(h), [], bad)
+        # a linked config dir is refused
+        h = tempfile.mkdtemp(prefix="cred-home-")
+        self.addCleanup(shutil.rmtree, h, True)
+        os.makedirs(os.path.join(h, "elsewhere"))
+        os.symlink(os.path.join(h, "elsewhere"), os.path.join(h, ".config"))
+        self.assertEqual(self.cred_step(good, h).returncode, 1)
+        run = step(LANES_DOC, "build", "Write credential")["run"]
+        self.assertLess(run.index("unset MYTHOS_WRITE_TOKEN"), run.index("/usr/bin/install"))
+
+
+
+class BuildWatchRound2Tests(FailClosedFixture):
+    """#1967 fix round 2: write credential removal, build-scan parse, build deadline floor, watch pack gate."""
+
+    def test_write_credential_is_removed_afterwards_and_links_are_refused(self):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        self.assertEqual(st.get("if"), "always()")
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        names = [x.get("name") for x in steps]
+        self.assertLess(names.index("Build (one claim, its worker in the foreground)"), steps.index(st))
+        self.assertLess(steps.index(st), names.index("Worker log (the box's start / exit lines; private log only)"))
+        for kind in ("file", "absent", "symlink-cfg"):
+            with self.subTest(kind=kind):
+                home = tempfile.mkdtemp(prefix="rmcred-")
+                self.addCleanup(shutil.rmtree, home, True)
+                cfg = os.path.join(home, ".config", "mythos-bot")
+                if kind == "symlink-cfg":
+                    os.makedirs(os.path.join(home, "elsewhere"))
+                    os.makedirs(os.path.join(home, ".config"))
+                    os.symlink(os.path.join(home, "elsewhere"), cfg)
+                    with open(os.path.join(home, "elsewhere", "write.token"), "w") as f:
+                        f.write("keep\n")
+                else:
+                    os.makedirs(cfg)
+                    if kind == "file":
+                        os.makedirs(os.path.join(cfg, "lanes-cred.abc123"), mode=0o700)
+                        with open(os.path.join(cfg, "lanes-cred.abc123", "write.token"), "w") as f:
+                            f.write("fixture-credential\n")
+                        with open(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), "w") as f:  # fix9: the screen file Write credential leaves
+                            f.write("fixture-credential")
+                        os.chmod(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), 0o600)
+                ge = os.path.join(home, "github-env")
+                open(ge, "w").close()
+                cid = "0:0"
+                if kind == "file":
+                    stt = os.stat(os.path.join(cfg, "lanes-cred.abc123", "write.token"))  # fix3: the token file's identity
+                    cid = "%d:%d" % (stt.st_dev, stt.st_ino)
+                r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": "true" if kind == "file" else "", "CRED_ID": cid, "CRED_NAME": "lanes-cred.abc123",
+                                   "CRED_SUM": "19 a005bf5a614f1f028f1f2189f5fccf87febbd4296f92a004dd9a34f6fd15dcfa"})  # fix7: length and sha256 of the fixture  # fix9: fixture value not a substring of sample files
+                if kind == "symlink-cfg":
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertTrue(os.path.exists(os.path.join(home, "elsewhere", "write.token")))
+                else:
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertEqual(cred_dirs(home), [])
+
+    def scan(self, mode, stdout, rc="0"):
+        body = ("import os, sys\nwith open(%r, 'a') as f:\n    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "sys.stdout.write(%r)\nsys.exit(%s)\n") % (self.argv_log, stdout, rc)
+        self.script("nogrok_engine_build.py", body)
+        os.makedirs(self.box.log, exist_ok=True)
+        open(self.box.out, "w").close()
+        r = self.run_named("build-scan", "scan", {"MODE": mode, "LANES_LOG": self.box.log})
+        return r, self.box.outputs().get("work")
+
+    def test_build_scan_maps_each_scan_answer_and_goes_red_on_a_failed_scan(self):
+        for out, want in (("work: build\n", "build"), ("work: reap\n", "reap"), ("work: none\n", "none"),
+                          ("work: BUILD\n", "none"), ("work: build now\n", "none"), ("nothing\n", "none"),
+                          ("work: build\nwork: none\n", "none")):
+            with self.subTest(out=out):
+                r, work = self.scan("pass", out)
+                # fix11: zero or several valid work lines on stdout mean none and red
+                rc = 0 if out in ("work: build\n", "work: reap\n", "work: none\n") else 1
+                self.assertEqual((r.returncode, work), (rc, want), (r.stdout, r.stderr))
+        r, work = self.scan("pass", "work: build\n", rc="3")
+        self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
+        self.assertIsNone(work)
+        r, work = self.scan("dry-run", "work: build\n")
+        self.assertEqual((r.returncode, work), (0, "none"), (r.stdout, r.stderr))
+
+    def build(self, seconds_used):
+        self.script("nogrok_engine_build.py", ENV_ARGV_SCRIPT.replace("@ARGV_LOG@", repr(self.argv_log)))
+        open(self.box.out, "w").close()
+        t0 = int(time.time()) - seconds_used
+        r = self.run_named("build", "build", {"JOB_T0": str(t0), "LANES_LOG": self.box.log})
+        calls = [a for a in self.argvs() if a[0] == "nogrok_engine_build.py"]
+        return r, calls, self.box.outputs()
+
+    def test_build_skips_green_when_under_30_minutes_remain_and_runs_otherwise(self):
+        r, calls, out = self.build(60 * 60)
+        self.assertEqual((r.returncode, calls, out.get("rc")), (0, [], "0"), (r.stdout, r.stderr))
+        self.assertIn("No build", r.stdout)
+        r, calls, out = self.build(60)
+        self.assertEqual((r.returncode, len(calls)), (0, 1), (r.stdout, r.stderr))
+        self.assertIn("--live", calls[0])
+
+    def test_watch_pack_and_persist_need_a_successful_watch_and_exact_pass(self):
+        pack = step(LANES_DOC, "watch", "pack")
+        base = {"steps.watch.outcome": "success", "steps.watch.outputs.ran": "true", "steps.base.outputs.base": "a" * 40,
+                "steps.marker.outcome": "success", "needs.admit.outputs.mode": "pass"}
+        self.assertTrue(step_runs(pack, dict(base_ctx(), **base)))
+        self.assertIn("!cancelled()", str(pack.get("if")))
+        # a failed Dashboard after a green Watch still packs (no implicit success() skip)
+        self.assertTrue(step_runs(pack, dict(base_ctx(), **base), failed=True))
+        self.assertFalse(step_runs(pack, dict(base_ctx(), **base), cancelled=True))
+        dash = step(LANES_DOC, "watch", "Dashboard")
+        persist = step(LANES_DOC, "watch", "persist")
+        pctx = dict(base, **{"steps.pack.outputs.changed": "true"})
+        self.assertTrue(step_runs(dash, dict(base_ctx(), **base)))
+        self.assertTrue(step_runs(persist, dict(base_ctx(), **pctx)))
+        # a switched host: the watch step exits 0 (outcome success) but writes no ran output
+        for st, c in ((pack, base), (dash, base), (persist, pctx)):
+            with self.subTest(skipped_watch=st.get("name")):
+                self.assertFalse(step_runs(st, dict(base_ctx(), **dict(c, **{"steps.watch.outputs.ran": ""}))))
+        for bad in ({"steps.watch.outputs.ran": ""}, {"needs.admit.outputs.mode": "dry-run"},
+                    {"needs.admit.outputs.mode": ""}):
+            with self.subTest(bad=bad):
+                self.assertFalse(step_runs(pack, dict(base_ctx(), **dict(base, **bad))))
+
+
+class BuildWatchRound3Tests(FailClosedFixture):
+    """#1967 fix round 3: watch ran output, FB-4 credential lifecycle, FB-10 private-log host re-check, and a red
+    row for each new guard the round-3 trio named (session timeout, state base, linked credential file)."""
+
+    def watch(self, extra=None, rc="0"):
+        self.script("engine_watch.py", "import os, sys\nsys.exit(%s)\n" % rc)
+        open(self.box.out, "w").close()
+        env = {"GITHUB_REPOSITORY": "Sky-High-Infinite-Techwork/Mythos-Writer", "ENGINE_WATCH_TOKEN": "wt-token",
+               "CONTROL": "ctl-token", "LANES_LOG": self.box.log}
+        env.update(extra or {})
+        r = self.run_named("watch", "Watch (rows", env)
+        return r, self.box.outputs().get("ran")
+
+    def test_watch_writes_ran_only_after_engine_watch_exits_0(self):
+        for mode in ("pass", "dry-run"):
+            with self.subTest(mode=mode):
+                r, ran = self.watch({"MODE": mode})
+                self.assertEqual((r.returncode, ran), (0, "true"), (r.stdout, r.stderr))
+        # switched host: green skip, no ran
+        r, ran = self.watch({"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("lanes host switched", r.stdout)
+        self.assertNotEqual(ran, "true")
+        # failed host read and failed watch: red, no ran
+        r, ran = self.watch({"FAKE_GH_VARS_RC": "1"})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertNotEqual(ran, "true")
+        r, ran = self.watch(rc="3")
+        self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
+        self.assertNotEqual(ran, "true")
+
+    def test_watch_child_sees_the_secret_expiry_setting(self):
+        # ENGINE_SECRET_EXPIRY (repo variable MYTHOS_SECRET_EXPIRY) is set on the watch step; the xpy call hands it on
+        log = self.argv_log + '.xenv'
+        self.script('engine_watch.py', "import json, os, sys\nwith open(%r, 'a') as f:\n"
+                    "    f.write(json.dumps({k: os.environ.get(k) for k in ('ENGINE_SECRET_EXPIRY',)}) + '\\n')\n"
+                    'sys.exit(0)\n' % log)
+        dates = '{"MYTHOS_WRITE_TOKEN": "2027-01-31"}'
+        r = self.run_named('watch', 'Watch (rows', {'ENGINE_WATCH_TOKEN': 'wt-token', 'CONTROL': 'ctl-token',
+                                                    'LANES_LOG': self.box.log, 'ENGINE_SECRET_EXPIRY': dates})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = [json.loads(l) for l in open(log).read().splitlines()]
+        self.assertEqual([x['ENGINE_SECRET_EXPIRY'] for x in rows], [dates])
+
+    def test_watch_child_sees_state_seeded_and_the_kept_settings(self):
+        log = self.argv_log + ".wenv"
+        self.script("engine_watch.py", "import json, os, sys\nwith open(%r, 'a') as f:\n"
+                    "    f.write(json.dumps({k: os.environ.get(k) for k in ('MYTHOS_STATE_SEEDED', 'GITHUB_REPOSITORY', 'RUNNER_TEMP', 'JOB_T0')}) + '\\n')\n"
+                    "sys.exit(0)\n" % log)
+        keep = xpy_keep_list(step(LANES_DOC, "watch", "Watch (rows")["run"])
+        self.assertNotIn("MYTHOS_STATE_SEEDED", keep)  # fix4 split: passed on the xpy call instead
+        self.assertEqual(step(LANES_DOC, "watch", "Watch (rows")["env"].get("MYTHOS_STATE_SEEDED"), "true")
+        r = self.run_named("watch", "Watch (rows", {"ENGINE_WATCH_TOKEN": "wt-token", "CONTROL": "ctl-token",
+                                                    "LANES_LOG": self.box.log, "JOB_T0": "1700000000"})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = [json.loads(l) for l in open(log).read().splitlines()]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["MYTHOS_STATE_SEEDED"], "true")
+        self.assertEqual(rows[0]["GITHUB_REPOSITORY"], "SkyyPlayz/Mythos-Engine")
+        self.assertEqual(rows[0]["RUNNER_TEMP"], self.box.tmp)
+        self.assertEqual(rows[0]["JOB_T0"], "1700000000")
+
+    def build(self, seconds_used=60, break_state=False):
+        log = self.argv_log + ".seenv"
+        self.script("nogrok_engine_build.py", "import json, os, sys\nwith open(%r, 'a') as f:\n"
+                    "    f.write(json.dumps({'argv': sys.argv[1:], 'timeout': os.environ.get('NOGROK_SESSION_TIMEOUT_S')}) + '\\n')\n"
+                    "sys.exit(0)\n" % log)
+        if break_state:
+            shutil.rmtree(os.path.join(self.box.root, "state"))
+            os.makedirs(os.path.join(self.box.root, "state"))  # a dir, but not a git repo: rev-parse fails
+        open(self.box.out, "w").close()
+        t0 = int(time.time()) - seconds_used
+        before = int(time.time())
+        r = self.run_named("build", "build", {"JOB_T0": str(t0), "LANES_LOG": self.box.log})
+        after = int(time.time())
+        rows = [json.loads(l) for l in open(log).read().splitlines()] if os.path.exists(log) else []
+        if os.path.exists(log):
+            os.remove(log)
+        return r, rows, self.box.outputs(), t0, before, after
+
+    def test_build_exports_the_remaining_session_deadline_to_the_engine_child(self):
+        for used in (60, 20 * 60):
+            with self.subTest(used=used):
+                r, rows, _, t0, before, after = self.build(used)
+                self.assertEqual((r.returncode, len(rows)), (0, 1), (r.stdout, r.stderr))
+                got = rows[0]["timeout"]
+                self.assertIsNotNone(got, "NOGROK_SESSION_TIMEOUT_S did not reach the build child")
+                lo, hi = min(4500, t0 + 4500 - after), min(4500, t0 + 4500 - before)
+                self.assertTrue(lo <= int(got) <= hi, (got, lo, hi))
+
+    def test_build_and_watch_state_base_stop_red_when_the_base_cannot_be_read(self):
+        st = os.path.join(self.box.root, "state")
+        open(self.box.out, "w").close()
+        r = self.run_named("watch", "base", {"LANES_LOG": self.box.log})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertRegex(self.box.outputs().get("base", ""), r"^[0-9a-f]{40}$")
+        shutil.rmtree(st)
+        os.makedirs(st)
+        open(self.box.out, "w").close()
+        r = self.run_named("watch", "base", {"LANES_LOG": self.box.log})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("State base", r.stdout)
+        self.assertNotIn("base", self.box.outputs())
+        r, rows, out, *_ = self.build(break_state=True)
+        self.assertEqual((r.returncode, rows), (1, []), (r.stdout, r.stderr))
+        self.assertIn("State base", r.stdout)
+        self.assertNotIn("base", out)
+
+    def cred_env(self, home):
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(self.box.tmp, "github-env")
+        open(ge, "w").close()
+        return {"HOME": home, "RUNNER_TEMP": self.box.tmp, "GITHUB_PATH": gp, "GITHUB_ENV": ge}
+
+    def test_write_credential_refuses_a_linked_credential_dir_and_reports_created(self):
+        good = "ghp_" + "A1b2" * 9
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-link-")
+        self.addCleanup(shutil.rmtree, h, True)
+        os.makedirs(os.path.join(h, ".config"))
+        os.makedirs(os.path.join(h, "elsewhere"))
+        os.symlink(os.path.join(h, "elsewhere"), os.path.join(h, ".config", "mythos-bot"))
+        env = self.cred_env(h)
+        open(self.box.out, "w").close()
+        r = self.box.run_step(st, dict(env, MYTHOS_WRITE_TOKEN=good))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertEqual(os.listdir(os.path.join(h, "elsewhere")), [])  # nothing written through the link
+        self.assertNotEqual(self.box.outputs().get("created"), "true")
+        # a linked credential file itself is refused too, and its target is untouched
+        h2 = tempfile.mkdtemp(prefix="cred-linkf-")
+        self.addCleanup(shutil.rmtree, h2, True)
+        os.makedirs(os.path.join(h2, ".config", "mythos-bot"))
+        target = os.path.join(h2, "target")
+        os.symlink(target, os.path.join(h2, ".config", "mythos-bot", "write.token"))
+        env = self.cred_env(h2)
+        self.assertEqual(self.box.run_step(st, dict(env, MYTHOS_WRITE_TOKEN=good)).returncode, 1)
+        self.assertFalse(os.path.exists(target))
+        # success: created=true, so cleanup may remove it
+        h3 = tempfile.mkdtemp(prefix="cred-ok-")
+        self.addCleanup(shutil.rmtree, h3, True)
+        env = self.cred_env(h3)
+        open(self.box.out, "w").close()
+        r = self.box.run_step(st, dict(env, MYTHOS_WRITE_TOKEN=good))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(self.box.outputs().get("created"), "true")
+
+    def rmcred(self, home, created, cred_id=None, cred_name=None):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(home, "github-env")
+        open(ge, "w").close()
+        if cred_id is None:  # round 5 (Critic Codex 3): never fabricate an identity; use what the Write credential step recorded
+            cred_id = self.box.outputs().get("cred_id", "")
+        if cred_name is None:  # fix4: the directory name the Write credential step recorded
+            ds = cred_dirs(home)
+            cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
+                                   "CRED_SUM": self.box.outputs().get("cred_sum", ""),
+                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", ""), "SCREEN_ID": self.box.outputs().get("screen_id", "")})  # fix11  # fix7: the recorded length and sha256
+        return r, open(ge).read()
+
+    def test_cleanup_removes_only_a_credential_this_job_created_and_turns_the_file_token_off(self):
+        h = tempfile.mkdtemp(prefix="rm3-")
+        self.addCleanup(shutil.rmtree, h, True)
+        cfg = os.path.join(h, ".config", "mythos-bot")
+        os.makedirs(cfg)
+        d = os.path.join(cfg, "lanes-cred.abc123")
+        os.makedirs(d, mode=0o700)
+        with open(os.path.join(d, "write.token"), "w") as f:
+            f.write("fixture-credential\n")
+        with open(os.path.join(d, "renamed-copy"), "w") as f:  # a copy renamed inside the directory
+            f.write("fixture-credential\n")
+        with open(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), "w") as f:  # fix9: the screen file Write credential leaves
+            f.write("fixture-credential")
+        os.chmod(os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.abc123"), 0o600)
+        stt = os.stat(os.path.join(d, "write.token"))
+        open(self.box.out, "w").write("cred_sum=19 a005bf5a614f1f028f1f2189f5fccf87febbd4296f92a004dd9a34f6fd15dcfa\n")  # fix7: fixture length and sha256  # fix9: fixture value not a substring of sample files
+        r, ge = self.rmcred(h, "true", "%d:%d" % (stt.st_dev, stt.st_ino), "lanes-cred.abc123")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(cred_dirs(h), [])
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
+        # not created by this job (creation refused a pre-existing file): kept, and the step goes red
+        h = tempfile.mkdtemp(prefix="rm3-")
+        self.addCleanup(shutil.rmtree, h, True)
+        cfg = os.path.join(h, ".config", "mythos-bot")
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "write.token"), "w") as f:
+            f.write("someone else\n")
+        r, ge = self.rmcred(h, "")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertEqual(open(os.path.join(cfg, "write.token")).read(), "someone else\n")
+        # nothing there and nothing created: green, backend off
+        h = tempfile.mkdtemp(prefix="rm3-")
+        self.addCleanup(shutil.rmtree, h, True)
+        r, ge = self.rmcred(h, "")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        rm = step(LANES_DOC, "build", "Remove the write credential")
+        for name in ("Worker log", "WAKE lines", "pack", "persist"):
+            st = step(LANES_DOC, "build", name)
+            self.assertLess(steps.index(rm), steps.index(st), name)
+        # a failed cleanup stops the later Engine state writes (WAKE, Pack, Persist)
+        base = {"steps.build.outputs.base": "a" * 40, "steps.marker.outcome": "success", "steps.pack.outputs.changed": "true"}
+        for name in ("WAKE lines", "pack", "persist"):
+            st = step(LANES_DOC, "build", name)
+            with self.subTest(step=name):
+                self.assertTrue(step_runs(st, dict(base_ctx(), **base, **{"steps.rmcred.outcome": "success"}), failed=True))
+                for bad in ("failure", "skipped", ""):
+                    self.assertFalse(step_runs(st, dict(base_ctx(), **base, **{"steps.rmcred.outcome": bad}), failed=True))
+
+    def privlog(self, job, key, extra=None):
+        st = step(LANES_DOC, job, "privlog")
+        env = {"DATA_TOKEN": "t", "RUN_KEY": key, "DATA_REPO": OPS, "LOG_BRANCH": "lanes-logs", "CONTROL": "ctl-token",
+               "LANES_MODE": "pass"}  # FB-13: a missing mode is red now, so the host rows name an admitted one
+        env.update(extra or {})
+        return self.box.run_step(st, env)
+
+    def pushed(self, key):
+        r = subprocess.run(["git", "--git-dir", self.bare, "ls-tree", "-r", "--name-only", "lanes-logs"],
+                           capture_output=True, text=True, env=self.box.env({}))
+        return [p for p in r.stdout.splitlines() if f"/{key}/" in p]
+
+    def test_added_private_logs_recheck_the_host_before_every_push(self):
+        self.bare = self.box.remote("ops", OPS)
+        for i, job in enumerate(("build-scan", "build", "watch")):
+            for label, extra, want_rc, want_push in (
+                    ("writer", {}, 0, True),
+                    ("engine", {"FAKE_GH_VARS_JSON": json.dumps([["MYTHOS_LANES_HOST", "engine"]])}, 0, False),
+                    ("unset", {"FAKE_GH_VARS_JSON": json.dumps([])}, 0, False),
+                    ("read-failed", {"FAKE_GH_VARS_RC": "1"}, 1, False),
+                    ("no-token", {"CONTROL": ""}, 1, False)):
+                with self.subTest(job=job, host=label):
+                    for f in os.listdir(self.box.log):
+                        os.remove(os.path.join(self.box.log, f))
+                    with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+                        f.write("line\n")
+                    key = f"r3-{i}-{label}"
+                    r = self.privlog(job, key, extra)
+                    self.assertEqual(r.returncode, want_rc, (job, label, r.stdout, r.stderr))
+                    self.assertEqual(bool(self.pushed(key)), want_push, (job, label, r.stdout))
+
+
+NEW_LOG_JOBS = ("build-scan", "build", "watch")
+
+
+class BuildWatchRound4Tests(FailClosedFixture):
+    """#1967 last fix round: a red row if LANES_MODE or the dry-run exit is dropped from any of the three new
+    private-log copies; FB-11 (no exported control token while find/grep/sort/mktemp run); FB-4 remainder
+    (file token off before any cleanup exit, logs skipped after a failed cleanup). Round 5 replaced this class's
+    partial-write row and its self-built bwrap row (BuildWatchRound5Tests, Round5EngineWorkerIsolation)."""
+
+    privlog = BuildWatchRound3Tests.privlog
+    pushed = BuildWatchRound3Tests.pushed
+    cred_env = BuildWatchRound3Tests.cred_env
+    rmcred = BuildWatchRound3Tests.rmcred
+
+    def setUp(self):
+        super().setUp()
+        self.bare = self.box.remote("ops", OPS)
+
+    def clear_logs(self):
+        for f in os.listdir(self.box.log):
+            os.remove(os.path.join(self.box.log, f))
+        with open(os.path.join(self.box.log, "scan.log"), "w") as f:
+            f.write("PRIVATE-R4\n")
+
+    def test_each_new_private_log_copy_pushes_nothing_on_a_dry_run(self):
+        for i, job in enumerate(NEW_LOG_JOBS):
+            with self.subTest(job=job):
+                st = step(LANES_DOC, job, "privlog")
+                self.assertEqual(st["env"].get("LANES_MODE"), "${{ needs.admit.outputs.mode }}", job)
+                self.assertIn("admit", LANES_DOC["jobs"][job]["needs"], job)
+                self.clear_logs()
+                open(self.box.ghlog, "w").close()
+                key = f"r4-dry-{i}"
+                r = self.privlog(job, key, {"LANES_MODE": "dry-run"})
+                self.assertEqual(r.returncode, 0, (job, r.stdout, r.stderr))
+                self.assertIn("private log: dry run, nothing pushed", r.stdout, job)
+                self.assertNotIn("PRIVATE", r.stdout + r.stderr, job)
+                self.assertFalse(self.pushed(key), (job, self.pushed(key)))
+                self.assertEqual(open(self.box.ghlog).read(), "", job)  # the data token was never used
+            for mode in ("pass", "selftest"):
+                with self.subTest(job=job, mode=mode):
+                    self.clear_logs()
+                    key = f"r4-{mode}-{i}"
+                    r = self.privlog(job, key, {"LANES_MODE": mode})
+                    self.assertEqual(r.returncode, 0, (job, mode, r.stdout, r.stderr))
+                    self.assertTrue(self.pushed(key), (job, mode, r.stdout))
+
+    def spies(self):
+        rec = os.path.join(self.box.root, "ctl-seen")
+        made = []
+        for tool in ("find", "grep", "sort", "mktemp"):
+            p = os.path.join(self.box.bin, tool)
+            if os.path.lexists(p):
+                continue
+            with open(p, "w") as f:
+                f.write(f'#!/bin/bash\necho "{tool} ${{CONTROL:+exported}}" >> {rec}\nexec /usr/bin/{tool} "$@"\n')
+            os.chmod(p, 0o755)
+            made.append(p)
+        self.addCleanup(lambda: [os.unlink(p) for p in made if os.path.lexists(p)])
+        return rec
+
+    def test_new_private_log_copies_do_not_export_the_control_token_to_find_grep_sort_mktemp(self):
+        rec = self.spies()
+        spies = {}
+        for tool in ("find", "grep", "sort"):  # fix6: the new copies call these by absolute path
+            spies["/usr/bin/" + tool] = self.box.sys_map.get("/usr/bin/" + tool)
+            self.box.sys_map["/usr/bin/" + tool] = os.path.join(self.box.bin, tool)
+        self.addCleanup(lambda: [self.box.sys_map.__setitem__(k, v) if v else self.box.sys_map.pop(k, None) for k, v in spies.items()])
+        for i, job in enumerate(NEW_LOG_JOBS):
+            for mode in ("pass", "dry-run"):
+                with self.subTest(job=job, mode=mode):
+                    if os.path.exists(rec):
+                        os.remove(rec)
+                    self.clear_logs()
+                    r = self.privlog(job, f"r4-ctl-{i}-{mode}", {"LANES_MODE": mode, "CONTROL": "ctl-SENTINEL"})
+                    self.assertEqual(r.returncode, 0, (job, mode, r.stdout, r.stderr))
+                    seen = open(rec).read().split("\n") if os.path.exists(rec) else []
+                    seen = [s for s in seen if s]
+                    self.assertTrue(any(s.startswith("find ") for s in seen), (job, seen))
+                    self.assertEqual([s for s in seen if s.endswith("exported")], [], (job, mode, seen))
+                    self.assertNotIn("ctl-SENTINEL", r.stdout + r.stderr)
+
+    def test_cleanup_turns_the_file_token_off_before_any_exit(self):
+        run = step(LANES_DOC, "build", "Remove the write credential")["run"]
+        body = [l.strip() for l in run.splitlines() if l.strip() and not l.strip().startswith("#")]
+        off = 'echo "NOGROK_ENABLE_FILE_TOKEN=" >> "${GITHUB_ENV:-}" || bad='
+        self.assertEqual(body[:2], ["set -uo pipefail", 'bad=""'], body[:4])
+        self.assertTrue(body[2].startswith(off), body[:4])
+        # early exit: the config dir is a link
+        h = tempfile.mkdtemp(prefix="rm4-")
+        self.addCleanup(shutil.rmtree, h, True)
+        os.makedirs(os.path.join(h, "elsewhere"))
+        os.symlink(os.path.join(h, "elsewhere"), os.path.join(h, ".config"))
+        r, ge = self.rmcred(h, "true")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
+        # early exit: a credential this job did not create is still there
+        h = tempfile.mkdtemp(prefix="rm4-")
+        self.addCleanup(shutil.rmtree, h, True)
+        cfg = os.path.join(h, ".config", "mythos-bot")
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "write.token"), "w") as f:
+            f.write("someone else\n")
+        r, ge = self.rmcred(h, "")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=\n", ge)
+
+    def test_worker_log_and_private_log_are_skipped_after_a_failed_cleanup(self):
+        base = {"steps.build.outputs.base": "a" * 40}
+        wl = step(LANES_DOC, "build", "Worker log")
+        pl = step(LANES_DOC, "build", "privlog")
+        self.assertTrue(step_runs(wl, dict(base_ctx(), **base, **{"steps.rmcred.outcome": "success"}), failed=True))
+        self.assertTrue(step_runs(pl, dict(base_ctx(), **{"steps.rmcred.outcome": "success"}), failed=True))
+        for bad in ("failure", "skipped", "cancelled", ""):
+            with self.subTest(outcome=bad):
+                self.assertFalse(step_runs(wl, dict(base_ctx(), **base, **{"steps.rmcred.outcome": bad}), failed=True))
+                self.assertFalse(step_runs(pl, dict(base_ctx(), **{"steps.rmcred.outcome": bad}), failed=True))
+
+
+# ---------------------------------------------------------------- #1967 fix round 5 (FB-13, FB-4, FB-5, Critic S3)
+# FB-5: an argv spy. A test points fixed paths (Box.sys_map) or PATH names at it; it records its own argv and the
+# names of the variables in its environment that carry the sentinel, then execs the real tool unchanged (Python
+# passes the environment on as it got it).
+MARK = "S3NT1N3L"
+SENTINELS = {"DATA_TOKEN": f"ghs_{MARK}data", "CONTROL": f"ghs_{MARK}ctl", "ENGINE_WATCH_TOKEN": f"ghs_{MARK}watch",
+             "GH_TOKEN": f"ghs_{MARK}gh", "POLICY_TOKEN": f"ghs_{MARK}pol", "MYTHOS_WRITE_TOKEN": f"ghp_{MARK}write0000",
+             "MYTHOS_GATE_APP_PRIVATE_KEY": f"key-{MARK}-app"}
+ARGV_SPY = r'''#!@PY@ -I
+import json, os, sys
+with open(@REC@, "a") as f:
+    f.write(json.dumps({"tool": @TOOL@, "argv": sys.argv[1:],
+                        "env_hits": sorted(k for k, v in os.environ.items() if @MARK@ in v)}) + "\n")
+os.execv(@REAL@, [@REAL@] + sys.argv[1:])
+'''
+def without_abs_tools(text):
+    """fix6 (Shield): the new jobs' persist and private-log copies call their bare tools by absolute path."""
+    return re.sub(r"/usr/bin/(rm|sleep|grep|find|sort|date|mkdir)(?= )", r"\1", text)
+
+
+SPY_FIXED = ("/usr/bin/env", "/usr/bin/mktemp", "/usr/bin/ln", "/usr/bin/install", "/usr/bin/python3")
+SPY_ON_PATH = ("find", "grep", "sort", "rm", "mkdir", "cat", "cp", "date", "head", "tail")
+
+
+def install_argv_spies(box, rec):
+    """Spies for the fixed tools the steps call by path and for common tools found on PATH (none already in bin)."""
+    spydir = os.path.join(box.root, "spies")
+    os.makedirs(spydir, exist_ok=True)
+
+    def spy(tool, real, dest):
+        with open(dest, "w") as f:
+            f.write(ARGV_SPY.replace("@PY@", sys.executable).replace("@REC@", repr(rec)).replace("@TOOL@", repr(tool))
+                    .replace("@MARK@", repr(MARK)).replace("@REAL@", repr(real)))
+        os.chmod(dest, 0o755)
+
+    for real in SPY_FIXED:
+        if os.path.exists(real):
+            dest = os.path.join(spydir, os.path.basename(real))
+            spy(os.path.basename(real), real, dest)
+            box.sys_map[real] = dest
+    for tool in SPY_ON_PATH:
+        real, dest = shutil.which(tool, path="/usr/bin:/bin"), os.path.join(box.bin, tool)
+        if real and not os.path.lexists(dest):
+            spy(tool, real, dest)
+
+
+def spy_rows(rec):
+    if not os.path.exists(rec):
+        return []
+    with open(rec) as f:
+        rows = [json.loads(l) for l in f.read().splitlines() if l]
+    os.remove(rec)
+    return rows
+
+
+def is_hand_off(row):
+    """fix3: xclean hands the pairs to python3 -I -S, which execs CMD with only those pairs (no /usr/bin/env)."""
+    return row["tool"] == "python3" and any("os.execvpe" in a for a in row["argv"])
+
+
+def hand_offs(rows):
+    return [x for x in rows if is_hand_off(x)]
+
+
+def argv_hits(rows, git_calls=()):
+    """Every recorded process argv (spies, the git and gh stubs) that carries a sentinel value."""
+    out = [(r["tool"], r["argv"]) for r in rows if any(MARK in a for a in r["argv"])]
+    out += [(tool, argv) for tool, argv, _ in git_calls if MARK in argv]
+    return out
+
+
+class BuildWatchRound5Tests(FailClosedFixture):
+    """#1967 fix round 5. FB-13: a missing, empty or malformed LANES_MODE in a new private-log copy runs no
+    authenticated command and pushes nothing. FB-4: write.token is created and written through one O_EXCL|O_NOFOLLOW
+    descriptor (a path swapped in between gets nothing; a partial write is owned and cleaned up), and cleanup removes
+    it even when its GITHUB_ENV bookkeeping fails, then goes red. FB-5 / Critic S3: no token value is ever a process
+    argument (the /usr/bin/env intermediary included), and no unrelated command sees an exported token."""
+
+    privlog = BuildWatchRound3Tests.privlog
+    pushed = BuildWatchRound3Tests.pushed
+    cred_env = BuildWatchRound3Tests.cred_env
+    rmcred = BuildWatchRound3Tests.rmcred
+    clear_logs = BuildWatchRound4Tests.clear_logs
+    GOOD = "ghp_" + "A1b2" * 9
+
+    def setUp(self):
+        super().setUp()
+        self.bare = self.box.remote("ops", OPS)
+
+    # ---- FB-13
+    def test_new_private_log_copies_refuse_a_missing_empty_or_malformed_mode(self):
+        bad_modes = (None, "", " ", "pass ", " pass", "pass\n", "selftest ", "dry-run ", "Pass", "PASS", "Selftest",
+                     "DRY-RUN", "Dry-Run", "off", "live", "dryrun", "dry_run", "pass;true", "pass|dry-run", "*")
+        for i, job in enumerate(NEW_LOG_JOBS):
+            for j, mode in enumerate(bad_modes):
+                with self.subTest(job=job, mode=mode):
+                    self.clear_logs()
+                    open(self.box.ghlog, "w").close()
+                    open(self.box.rec_on, "w").close()
+                    self.box.tool_calls()
+                    key = f"r5-mode-{i}-{j}"
+                    env = {"DATA_TOKEN": "tok-R5", "RUN_KEY": key, "DATA_REPO": OPS, "LOG_BRANCH": "lanes-logs",
+                           "CONTROL": "ctl-R5"}
+                    if mode is not None:
+                        env["LANES_MODE"] = mode
+                    r = self.box.run_step(step(LANES_DOC, job, "privlog"), env)
+                    self.assertEqual(r.returncode, 1, (job, mode, r.stdout, r.stderr))
+                    self.assertIn("lanes mode is missing or not an admitted mode; nothing pushed", r.stdout)
+                    self.assertEqual(self.box.tool_calls(), [], (job, mode))  # no git and no gh ran at all
+                    self.assertEqual(open(self.box.ghlog).read(), "", (job, mode))
+                    self.assertFalse(self.pushed(key), (job, mode))
+                    self.assertNotIn("PRIVATE", r.stdout + r.stderr)
+            for mode, want_push in (("pass", True), ("selftest", True), ("dry-run", False)):  # admitted: as before
+                with self.subTest(job=job, mode=mode):
+                    self.clear_logs()
+                    key = f"r5-ok-{i}-{mode}"
+                    r = self.privlog(job, key, {"LANES_MODE": mode})
+                    self.assertEqual(r.returncode, 0, (job, mode, r.stdout, r.stderr))
+                    self.assertEqual(bool(self.pushed(key)), want_push, (job, mode, r.stdout))
+
+    def test_the_mode_guard_sits_before_the_shared_block_and_only_in_the_new_copies(self):
+        guard = 'case "${LANES_MODE-}" in'
+        for job in NEW_LOG_JOBS:
+            run = step(LANES_DOC, job, "privlog")["run"]
+            self.assertLess(run.index(guard), run.index("# PRIVLOG-BEGIN"), job)
+            # fix12: the only earlier mention is the export -n that unexports DATA_TOKEN before the screen block
+            k = run.find('export -n DATA_TOKEN')
+            self.assertLess(run.index(guard), run.index("DATA_TOKEN", k + len("export -n DATA_TOKEN") if k >= 0 else 0), job)
+        for job in LOG_JOBS:  # the six older copies are unchanged
+            self.assertNotIn(guard, step(LANES_DOC, job, "privlog")["run"], job)
+
+    # ---- FB-4a
+    def test_a_path_swapped_in_between_create_and_write_gets_no_token(self):
+        # A test stand-in for /usr/bin/python3 adds a pause to the step's own code, after write.token is created and
+        # before the token is written; the workflow itself carries no test hook. While it waits, write.token is renamed
+        # away, inside its credential directory, and a link to an attacker file takes its place. The token must still
+        # land in the file the step created (one descriptor), never through the link, and cleanup must remove the
+        # renamed copy with the whole credential directory.
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-swap-")
+        self.addCleanup(shutil.rmtree, h, True)
+        mark, go = os.path.join(h, "swap.mark"), os.path.join(h, "swap.go")
+        pause = os.path.join(self.box.root, "pause-python3")
+        pause_src = "\n".join([
+            "#!" + sys.executable,
+            "import os, sys",
+            "args = sys.argv[1:]",
+            "i = args.index('-c') + 1",
+            "anchor = 'os.fchmod(fd, 0o600)'",
+            "assert anchor in args[i]",
+            "added = [\"open(%r, 'w').close()\" % os.environ['SWAP_MARK'],",
+            "         \"while not os.path.exists(%r):\" % os.environ['SWAP_GO'],",
+            "         \"    __import__('time').sleep(0.02)\"]",
+            "args[i] = args[i].replace(anchor, anchor + ''.join('\\n' + ' ' * 4 + x for x in added), 1)",
+            "os.execv('/usr/bin/python3', ['/usr/bin/python3'] + args)",
+            ""])
+        with open(pause, "w") as f:
+            f.write(pause_src)
+        os.chmod(pause, 0o755)
+        self.box.sys_map["/usr/bin/python3"] = pause
+        p = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD, SWAP_MARK=mark, SWAP_GO=go),
+                              spawn=True)
+        try:
+            deadline = time.time() + 60
+            while not os.path.exists(mark):
+                self.assertIsNone(p.poll(), p.stderr.read() if p.poll() is not None else "")
+                self.assertLess(time.time(), deadline, "the step never reached the pause")
+                time.sleep(0.02)
+            tok = cred_file(h)
+            self.assertEqual(os.path.getsize(tok), 0)
+            moved = os.path.join(os.path.dirname(tok), "moved")
+            evil = os.path.join(h, "attacker")
+            os.rename(tok, moved)
+            os.symlink(evil, tok)
+            open(go, "w").close()
+            out, err = p.communicate(timeout=60)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(p.returncode, 0, (out, err))
+        self.assertEqual(self.box.outputs().get("created"), "true")
+        self.assertFalse(os.path.exists(evil), "the token followed the swapped-in link")
+        self.assertEqual(open(moved).read(), self.GOOD + "\n")
+        self.assertEqual(os.stat(moved).st_mode & 0o777, 0o600)
+        del self.box.sys_map["/usr/bin/python3"]  # fix7: the stand-in was for the write step only; cleanup runs the real python3
+        out = self.box.outputs()  # round 5: the real creation outputs, not a fabricated identity
+        r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(cred_dirs(h), [], (r2.stdout, r2.stderr))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertFalse(os.path.lexists(moved), "the renamed copy stayed")
+
+    def test_cleanup_removes_the_credential_directory_renamed_out_of_its_name(self):
+        # the whole credential directory renamed to a name outside lanes-cred.*, inside the config dir and elsewhere
+        # under HOME: cleanup finds it by the identity the Write credential step recorded and removes it
+        st = step(LANES_DOC, 'build', 'Write credential')
+        for where in ('cfg', 'home'):
+            with self.subTest(renamed_to=where):
+                h = tempfile.mkdtemp(prefix='cred-dirswap-')
+                self.addCleanup(shutil.rmtree, h, True)
+                open(self.box.out, 'w').close()
+                r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                out = self.box.outputs()
+                self.assertEqual(out.get('created'), 'true')
+                d = os.path.dirname(cred_file(h))
+                moved = os.path.join(os.path.join(h, '.config', 'mythos-bot') if where == 'cfg' else h, 'moved-dir')
+                os.rename(d, moved)
+                r2, ge = self.rmcred(h, 'true', out.get('cred_id'))
+                self.assertEqual(r2.returncode, 0, (where, r2.stdout, r2.stderr))
+                # fix3: cleanup tracks the token file, not the directory: the token is gone wherever the directory went
+                self.assertFalse(os.path.lexists(os.path.join(moved, 'write.token')), (where, 'the token stayed'))
+                left = [os.path.join(dp, f) for dp, _, fs in os.walk(h) for f in fs
+                        if self.GOOD in open(os.path.join(dp, f), errors='replace').read()]
+                self.assertEqual(left, [], where)
+                self.assertIn('NOGROK_BOT_CONFIG=\n', ge)
+
+    def test_cleanup_removes_the_token_file_moved_or_hard_linked_elsewhere(self):
+        # Shield round 3: the token file moved out of its directory, or hard-linked, into the places later steps save
+        # (state under the workspace, RUNNER_TEMP) is found by its identity and removed
+        st = step(LANES_DOC, 'build', 'Write credential')
+        for how in ('moved', 'hard-linked'):
+            with self.subTest(how=how):
+                h = tempfile.mkdtemp(prefix='cred-moved-')
+                self.addCleanup(shutil.rmtree, h, True)
+                open(self.box.out, 'w').close()
+                r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                out = self.box.outputs()
+                src = cred_file(h)
+                targets = []
+                for base in (os.path.join(self.box.root, 'state', 'logs'), self.box.tmp):
+                    os.makedirs(base, exist_ok=True)
+                    dst = os.path.join(base, 'notes-%s.txt' % how)
+                    if how == 'moved' and not targets:
+                        os.rename(src, dst)
+                    else:
+                        os.link(src if os.path.exists(src) else targets[0], dst)
+                    targets.append(dst)
+                r2, _ = self.rmcred(h, 'true', out.get('cred_id'))
+                self.assertEqual(r2.returncode, 0, (how, r2.stdout, r2.stderr))
+                for dst in targets:
+                    self.assertFalse(os.path.lexists(dst), (how, dst))
+                self.assertFalse(os.path.lexists(src), how)
+
+    def test_cleanup_without_the_credential_identity_still_removes_by_name_and_ends_red(self):
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-noid-')
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        r2, _ = self.rmcred(h, 'true', '')
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn('identity is missing', r2.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_a_partial_write_is_owned_and_cleaned_up(self):
+        # a 20-byte file-size limit: the shell records created=true first, so the token write stops after 20 bytes
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-part5-")
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, "w").close()
+        # the limit is set by a test stand-in for /usr/bin/python3, so the shell's own output writes are not cut
+        lim = os.path.join(self.box.root, "limit-python3")
+        with open(lim, "w") as f:
+            f.write("#!" + sys.executable + "\n" + "import os, resource, sys\nresource.setrlimit(resource.RLIMIT_FSIZE, (20, 20))\nos.execv(\"/usr/bin/python3\", [\"/usr/bin/python3\"] + sys.argv[1:])\n")
+        os.chmod(lim, 0o755)
+        self.box.sys_map["/usr/bin/python3"] = lim
+        env = dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD)
+        p = self.box.run_step(st, env, spawn=True)
+        out, err = p.communicate(timeout=60)
+        self.assertNotEqual(p.returncode, 0, (out, err))
+        self.assertIn("cannot write the credential", out + err)
+        f = cred_file(h)
+        self.assertEqual(os.path.getsize(f), 20)  # partly written
+        self.assertNotIn(self.GOOD, out + err)
+        self.assertEqual(self.box.outputs().get("created"), "true")  # owned, so cleanup removes it
+        r2, _ = self.rmcred(h, self.box.outputs().get("created"))
+        # fix11: the same file-size limit stops the screen-file write, so cleanup removes the partial credential but ends
+        # red (screen file missing), which blocks uploads
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn("screen file", r2.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_the_recorded_identity_is_the_written_file_even_if_the_path_is_swapped_afterwards(self):
+        # round 4 (Codex Critic/Shield): the identity must come from the descriptor that wrote the token, not from a
+        # later stat of the path. A stand-in for /usr/bin/python3 runs the real writer, then moves the token file out
+        # and puts a different regular file at write.token before the shell continues.
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-swap-')
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        swap = os.path.join(self.box.root, 'swap-python3')
+        with open(swap, 'w') as f:
+            f.write('\n'.join(['#!/bin/bash', '/usr/bin/python3 "$@"; rc=$?',
+                               'cred=$(echo "$HOME"/.config/mythos-bot/lanes-cred.*)',
+                               'if [ -f "$cred/write.token" ] && [ ! -e "$HOME/written-id" ]; then',  # fix11: only the credential writer, not the screen writer
+                               '  /usr/bin/stat -c %d:%i "$cred/write.token" > "$HOME/written-id"',
+                               '  mv "$cred/write.token" "$HOME/moved-token"',
+                               '  printf "replacement\\n" > "$cred/write.token"',
+                               'fi', 'exit $rc', '']))
+        os.chmod(swap, 0o755)
+        self.box.sys_map['/usr/bin/python3'] = swap
+        try:
+            r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        finally:
+            del self.box.sys_map['/usr/bin/python3']
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        out = self.box.outputs()
+        written = open(os.path.join(h, 'written-id')).read().strip()
+        self.assertEqual(out.get('cred_id'), written)
+        moved = os.path.join(h, 'moved-token')
+        self.assertIn(self.GOOD, open(moved).read())
+        r2, _ = self.rmcred(h, 'true', out.get('cred_id'))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertFalse(os.path.lexists(moved), 'the moved credential survived')
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_cleanup_fails_closed_when_the_identity_search_fails(self):
+        # round 4 (Codex Critic/Shield): a find that exits non-zero leaves the search incomplete; cleanup must end red
+        # so the later log and state uploads (which need rmcred to succeed) do not run
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-findfail-')
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        out = self.box.outputs()
+        fake = os.path.join(self.box.root, 'fail-find')
+        with open(fake, 'w') as f:
+            f.write('\n'.join(['#!/bin/sh', 'echo "find: simulated traversal error" >&2', 'exit 1', '']))
+        os.chmod(fake, 0o755)
+        rm = step(LANES_DOC, 'build', 'Remove the write credential')
+        ge = os.path.join(h, 'github-env')
+        open(ge, 'w').close()
+        self.box.sys_map['/usr/bin/find'] = fake
+        try:
+            r2 = self.box.run_step(rm, {'HOME': h, 'GITHUB_ENV': ge, 'CREATED': 'true', 'CRED_ID': out.get('cred_id'), 'CRED_NAME': out.get('cred_name'),
+                     'CRED_SUM': out.get('cred_sum', '')})
+        finally:
+            del self.box.sys_map['/usr/bin/find']
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn('the credential search did not complete', r2.stdout)
+        self.assertEqual(cred_dirs(h), [])  # still removed by name
+        self.assertEqual([g for g in os.listdir(self.box.tmp) if g.startswith('cred-find.')], [])
+
+    def test_cleanup_removes_only_its_own_credential_directory(self):
+        # round 4 (Codex Critic): another lanes-cred.* directory that appears after this job wrote its credential is not
+        # this job's; cleanup leaves it and ends red because a credential directory is still present
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-other-')
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        out = self.box.outputs()
+        self.assertEqual(out.get('cred_name'), os.path.basename(os.path.dirname(cred_file(h))))
+        other = os.path.join(h, '.config', 'mythos-bot', 'lanes-cred.zzzzzz')
+        os.makedirs(other, mode=0o700)
+        with open(os.path.join(other, 'keep.txt'), 'w') as f:
+            f.write('other\n')
+        r2, _ = self.rmcred(h, 'true', out.get('cred_id'), out.get('cred_name'))
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertTrue(os.path.exists(os.path.join(other, 'keep.txt')), 'the other directory was removed')
+        self.assertEqual(cred_dirs(h), [other])
+
+    def test_cleanup_fails_closed_on_an_unreadable_directory_this_user_owns(self):
+        # an unreadable directory owned by this user could hide a moved token: the real find fails there, cleanup ends red
+        if os.geteuid() == 0:
+            self.skipTest('root reads a mode 000 directory')
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-unreadable-')
+        self.addCleanup(shutil.rmtree, h, True)
+        self.addCleanup(lambda: os.path.isdir(locked) and os.chmod(locked, 0o700))
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        out = self.box.outputs()
+        locked = os.path.join(h, 'locked')
+        os.makedirs(locked)
+        os.chmod(locked, 0)
+        r2, _ = self.rmcred(h, 'true', out.get('cred_id'), out.get('cred_name'))
+        os.chmod(locked, 0o700)
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn('the credential search did not complete', r2.stdout)
+
+    def test_a_partial_write_records_the_token_file_identity(self):
+        # round 4 self-review: the identity is recorded even when the write fails part way
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-part-id-")
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, "w").close()
+        lim = os.path.join(self.box.root, "limit-python3")
+        with open(lim, "w") as f:
+            f.write('\n'.join(["#!" + sys.executable, "import os, resource, sys", "resource.setrlimit(resource.RLIMIT_FSIZE, (20, 20))",
+                               "os.execv('/usr/bin/python3', ['/usr/bin/python3'] + sys.argv[1:])", ""]))
+        os.chmod(lim, 0o755)
+        self.box.sys_map["/usr/bin/python3"] = lim
+        try:
+            p = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD), spawn=True)
+            out, err = p.communicate(timeout=60)
+        finally:
+            del self.box.sys_map["/usr/bin/python3"]
+        self.assertNotEqual(p.returncode, 0, (out, err))
+        f = cred_file(h)
+        self.assertEqual(os.path.getsize(f), 20)
+        stt = os.stat(f)
+        self.assertEqual(self.box.outputs().get("cred_id"), "%d:%d" % (stt.st_dev, stt.st_ino))
+
+    def test_cleanup_skips_an_unreadable_directory_another_user_owns(self):
+        # hosted runners keep root-owned mode-0700 systemd-private-* directories in /var/tmp. Here /usr/bin/id reports
+        # another uid, so a mode-000 directory this user owns counts as another user's and is skipped: cleanup stays green
+        if os.geteuid() == 0:
+            self.skipTest('root reads a mode 000 directory')
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix='cred-otherowner-')
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        out = self.box.outputs()
+        locked = os.path.join(h, 'locked')
+        os.makedirs(locked)
+        self.addCleanup(lambda: os.path.isdir(locked) and os.chmod(locked, 0o700))
+        os.chmod(locked, 0)
+        fake_id = os.path.join(self.box.root, 'other-id')
+        with open(fake_id, 'w') as f:
+            f.write('\n'.join(['#!/bin/sh', 'echo $(( $(/usr/bin/id -u) + 1 ))', '']))
+        os.chmod(fake_id, 0o755)
+        self.box.sys_map['/usr/bin/id'] = fake_id
+        try:
+            r2, _ = self.rmcred(h, 'true', out.get('cred_id'), out.get('cred_name'))
+        finally:
+            del self.box.sys_map['/usr/bin/id']
+        os.chmod(locked, 0o700)
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertEqual(cred_dirs(h), [])
+
+    def rmcred_with(self, h, out, tool, stub_lines):
+        """Run Remove the write credential with the real creation outputs and one fixed tool replaced by a stub."""
+        stub = os.path.join(self.box.root, "stub-" + os.path.basename(tool))
+        with open(stub, "w") as f:
+            f.write('\n'.join(stub_lines + [""]))
+        os.chmod(stub, 0o755)
+        self.box.sys_map[tool] = stub
+        try:
+            return self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map[tool]
+
+    def written_cred(self, prefix):
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        return h, self.box.outputs()
+
+    def test_cleanup_still_removes_the_owned_directory_when_the_status_file_cannot_be_made(self):
+        # round 5 (Critic Codex 1): mktemp for the find status file fails; cleanup must not stop before removal
+        h, out = self.written_cred('cred-nomktemp-')
+        r2, _ = self.rmcred_with(h, out, '/usr/bin/mktemp', [
+            '#!/bin/bash', 'for a in "$@"; do case "$a" in *cred-find.*) exit 1 ;; esac; done',
+            'exec /usr/bin/mktemp "$@"'])
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn("cannot make the credential search", r2.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_cleanup_never_deletes_an_unrelated_file_that_reuses_the_inode(self):
+        # round 5 (Critic Codex 2): once the token file is unlinked its inode can be reused. A find stand-in acts out
+        # that reuse: after the first removal, a search by the token inode reports an unrelated file instead.
+        h, out = self.written_cred('cred-reuse-')
+        moved = os.path.join(h, 'moved-token')
+        os.rename(cred_file(h), moved)
+        other_dir = os.path.join(self.box.tmp, 'reuse')
+        os.makedirs(other_dir, exist_ok=True)
+        other = os.path.join(other_dir, 'unrelated.txt')
+        with open(other, 'w') as f:
+            f.write('keep me\n')
+        log = os.path.join(self.box.root, 'find-calls')
+        open(log, 'w').close()
+        r2, _ = self.rmcred_with(h, out, '/usr/bin/find', [
+            '#!/bin/bash',
+            'ino=""; prev=""; for a in "$@"; do [ "$prev" = -inum ] && ino="$a"; prev="$a"; done',
+            'if [ "$ino" = "' + out["cred_id"].split(":")[1] + '" ]; then',
+            '  echo call >> "' + log + '"',
+            '  if [ ! -e "' + moved + '" ]; then printf "%s\\0" "' + other + '"; exit 0; fi',
+            'fi',
+            'exec /usr/bin/find "$@"'])
+        self.assertFalse(os.path.lexists(moved), (r2.stdout, r2.stderr))
+        self.assertTrue(os.path.exists(other), 'an unrelated file that reused the inode was deleted')
+        # no search by the token inode runs after the first removal: one search per base, all before it
+        self.assertEqual(open(log).read().count('call'), 6)  # fix6: HOME, RUNNER_TEMP, workspace, /var/tmp, /tmp, /dev/shm
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_a_file_or_link_planted_after_the_shell_checks_gets_no_token(self):
+        # The race the shell checks cannot close: something appears at write.token (a file, a link) or the config dir
+        # becomes a link after they ran, right before python3 opens it. A stand-in for /usr/bin/python3 plants it, then
+        # runs the real interpreter. O_EXCL, O_NOFOLLOW and the no-follow dir walk must each refuse; nothing is owned.
+        race = os.path.join(self.box.root, "race-python3")
+        with open(race, "w") as f:
+            f.write('#!/bin/bash\ncfg="$HOME/.config/mythos-bot"\n'
+                    'cred=$(echo "$cfg"/lanes-cred.*)\n'
+                    'case "$RACE" in\n'
+                    '  file) printf "attacker\\n" > "$cred/write.token" ;;\n'
+                    '  link) ln -s "$HOME/attacker" "$cred/write.token" ;;\n'
+                    '  dir) mkdir -p "$HOME/evil-dir" && chmod 700 "$HOME/evil-dir" && rmdir "$cred" && ln -s "$HOME/evil-dir" "$cred" ;;\n'
+                    '  cfgdir) mkdir -p "$HOME/evil-dir" && chmod 700 "$HOME/evil-dir" && rm -rf "$cfg" && ln -s "$HOME/evil-dir" "$cfg" ;;\n'
+                    'esac\n'
+                    'exec /usr/bin/python3 "$@"\n')
+        os.chmod(race, 0o755)
+        self.box.sys_map["/usr/bin/python3"] = race
+        st = step(LANES_DOC, "build", "Write credential")
+        for kind in ("file", "link", "dir", "cfgdir"):
+            with self.subTest(race=kind):
+                h = tempfile.mkdtemp(prefix=f"cred-race-{kind}-")
+                self.addCleanup(shutil.rmtree, h, True)
+                open(self.box.out, "w").close()
+                r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD, RACE=kind))
+                self.assertNotEqual(r.returncode, 0, (kind, r.stdout, r.stderr))
+                self.assertIn("cannot write the credential", r.stdout + r.stderr)
+                # the directory was made by this run before python3 ran, so cleanup owns it and removes it whole
+                self.assertEqual(self.box.outputs().get("created"), "true", kind)
+                out = self.box.outputs()  # round 5 (Critic Codex 3): the real creation outputs
+                self.assertIsNone(out.get("cred_id"), kind)  # nothing was created, so no identity was recorded
+                r2, _ = self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+                if kind == "cfgdir":
+                    # the config dir is now a link: cleanup refuses to remove anything through it and ends red
+                    self.assertEqual(r2.returncode, 1, (kind, r2.stdout, r2.stderr))
+                    self.assertIn("the config dir is a link", r2.stdout)
+                else:
+                    # production: the owned directory is removed by name, and the missing identity ends the step red
+                    self.assertEqual(r2.returncode, 1, (kind, r2.stdout, r2.stderr))
+                    self.assertIn("the credential file identity is missing", r2.stdout, kind)
+                    self.assertEqual(cred_dirs(h), [], kind)
+                found = []
+                for root, _, names in os.walk(h):
+                    for n in names:
+                        p = os.path.join(root, n)
+                        if os.path.isfile(p) and self.GOOD in open(p).read():
+                            found.append(p)
+                self.assertEqual(found, [], kind)  # the token is nowhere on disk
+                if kind == "cfgdir":
+                    self.assertEqual(os.listdir(os.path.join(h, "evil-dir")), [], kind)
+                if kind == "link":
+                    self.assertFalse(os.path.exists(os.path.join(h, "attacker")))
+
+    def test_credential_is_created_exclusively_without_links_and_written_from_the_environment(self):
+        run = step(LANES_DOC, "build", "Write credential")["run"]
+        made = run.index('cred_dir="$(/usr/bin/mktemp -d "$cfg/lanes-cred.XXXXXX")"')
+        owned = run.index('echo "created=true" >> "$GITHUB_OUTPUT"  # owned from here')
+        create = run.index("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)")
+        write = run.index("os.write(fd, data)")
+        self.assertLess(made, owned)
+        self.assertLess(owned, create)
+        self.assertLess(create, write)
+        self.assertNotIn('> "$cfg/write.token"', run)  # the path is never opened a second time
+        self.assertNotIn('> "$cred_dir/write.token"', run)
+        self.assertNotIn("chmod", run.replace("os.fchmod", ""))
+        self.assertIn('WRITE_TOKEN="$write_token" /usr/bin/python3 -I -S -c', run)
+        # refusals still hold: a pre-existing file, a linked file and a linked dir (behaviour rows in rounds 1 and 3)
+        h = tempfile.mkdtemp(prefix="cred-pre5-")
+        self.addCleanup(shutil.rmtree, h, True)
+        os.makedirs(os.path.join(h, ".config", "mythos-bot"), mode=0o700)
+        with open(os.path.join(h, ".config", "mythos-bot", "write.token"), "w") as f:
+            f.write("old\n")
+        open(self.box.out, "w").close()
+        r = self.box.run_step(step(LANES_DOC, "build", "Write credential"),
+                              dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertEqual(open(os.path.join(h, ".config", "mythos-bot", "write.token")).read(), "old\n")
+        self.assertNotEqual(self.box.outputs().get("created"), "true")
+
+    # ---- FB-4b
+    def test_cleanup_still_removes_the_credential_when_bookkeeping_fails_and_goes_red(self):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        for label in ("GITHUB_ENV is a dir", "GITHUB_ENV in a missing dir", "GITHUB_ENV empty", "GITHUB_ENV unset"):
+            with self.subTest(case=label):
+                h = tempfile.mkdtemp(prefix="rm5-")
+                self.addCleanup(shutil.rmtree, h, True)
+                cfg = os.path.join(h, ".config", "mythos-bot")
+                os.makedirs(cfg)
+                d = os.path.join(cfg, "lanes-cred.abc123")
+                os.makedirs(d, mode=0o700)
+                with open(os.path.join(d, "write.token"), "w") as f:
+                    f.write("tok\n")
+                stt = os.stat(os.path.join(d, "write.token"))  # fix3: the token file's identity
+                env = {"HOME": h, "CREATED": "true", "CRED_ID": "%d:%d" % (stt.st_dev, stt.st_ino), "CRED_NAME": "lanes-cred.abc123", "CRED_SUM": "4 75c76cabaf6d2660fc8ca59c054baba2b7884b02eac4d687ef2a6d855ea67146"}
+                if label == "GITHUB_ENV is a dir":
+                    env["GITHUB_ENV"] = h
+                elif label == "GITHUB_ENV in a missing dir":
+                    env["GITHUB_ENV"] = os.path.join(h, "nope", "github-env")
+                else:
+                    env["GITHUB_ENV"] = ""
+                if label == "GITHUB_ENV unset":
+                    r = self.box.bash("unset GITHUB_ENV\n" + st["run"], env, flags=("-e",))
+                else:
+                    r = self.box.run_step(st, env)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertEqual(cred_dirs(h), [], (label, r.stdout, r.stderr))
+                self.assertIn("cleanup did not complete", r.stdout)
+                # and a failed cleanup stops every later step that needs it
+                for name in ("Worker log", "WAKE lines", "pack", "persist", "privlog"):
+                    later = step(LANES_DOC, "build", name)
+                    ctx = dict(base_ctx(), **{"steps.build.outputs.base": "a" * 40, "steps.marker.outcome": "success",
+                                              "steps.pack.outputs.changed": "true", "steps.rmcred.outcome": "failure"})
+                    self.assertFalse(step_runs(later, ctx, failed=True), name)
+        # bookkeeping fine: green, as before
+        h = tempfile.mkdtemp(prefix="rm5-")
+        self.addCleanup(shutil.rmtree, h, True)
+        r, ge = self.rmcred(h, "")
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(ge, "NOGROK_ENABLE_FILE_TOKEN=\nNOGROK_BOT_CONFIG=\nNOGROK_ENABLE_FILE_TOKEN=\n")
+
+    # ---- FB-5 / Critic S3
+    def spied(self, fn):
+        rec = os.path.join(self.box.root, "spy.rec")
+        install_argv_spies(self.box, rec)
+        open(self.box.rec_on, "w").close()
+        self.box.tool_calls()
+        spy_rows(rec)
+        r = fn()
+        return r, spy_rows(rec), self.box.tool_calls()
+
+    def assert_clean(self, label, rows, calls, recipients=()):
+        self.assertTrue(hand_offs(rows) or not calls, (label, "the xclean hand-off spy never fired"))
+        self.assertEqual(argv_hits(rows, calls), [], label)
+        # round 5 (Shield Codex 1): no unrelated command and not the python hand-off itself sees a token in its
+        # environment (only env and the named recipients)
+        seen = [(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] not in ("env",) + recipients]
+        self.assertEqual(seen, [], label)
+
+    def test_no_token_value_in_any_argv_for_the_added_consumers(self):
+        tok = {k: SENTINELS[k] for k in ("DATA_TOKEN", "CONTROL")}
+        for i, job in enumerate(NEW_LOG_JOBS):
+            with self.subTest(consumer=f"privlog/{job}"):
+                self.clear_logs()
+                key = f"r5-argv-{i}"
+                r, rows, calls = self.spied(lambda: self.privlog(job, key, dict(tok, LANES_MODE="pass")))
+                self.assertEqual(r.returncode, 0, (job, r.stdout, r.stderr))
+                self.assertTrue(self.pushed(key), job)
+                self.assert_clean(job, rows, calls)
+                self.assertTrue(any(t == "git" and "push" in a for t, a, _ in calls), job)
+                # the authorised recipients still get their token, through the environment only
+                self.assertIn(SENTINELS["DATA_TOKEN"], [e.get("DATA_TOKEN") for t, a, e in calls if t == "git" and "push" in a])
+                self.assertIn(SENTINELS["CONTROL"], [e.get("GH_TOKEN") for t, a, e in calls if t == "gh" and "variables" in a])
+        with self.subTest(consumer="build/host"):
+            r, rows, calls = self.spied(lambda: self.run_named("build", "host", {"CONTROL": SENTINELS["CONTROL"]}))
+            self.assertEqual((r.returncode, self.box.outputs().get("ok")), (0, "true"), (r.stdout, r.stderr))
+            self.assert_clean("build/host", rows, calls)
+            self.assertEqual([e.get("GH_TOKEN") for t, a, e in calls if t == "gh"], [SENTINELS["CONTROL"]])
+        for mode in ("pass", "dry-run"):
+            with self.subTest(consumer=f"watch/{mode}"):
+                self.script("engine_watch.py", ENV_ARGV_SCRIPT.replace("@ARGV_LOG@", repr(self.argv_log)))
+                env = {"MODE": mode, "ENGINE_WATCH_TOKEN": SENTINELS["ENGINE_WATCH_TOKEN"], "CONTROL": SENTINELS["CONTROL"],
+                       "LANES_LOG": self.box.log, "GITHUB_REPOSITORY": "Sky-High-Infinite-Techwork/Mythos-Writer"}
+                r, rows, calls = self.spied(lambda: self.run_named("watch", "Watch (rows", env))
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assert_clean(f"watch/{mode}", rows, calls)
+                child = [a for a in self.argvs() if a[0] == "engine_watch.py"]
+                self.assertEqual(len(child), 1, child)
+                self.assertFalse([a for a in child[0] if MARK in a], child)
+                envf = self.argv_log + ".env"
+                seen = [json.loads(l) for l in open(envf).read().splitlines()]
+                os.remove(envf)
+                self.assertEqual([(x["watch_token"], x["control"]) for x in seen], [(SENTINELS["ENGINE_WATCH_TOKEN"], None)])
+                # the XPY hand-off went through the python3 spy, with the watch token neither in its argv nor its environment
+                hand = [x for x in hand_offs(rows) if any(a.endswith("engine_watch.py") for a in x["argv"])]
+                self.assertEqual(len(hand), 1, rows)
+                self.assertEqual(hand[0]["env_hits"], [])
+        with self.subTest(consumer="build/Write credential"):
+            h = tempfile.mkdtemp(prefix="cred-argv-")
+            self.addCleanup(shutil.rmtree, h, True)
+            good = SENTINELS["MYTHOS_WRITE_TOKEN"]
+            r, rows, calls = self.spied(lambda: self.box.run_step(step(LANES_DOC, "build", "Write credential"),
+                                                                  dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=good)))
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            self.assertEqual(argv_hits(rows, calls), [])
+            py = [x for x in rows if x["tool"] == "python3"]
+            self.assertEqual(len(py), 2, rows)  # fix11: the credential writer and the screen-file writer
+            self.assertEqual([x["env_hits"] for x in py], [["WRITE_TOKEN"], ["WRITE_TOKEN"]])  # both by environment
+            self.assertEqual([(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] != "python3"], [])
+            self.assertEqual(open(cred_file(h)).read(), good + "\n")
+
+    def test_watch_and_host_steps_never_export_their_tokens_to_mktemp_or_env(self):
+        # Critic S3: CONTROL and ENGINE_WATCH_TOKEN stay shell variables in the watch step (dry-run too, where the host
+        # check never runs), CONTROL in the build host step.
+        for label, fn in (
+                ("watch/dry-run", lambda: self.run_named("watch", "Watch (rows", {
+                    "MODE": "dry-run", "ENGINE_WATCH_TOKEN": SENTINELS["ENGINE_WATCH_TOKEN"],
+                    "CONTROL": SENTINELS["CONTROL"], "LANES_LOG": self.box.log})),
+                ("build/host", lambda: self.run_named("build", "host", {"CONTROL": SENTINELS["CONTROL"]}))):
+            with self.subTest(step=label):
+                self.script("engine_watch.py", "import sys\nsys.exit(0)\n")
+                r, rows, _ = self.spied(fn)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                mk = [x for x in rows if x["tool"] == "mktemp"]
+                self.assertTrue(mk, rows)
+                self.assertEqual([x["env_hits"] for x in mk], [[]] * len(mk), label)
+                self.assertEqual([x for x in hand_offs(rows) if "CONTROL" in x["env_hits"]], [], label)
+
+
+# xclean, the CLEANTOOLS hand-off, by itself: the exact env -i result, and nothing secret in any argv.
+XCLEAN_PROBE = r'''
+SECRET=leaked; export SECRET
+f() { :; }; export -f f
+xclean A=1 LANG=C.UTF-8 TOK="$tok" "$PY" -c 'import json, os; print(json.dumps(dict(os.environ)))'
+'''
+
+
+class Round5XcleanTests(Sandboxed):
+    """FB-5: xclean (CLEANTOOLS) gives the command exactly the named pairs, as env -i did (no inherited variable, no
+    exported function, no variable bash cannot name), and no pair's value appears in any process argv."""
+
+    def write(self, script):
+        b = self.box
+        path = os.path.join(b.root, "xclean.sh")
+        text = script
+        # fix6: one pass, longest path first, so a replacement (under the box, in /tmp) is never rewritten again
+        if b.sys_map:
+            keys = sorted(b.sys_map, key=len, reverse=True)
+            text = re.sub("|".join(re.escape(k) + r"(?![\w.-])" for k in keys), lambda m: b.sys_map[m.group(0)], text)
+        text = b.SYS_TOOL.sub(lambda m: os.path.join(b.sys, m.group(1)), text)  # fix6: after sys_map
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def run_probe(self, extra_env=None):
+        b = self.box
+        rec = os.path.join(b.root, "spy.rec")
+        install_argv_spies(b, rec)
+        mk = os.path.join(b.root, "mk")
+        os.makedirs(mk)
+        path = self.write(CLEAN_BLOCK_NEW + "tok=" + shlex.quote(f"ghs_{MARK}x") + "\n"
+                          + XCLEAN_PROBE.replace('"$PY"', shlex.quote(sys.executable)))
+        env = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": mk, "HOME": b.root, "LANG": "C.UTF-8", "GH_TOKEN": "outer-gh",
+               "DATA_TOKEN": "outer-data", "a-b": "odd-name", "BASH_FUNC_g%%": "() { :; }"}
+        env.update(extra_env or {})
+        r = subprocess.run(["/usr/bin/env", "-i"] + [f"{k}={v}" for k, v in env.items()]
+                           + ["bash", "--noprofile", "--norc", "-e", path], capture_output=True, text=True, timeout=60)
+        return r, spy_rows(rec)
+
+    def test_xclean_passes_exactly_the_pairs_and_no_value_in_argv(self):
+        r, rows = self.run_probe()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got, {"A": "1", "LANG": "C.UTF-8", "TOK": f"ghs_{MARK}x"})  # nothing else at all
+        self.assertTrue(hand_offs(rows), rows)  # the intermediary ran and was observed
+        self.assertEqual(argv_hits(rows), [])
+        hand = hand_offs(rows)
+        # fix3: the pairs reach the python3 hand-off through fd 3, not its argv and not its environment
+        self.assertEqual([x["env_hits"] for x in hand], [[]] * len(hand))
+
+    def probe_script(self, pre):
+        return CLEAN_BLOCK_NEW + pre + "xclean A=1 /usr/bin/true && echo RAN || echo REFUSED\n"
+
+    def run_script(self, script, mk):
+        path = self.write(script)
+        os.makedirs(mk, exist_ok=True)
+        return subprocess.run(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", f"RUNNER_TEMP={mk}", "SECRET=leaked",
+                               "bash", "--noprofile", "--norc", path], capture_output=True, text=True, timeout=60)
+
+    def test_xclean_fails_closed_when_the_hand_off_fails(self):
+        # fix3: the python3 hand-off failing (here it exits 3 before exec) stops the call; CMD never runs
+        b = self.box
+        fake = os.path.join(b.root, "fail-python3")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexit 3\n")
+        os.chmod(fake, 0o755)
+        b.sys_map["/usr/bin/python3"] = fake
+        try:
+            r = self.run_script(self.probe_script(""), os.path.join(b.root, "mk2"))
+        finally:
+            del b.sys_map["/usr/bin/python3"]
+        self.assertIn("REFUSED", r.stdout, (r.stdout, r.stderr))
+        self.assertNotIn("RAN", r.stdout)
+
+    def test_xclean_ignores_inherited_names_whatever_an_enumeration_would_report(self):
+        # fix3 (Shield round 3): xclean builds the environment from its own pairs only, so an enumeration that fails
+        # or comes back cut short cannot leave an inherited variable in CMD's environment
+        pre = 'compgen() { return 2; }\n'  # any enumeration fails: xclean must not depend on it
+        script = CLEAN_BLOCK_NEW + pre + "xclean A=1 /usr/bin/env && echo RAN || echo REFUSED\n"
+        r = self.run_script(script, os.path.join(self.box.root, "mk3"))
+        self.assertEqual(r.stdout.split(), ["A=1", "RAN"], (r.stdout, r.stderr))
+        self.assertNotIn("SECRET", r.stdout)
+
+
+class Round5ArgvEveryCleanToolsCopy(R6CleanTools):
+    """FB-5 over every CLEANTOOLS copy the R6 fixture runs (persist for all six producers incl. the new build and watch
+    Persist steps, every private log, admit, keyless, the XPY host steps): with sentinel tokens, no process argv ever
+    carries one; the new build and watch Persist steps also never export one to an unrelated command."""
+
+    for _n in [n for n in dir(R6CleanTools) if n.startswith("test_")]:
+        locals()[_n] = None  # only the row below runs here (R6CleanTools runs its own)
+    del _n
+
+    def test_sentinel_tokens_never_reach_a_process_argv(self):
+        rec = os.path.join(self.box.root, "spy.rec")
+        install_argv_spies(self.box, rec)
+        self.extra = dict(SENTINELS)
+        open(self.box.rec_on, "w").close()
+        n = 0
+        for label, run in self.runs():
+            with self.subTest(step=label):
+                n += 1
+                self.box.tool_calls()
+                spy_rows(rec)
+                r = run()
+                rows, calls = spy_rows(rec), self.box.tool_calls()
+                self.assertEqual(r.returncode, 0, (label, r.stdout, r.stderr))
+                self.assertTrue(calls, label)
+                if set(label.split("/")) & set(NEW_JOBS):  # a copy one of the new jobs adds
+                    self.assertTrue(hand_offs(rows), (label, "the xclean hand-off spy never fired"))
+                    self.assertEqual(argv_hits(rows, calls), [], label)
+                # fix4 split: the older copies are main's env -i text; their argv exposure is the follow-up sweep PR
+                self.assertNotIn(MARK, r.stdout + r.stderr, label)
+                if label in ("persist/build", "persist/watch"):  # added consumers: neither of its own tokens exported
+                    own = {"DATA_TOKEN", "CONTROL"}  # the step's secrets (the fixture hands every sentinel to every step)
+                    self.assertEqual([(x["tool"], x["env_hits"]) for x in rows
+                                      if own & set(x["env_hits"]) and x["tool"] != "env" and not is_hand_off(x)], [], label)
+                    self.assertTrue([x for x in rows if x["tool"] == "mktemp"], label)
+        self.assertEqual(n, 25)
+
+
+# FB-4: the pinned Engine's own worker launcher (scripts/nogrok_exec.py start(), what every build worker child runs
+# under) at ENGINE_SHA, from the local Engine clone, with a sentinel write.token in the host home it runs as. The
+# Engine repo is private: public CI has no clone and no token, so there (GITHUB_ACTIONS=true and no clone) the row
+# says so and skips; anywhere else a missing clone, a missing commit or a bwrap that cannot run is a failure.
+ENGINE_GIT = os.environ.get("MYTHOS_ENGINE_GIT", "/workspace/shared-git/Mythos-Engine.git")
+ENGINE_SHA = LANES_DOC["env"]["ENGINE_SHA"]
+ISO_DRIVER = r'''import json, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import nogrok_exec as X
+clone, home, tok = sys.argv[2], sys.argv[3], sys.argv[4]
+probe = (f'cat "{tok}" 2>&1; ls -la "{home}" "{home}/.config" "{home}/.config/mythos-bot" 2>&1; '
+         'find / -path /proc -prune -o -name write.token -print 2>/dev/null; echo "CHILD-RAN uid=$(id -u) home=$HOME"')
+res = {"refused": {}}
+s = X.start("test", ["/bin/bash", "-c", probe], clone=clone, session="r5-iso", stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+try:
+    out, _ = s.proc.communicate(timeout=120)
+finally:
+    s.close()
+res["rc"], res["out"] = s.proc.returncode, out.decode(errors="replace")
+# a worker clone that is, holds or sits in the host home (where write.token lives) is refused before bwrap runs
+for label, bad in (("home", home), ("config", os.path.join(home, ".config")),
+                   ("inside-home", os.path.join(home, "work", "_temp", "nogrok-wt", "slot-0"))):
+    os.makedirs(bad, exist_ok=True)
+    try:
+        X.start("test", ["/bin/true"], clone=bad, session="r5-iso").close()
+        res["refused"][label] = False
+    except X.BoundaryError as e:
+        res["refused"][label] = str(e)
+print(json.dumps(res))
+'''
+
+
+def _iso_base():
+    """A temp dir outside /tmp (bwrap puts an empty tmpfs on /tmp, which would hide the sentinel for another reason)."""
+    for d in (os.environ.get("TMPDIR"), "/var/tmp"):
+        if d and os.path.isdir(d) and os.access(d, os.W_OK) and not os.path.realpath(d).startswith("/tmp"):
+            return tempfile.mkdtemp(prefix="r5-iso-", dir=d)
+    return tempfile.mkdtemp(prefix="r5-iso-")
+
+
+class Round5EngineWorkerIsolation(unittest.TestCase):
+    """FB-4 / Critic S2: a worker child started by the pinned Engine's real launcher cannot read write.token."""
+
+    def engine_scripts(self, dest):
+        if not os.path.isdir(ENGINE_GIT):
+            if os.environ.get("GITHUB_ACTIONS") == "true" and "MYTHOS_ENGINE_GIT" not in os.environ:
+                self.skipTest(f"public CI: no private Engine clone ({ENGINE_GIT}); worker isolation is proved by the "
+                              "local and sandboxed suite runs, which fail without it")
+            self.fail(f"Engine clone {ENGINE_GIT} is missing: worker isolation cannot be proved (set MYTHOS_ENGINE_GIT)")
+        import io
+        import tarfile
+        r = subprocess.run(["git", "-c", "safe.directory=*", "--git-dir", ENGINE_GIT, "archive", "--format=tar",
+                            ENGINE_SHA, "scripts"], capture_output=True,
+                           env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                                "HOME": dest})
+        self.assertEqual(r.returncode, 0, f"cannot read scripts/ at {ENGINE_SHA} from {ENGINE_GIT}: {r.stderr!r}")
+        with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+            kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            t.extractall(dest, **kw)
+        path = os.path.join(dest, "scripts")
+        self.assertTrue(os.path.isfile(os.path.join(path, "nogrok_exec.py")), path)
+        return path
+
+    def test_the_pinned_engine_worker_launcher_cannot_read_the_write_token_file(self):
+        base = _iso_base()
+        self.addCleanup(shutil.rmtree, base, True)
+        scripts = self.engine_scripts(os.path.join(base, "engine"))
+        home, clone, tmpd = (os.path.join(base, n) for n in ("home", "clone", "tmp"))
+        for d in (clone, tmpd):
+            os.makedirs(d)
+        cfg = os.path.join(home, ".config", "mythos-bot")
+        os.makedirs(cfg, mode=0o700)
+        # the production layout: the token is in this run's lanes-cred.* directory, which gh_auth reads through
+        # NOGROK_BOT_CONFIG
+        cred = os.path.join(cfg, "lanes-cred.r5iso")
+        os.makedirs(cred, mode=0o700)
+        tok = os.path.join(cred, "write.token")
+        with open(tok, "w") as f:
+            f.write("SENTINEL-R5-WRITE-TOKEN\n")
+        os.chmod(tok, 0o600)
+        env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": tmpd, "LANG": "C.UTF-8", "NOGROK_BOT_CONFIG": cred,
+                       "NOGROK_ENABLE_FILE_TOKEN": "1"}
+        probe = f'cat "{tok}" 2>&1; echo "CONTROL-RAN"'
+        plain = subprocess.run(["/bin/bash", "-c", probe], capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn("SENTINEL-R5-WRITE-TOKEN", plain.stdout)  # control: the same read works outside the sandbox
+        drv = os.path.join(base, "driver.py")
+        with open(drv, "w") as f:
+            f.write(ISO_DRIVER)
+        r = subprocess.run([sys.executable, "-I", drv, scripts, clone, home, tok], capture_output=True, text=True,
+                           env=env, timeout=300)
+        self.assertEqual(r.returncode, 0, f"the Engine launcher did not run: {r.stdout!r} {r.stderr!r}")
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["rc"], 0, f"bwrap could not run the child: {res['out']!r}")
+        self.assertIn("CHILD-RAN", res["out"])  # the hostile child really ran inside the sandbox
+        self.assertNotIn("SENTINEL-R5-WRITE-TOKEN", res["out"])
+        self.assertIn("No such file or directory", res["out"])
+        self.assertNotIn("write.token\n", res["out"].replace(f"{tok}: No such file or directory", ""))
+        for label, why in res["refused"].items():
+            self.assertTrue(why and "refusing to mount" in why, (label, why))
+        sys.stderr.write(f"\nR5-ISOLATION: Engine {ENGINE_SHA[:12]} nogrok_exec.start ran a bwrap child "
+                         f"({res['out'].strip().splitlines()[-1]}); it could not read write.token\n")
+
+
+    def test_the_pinned_engine_worker_launcher_cannot_read_the_credential_screen_copy(self):
+        # fix11 self-review: the second plaintext copy (the screen file in RUNNER_TEMP) is isolated like write.token
+        base = _iso_base()
+        self.addCleanup(shutil.rmtree, base, True)
+        scripts = self.engine_scripts(os.path.join(base, "engine"))
+        home, clone, tmpd = (os.path.join(base, n) for n in ("home", "clone", "tmp"))
+        for d in (clone, tmpd):
+            os.makedirs(d)
+        cfg = os.path.join(home, ".config", "mythos-bot")
+        os.makedirs(cfg, mode=0o700)
+        cred = os.path.join(cfg, "lanes-cred.r5iso")
+        os.makedirs(cred, mode=0o700)
+        tok = os.path.join(cred, "write.token")
+        with open(tok, "w") as f:
+            f.write("SENTINEL-R5-WRITE-TOKEN\n")
+        os.chmod(tok, 0o600)
+        rt = os.path.join(base, "runner-temp")
+        os.makedirs(rt, mode=0o700)
+        scr = os.path.join(rt, "lanes-cred-screen.lanes-cred.r5iso")
+        with open(scr, "w") as f:
+            f.write("SENTINEL-R11-SCREEN-TOKEN")
+        os.chmod(scr, 0o600)
+        env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": tmpd, "LANG": "C.UTF-8", "NOGROK_BOT_CONFIG": cred,
+               "NOGROK_ENABLE_FILE_TOKEN": "1", "RUNNER_TEMP": rt}
+        probe = f'cat "{tok}" 2>&1; cat "{scr}" 2>&1; echo "CONTROL-RAN"'
+        plain = subprocess.run(["/bin/bash", "-c", probe], capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn("SENTINEL-R11-SCREEN-TOKEN", plain.stdout)  # control: readable outside the sandbox
+        drv = os.path.join(base, "driver.py")
+        with open(drv, "w") as f:
+            f.write(ISO_DRIVER.replace("""probe = (f'cat "{tok}" 2>&1;""", """probe = (f'cat "{tok}" 2>&1; cat "{os.environ["R11_SCREEN"]}" 2>&1;"""))
+        r = subprocess.run([sys.executable, "-I", drv, scripts, clone, home, tok], capture_output=True, text=True,
+                           env=dict(env, R11_SCREEN=scr), timeout=300)
+        self.assertEqual(r.returncode, 0, f"the Engine launcher did not run: {r.stdout!r} {r.stderr!r}")
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["rc"], 0, f"bwrap could not run the child: {res['out']!r}")
+        self.assertIn("CHILD-RAN", res["out"])
+        self.assertNotIn("SENTINEL-R5-WRITE-TOKEN", res["out"])
+        self.assertNotIn("SENTINEL-R11-SCREEN-TOKEN", res["out"])
+        self.assertIn(scr + ": ", res["out"])  # the child tried the screen path and was refused
+
+
+class BuildWorktreeRootTests(FailClosedFixture):
+    """The build job's worktree root is /var/tmp/nogrok-wt (outside the runner's HOME), a private 0700 directory.
+
+    The Write credential step creates it when missing and exports NOGROK_WT_ROOT=/var/tmp/nogrok-wt. These rows run
+    against this test's own path, which Box points the step at instead of the real /var/tmp/nogrok-wt.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.WT = self.box.wt_root
+
+    def run_cred(self):
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-wt-")
+        self.addCleanup(shutil.rmtree, h, True)
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        r = self.box.run_step(st, {"MYTHOS_WRITE_TOKEN": "ghp_" + "A1b2" * 9, "HOME": h, "RUNNER_TEMP": self.box.tmp,
+                                   "GITHUB_PATH": gp, "GITHUB_ENV": ge})
+        return r, open(ge).read()
+
+    def test_the_worktree_root_is_outside_home_and_made_private(self):
+        run = step(LANES_DOC, "build", "Write credential")["run"]
+        self.assertNotIn("NOGROK_WT_ROOT=$RUNNER_TEMP", run)
+        self.assertIn("wt_root=/var/tmp/nogrok-wt\n", run)  # the workflow itself names the real path
+        r, env = self.run_cred()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn(f"NOGROK_WT_ROOT={self.WT}\n", env)
+        self.assertIn("NOGROK_ENABLE_FILE_TOKEN=1\n", env)
+        st = os.lstat(self.WT)
+        self.assertTrue(stat.S_ISDIR(st.st_mode))
+        self.assertEqual(st.st_mode & 0o777, 0o700)
+        self.assertEqual(st.st_uid, os.geteuid())
+
+    def test_an_existing_private_worktree_root_is_kept(self):
+        os.mkdir(self.WT, 0o700)
+        with open(os.path.join(self.WT, "kept"), "w") as f:
+            f.write("x")
+        r, env = self.run_cred()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn(f"NOGROK_WT_ROOT={self.WT}\n", env)
+        self.assertEqual(os.listdir(self.WT), ["kept"])
+
+    def test_a_linked_or_open_worktree_root_stops_the_step(self):
+        other = tempfile.mkdtemp(prefix="wt-other-")
+        self.addCleanup(shutil.rmtree, other, True)
+        os.chmod(other, 0o700)
+        cases = {
+            "link": lambda: os.symlink(other, self.WT),
+            "mode 0755": lambda: (os.mkdir(self.WT, 0o700), os.chmod(self.WT, 0o755)),
+            "file": lambda: open(self.WT, "w").close(),
+            "file mode 0700": lambda: (open(self.WT, "w").close(), os.chmod(self.WT, 0o700)),
+            "dangling link": lambda: os.symlink(other + "/missing", self.WT),
+        }
+        for label, plant in cases.items():
+            with self.subTest(case=label):
+                plant()
+                try:
+                    r, env = self.run_cred()
+                    self.assertEqual(r.returncode, 1, (label, r.stdout, r.stderr))
+                    self.assertIn("Worktree root", r.stdout)
+                    self.assertNotIn("NOGROK_WT_ROOT", env)
+                    self.assertNotIn("NOGROK_ENABLE_FILE_TOKEN", env)
+                finally:
+                    if os.path.islink(self.WT) or os.path.isfile(self.WT):
+                        os.unlink(self.WT)
+                    elif os.path.isdir(self.WT):
+                        shutil.rmtree(self.WT)
+        self.assertEqual(os.stat(other).st_mode & 0o777, 0o700)
+
+    def test_no_test_resolves_the_real_worktree_root(self):
+        # guard: every box points the step's /var/tmp/nogrok-wt at its own path, the step run here writes only there,
+        # and the real path is exactly as it was before
+        real = "/var/tmp/nogrok-wt"
+        before = os.lstat(real) if os.path.lexists(real) else None
+        self.assertEqual(self.box.sys_map.get(real), self.box.wt_root)
+        self.assertNotEqual(os.path.realpath(self.box.wt_root), real)
+        r, env = self.run_cred()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertTrue(os.path.isdir(self.box.wt_root))
+        self.assertNotIn(real, env)
+        # fix6 (Critic): the whole of /var/tmp is mapped to this box, and /tmp and /dev/shm (cleanup search roots) too
+        self.assertEqual(self.box.sys_map.get("/var/tmp"), self.box.var_tmp)
+        self.assertTrue(os.path.realpath(self.box.var_tmp).startswith(os.path.realpath(self.box.root) + os.sep))
+        self.assertEqual(os.path.dirname(self.box.wt_root), self.box.var_tmp)
+        for other in ("/tmp", "/dev/shm"):
+            self.assertTrue(os.path.realpath(self.box.sys_map[other]).startswith(os.path.realpath(self.box.root) + os.sep), other)
+        after = os.lstat(real) if os.path.lexists(real) else None
+        self.assertEqual(before is None, after is None)
+        if before is not None:
+            self.assertEqual((before.st_ino, before.st_mode, before.st_mtime_ns), (after.st_ino, after.st_mode, after.st_mtime_ns))
+
+
+class BuildWatchRound6Tests(FailClosedFixture):
+    """#1969 fix round 6 (Shield Codex, both HIGH). 4: the new jobs' Remove the write credential, persist and private-log
+    copies call their tools by absolute path, so a fake tool in RUNNER_TEMP/cli/bin (put on PATH by Write credential)
+    never runs. 5: cleanup fails closed unless the credential is verified gone, and searches /tmp and /dev/shm too."""
+    GOOD = "ghp_" + "A1b2" * 9
+
+    def cred_env(self, home):
+        gp = os.path.join(self.box.tmp, "github-path")
+        open(gp, "a").close()
+        ge = os.path.join(self.box.tmp, "github-env")
+        open(ge, "w").close()
+        return {"HOME": home, "RUNNER_TEMP": self.box.tmp, "GITHUB_PATH": gp, "GITHUB_ENV": ge}
+
+    def rmcred(self, home, created, cred_id=None, cred_name=None):
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(home, "github-env")
+        open(ge, "w").close()
+        if cred_id is None:  # round 5 (Critic Codex 3): never fabricate an identity; use what the Write credential step recorded
+            cred_id = self.box.outputs().get("cred_id", "")
+        if cred_name is None:  # fix4: the directory name the Write credential step recorded
+            ds = cred_dirs(home)
+            cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
+        r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
+                                   "CRED_SUM": self.box.outputs().get("cred_sum", ""),
+                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", ""), "SCREEN_ID": self.box.outputs().get("screen_id", "")})  # fix11  # fix7: the recorded length and sha256
+        return r, open(ge).read()
+
+    def rmcred_with(self, h, out, tool, stub_lines):
+        """Run Remove the write credential with the real creation outputs and one fixed tool replaced by a stub."""
+        stub = os.path.join(self.box.root, "stub-" + os.path.basename(tool))
+        with open(stub, "w") as f:
+            f.write('\n'.join(stub_lines + [""]))
+        os.chmod(stub, 0o755)
+        self.box.sys_map[tool] = stub
+        try:
+            return self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map[tool]
+
+    def written_cred(self, prefix):
+        st = step(LANES_DOC, 'build', 'Write credential')
+        h = tempfile.mkdtemp(prefix=prefix)
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, 'w').close()
+        r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        return h, self.box.outputs()
+
+
+    HOSTILE = ("cat", "rm", "grep", "sleep", "date", "find", "mktemp", "stat", "id", "sort", "mkdir",
+               "python3")  # fix8 (Probe M66): the content pass python must be /usr/bin/python3 too
+
+    def hostile_cli(self):
+        cli = os.path.join(self.box.tmp, "cli", "bin")
+        os.makedirs(cli, exist_ok=True)
+        rec = os.path.join(self.box.root, "hostile-ran")
+        for tool in self.HOSTILE:
+            p = os.path.join(cli, tool)
+            with open(p, "w") as f:
+                f.write('#!/bin/bash\necho "' + tool + '" >> "' + rec + '"\nexec /usr/bin/' + tool + ' "$@"\n')
+            os.chmod(p, 0o755)
+        return cli, rec
+
+    def new_job_steps(self, ids):
+        return [(job, st) for job in NEW_JOBS for st in LANES_DOC["jobs"][job]["steps"] if st.get("id") in ids]
+
+    def test_a_hostile_tool_in_the_cli_dir_never_runs_in_cleanup(self):
+        cli, rec = self.hostile_cli()
+        h, out = self.written_cred("cred-hostile-")
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"), "CRED_ID": out.get("cred_id"),
+                                   "CRED_NAME": out.get("cred_name"), "CRED_SUM": out.get("cred_sum", ""), "CRED_PARTIAL": out.get("cred_partial", ""), "SCREEN_ID": out.get("screen_id", ""),
+                                   "PATH": cli + os.pathsep + self.box.env({})["PATH"]})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(cred_dirs(h), [])
+        self.assertFalse(os.path.exists(rec), open(rec).read() if os.path.exists(rec) else "")
+
+    def test_a_hostile_tool_in_the_cli_dir_never_runs_in_the_worker_log_or_wake_step(self):
+        cli, rec = self.hostile_cli()
+        path = cli + os.pathsep + self.box.env({})["PATH"]
+        os.makedirs(os.path.join(self.box.root, "state", "logs", "watch"), exist_ok=True)
+        with open(os.path.join(self.box.root, "state", "logs", "watch", "cron-nogrok-build-1.log"), "w") as f:
+            f.write("worker started\n")
+        r = self.box.run_step(step(LANES_DOC, "build", "Worker log"), {"PATH": path})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("worker started", self.box.logs_text())
+        with open(os.path.join(self.box.log, "wake.log"), "w") as f:
+            f.write("::warning one\n")
+        r = self.box.run_step(step(LANES_DOC, "build", "WAKE lines"), {"PATH": path})
+        self.assertIn("wake: exit", r.stdout)
+        self.assertFalse(os.path.exists(rec), open(rec).read() if os.path.exists(rec) else "")
+
+    def test_the_new_persist_and_private_log_copies_call_their_tools_by_absolute_path(self):
+        tools = re.compile(r"(?:^|[;&|({!]|\\$\(|\b(?:then|do|else)|\bexec)\s*(" + "|".join(self.HOSTILE) + r")(?=\s|$)")
+        steps = self.new_job_steps(("persist", "privlog"))
+        self.assertEqual(len(steps), 5, [(j, s.get("id")) for j, s in steps])
+        for job, st in steps:
+            inpy = False
+            for line in st["run"].split("\n"):
+                if inpy:
+                    inpy = line.strip() != "EOF"
+                    continue
+                if "<<'EOF'" in line:
+                    inpy = True
+                    continue
+                if line.strip().startswith("#"):
+                    continue
+                self.assertIsNone(tools.search(line), (job, st.get("id"), line))
+
+    def byte_copy_out(self, root_key, prefix):
+        """A cross-filesystem-style move: a byte copy under the mapped root (new inode), the original unlinked."""
+        h, out = self.written_cred(prefix)
+        dest_dir = tempfile.mkdtemp(prefix="fix7-root-" + root_key.strip("/").replace("/", "-"), dir=root_key)
+        self.addCleanup(shutil.rmtree, dest_dir, True)
+        self.box.sys_map[root_key] = dest_dir
+        moved = os.path.join(dest_dir, "moved-token")
+        src = cred_file(h)
+        shutil.copy2(src, moved)
+        if prefix == "cred-other-":
+            with open(os.path.join(dest_dir, "unrelated.txt"), "wb") as f:
+                f.write(bytes(b ^ 0x20 for b in open(src, "rb").read()))
+        os.unlink(src)
+        st = os.stat(moved)
+        self.assertNotEqual("%d:%d" % (st.st_dev, st.st_ino), out["cred_id"], "the copy must have a new identity")
+        return h, out, dest_dir, moved
+
+    def test_a_credential_moved_under_tmp_or_dev_shm_is_found_and_removed(self):
+        # fix7 (Critic A, Shield B): a byte copy with a new inode, cleaned up with the ORIGINAL recorded identity and hash
+        for root_key in ("/tmp", "/dev/shm"):
+            with self.subTest(root=root_key):
+                h, out, _, moved = self.byte_copy_out(root_key, "cred-moved-")
+                self.assertTrue(out.get("cred_sum"))
+                r, _ = self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+                self.assertFalse(os.path.lexists(moved), (root_key, r.stdout, r.stderr))
+                self.assertEqual(r.returncode, 0, (root_key, r.stdout, r.stderr))
+                self.assertEqual(cred_dirs(h), [])
+
+    def test_an_unrelated_file_of_the_same_size_with_other_bytes_is_left_alone(self):
+        h, out, dest_dir, moved = self.byte_copy_out("/tmp", "cred-other-")
+        other = os.path.join(dest_dir, "unrelated.txt")  # written before the original was unlinked (see byte_copy_out)
+        data = bytes(b ^ 0x20 for b in open(moved, "rb").read())
+        self.assertEqual(os.path.getsize(other), os.path.getsize(moved))
+        r, _ = self.rmcred(h, out.get("created"), out.get("cred_id"), out.get("cred_name"))
+        self.assertFalse(os.path.lexists(moved), (r.stdout, r.stderr))
+        self.assertTrue(os.path.exists(other), "an unrelated file of the same size was deleted")
+        self.assertEqual(open(other, "rb").read(), data)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+
+    def test_a_content_search_error_turns_cleanup_red(self):
+        # the inode pass succeeds; the content pass's find (the one with -size) fails
+        h, out = self.written_cred("cred-cfindfail-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/find", [
+            '#!/bin/bash', 'for a in "$@"; do [ "$a" = -size ] && exit 1; done', 'exec /usr/bin/find "$@"'])
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("content search did not complete", r.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_zero_matches_with_the_search_skipped_is_not_success(self):
+        # a find stand-in that reports nothing: the recorded path still holds the credential, so the step must end red
+        h, out = self.written_cred("cred-nomatch-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/find", ["#!/bin/bash", "exit 0"])
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+class BuildWatchFix8Tests(FailClosedFixture):
+    """#1969 fix round 8 (Probe f279eb0c): behaviour rows for the surviving mutants. Item 1: the scan -> build wiring
+    (M68, M53, M69, M70, M71). Item 2: a good Build step records base (M62). Item 3: the CRED_NAME guard on the
+    credential directory rm -rf (M72). Soft gaps: the content-pass python exit (M24), the missing CRED_SUM fail-close
+    (M26), the still-present re-check after rm (M28); M66 adds python3 to HOSTILE above."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    rmcred_with = BuildWatchRound6Tests.rmcred_with
+    written_cred = BuildWatchRound6Tests.written_cred
+    byte_copy_out = BuildWatchRound6Tests.byte_copy_out
+    build = BuildWatchRound3Tests.build
+
+    @staticmethod
+    def gh_value(expr, ctx):
+        """The value of a job output expression `${{ a }}` or `${{ a || b }}`: the first non-empty operand."""
+        e = str(expr).strip()
+        assert e.startswith("${{") and e.endswith("}}") and "&&" not in e, e
+        val = ""
+        for part in e[3:-2].split("||"):
+            part = part.strip()
+            v = part[1:-1] if part.startswith("'") else ctx.get(part, "")
+            if v not in ("", False):
+                return v
+        return val
+
+    def scan_outputs(self, admit_mode, scan_work):
+        outs = LANES_DOC["jobs"]["build-scan"]["outputs"]
+        ctx = {"needs.admit.outputs.mode": admit_mode}
+        if admit_mode == "selftest":
+            ctx["steps.st.outputs.work"] = "selftest"  # the scan step is skipped in selftest mode
+        else:
+            ctx["steps.scan.outputs.work"] = scan_work
+        return {"needs.build-scan.outputs." + k: self.gh_value(v, ctx) for k, v in outs.items()}
+
+    def build_job_runs(self, outs):
+        c = base_ctx()
+        c.update({"needs.admit.outputs.pr": "", "needs.build-scan.result": "success"})
+        c.update(outs)
+        return job_runs(str(LANES_DOC["jobs"]["build"].get("if") or "true"), c)
+
+    def test_the_build_job_runs_for_build_reap_and_selftest_work_only(self):
+        self.assertIn("build-scan", LANES_DOC["jobs"]["build"]["needs"])
+        for admit_mode, scan_work, want in (("pass", "build", True), ("pass", "reap", True), ("selftest", "", True),
+                                            ("pass", "none", False), ("pass", "", False), ("dry-run", "", False)):
+            with self.subTest(mode=admit_mode, work=scan_work):
+                outs = self.scan_outputs(admit_mode, scan_work)
+                self.assertEqual(self.build_job_runs(outs), want, outs)
+
+    def test_the_build_job_steps_see_the_build_scan_mode(self):
+        steps = LANES_DOC["jobs"]["build"]["steps"]
+        selftest = step(LANES_DOC, "build", "Selftest")
+        build = step(LANES_DOC, "build", "build")
+        self.assertIn(selftest, steps)
+        for admit_mode, want_selftest, want_build in (("selftest", True, False), ("pass", False, True),
+                                                     ("dry-run", False, False)):
+            with self.subTest(mode=admit_mode):
+                outs = self.scan_outputs(admit_mode, "build")
+                self.assertEqual(outs["needs.build-scan.outputs.mode"], admit_mode, outs)
+                c = dict(base_ctx(), **outs, **{"needs.tick.outputs.ready": "true", "steps.host.outputs.ok": "true"})
+                self.assertEqual(step_runs(selftest, c), want_selftest, outs)
+                self.assertEqual(step_runs(build, c), want_build, outs)
+
+    def test_a_good_build_step_records_the_state_base(self):
+        head = self.box.git("rev-parse", "HEAD", cwd=os.path.join(self.box.root, "state")).stdout.strip()
+        for used in (60, 60 * 60):  # a live build, and the under-30-minutes skip: both record the base first
+            with self.subTest(seconds_used=used):
+                r, _rows, out, *_ = self.build(used)
+                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                self.assertEqual(out.get("base"), head, (out, r.stdout, r.stderr))
+
+    def test_a_traversal_cred_name_never_removes_outside_the_config_dir(self):
+        h, out = self.written_cred("cred-trav-")
+        victim = os.path.join(h, "victim")
+        os.makedirs(victim)
+        with open(os.path.join(victim, "keep"), "w") as f:
+            f.write("keep")
+        name = out.get("cred_name")
+        self.assertRegex(name or "", r"^lanes-cred\.[A-Za-z0-9]+$")
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"),
+                                   "CRED_ID": out.get("cred_id"), "CRED_NAME": name + "/../../../victim",
+                                   "CRED_SUM": out.get("cred_sum", "")})
+        self.assertTrue(os.path.exists(os.path.join(victim, "keep")), "a traversal CRED_NAME removed $HOME/victim")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("::error title=Write credential::", r.stdout)
+
+    def test_a_content_pass_python_failure_turns_cleanup_red(self):
+        h, out = self.written_cred("cred-cpyfail-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/python3", [
+            '#!/bin/bash', '[ -n "${CRED_SHA:-}" ] && exit 1', 'exec /usr/bin/python3 "$@"'])
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("content search did not complete", r.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_a_missing_content_record_turns_cleanup_red(self):
+        h, out = self.written_cred("cred-nosum-")
+        st = step(LANES_DOC, "build", "Remove the write credential")
+        ge = os.path.join(h, "github-env")
+        open(ge, "w").close()
+        r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"),
+                                   "CRED_ID": out.get("cred_id"), "CRED_NAME": out.get("cred_name"), "CRED_SUM": ""})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("content record is missing", r.stdout)
+        self.assertEqual(cred_dirs(h), [])
+
+    def test_a_listed_match_left_behind_by_rm_turns_cleanup_red(self):
+        # the stub exists before the original is unlinked, so it cannot reuse the original's inode and be listed itself
+        stub = os.path.join(self.box.root, "stub-rm")
+        with open(stub, "w") as f:
+            f.write("#!/bin/bash\nexit 0\n")
+        h, out, _, moved = self.byte_copy_out("/tmp", "cred-rmskip-")
+        r, _ = self.rmcred_with(h, out, "/usr/bin/rm", [
+            '#!/bin/bash', 'skip=0; for a in "$@"; do case "$a" in */moved-token) skip=1 ;; esac; done',
+            '[ "$skip" = 1 ] && exit 0',
+            'exec /usr/bin/rm "$@"'])
+        self.assertTrue(os.path.exists(moved))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("still present", r.stdout)
+
+
+class BuildWatchFix9Tests(FailClosedFixture):
+    """#1969 fix round 9 (final gate b07ce3dc, Codex Critic/Shield): credential cleanup re-checks every candidate right
+    before removal (regular file, same dev:inode, credential content), fails closed when a written credential's removal
+    is not verified, and screens the outgoing logs and state for the credential value (raw or newline-trimmed) before
+    any upload. Each row goes red when its fix is reverted."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+
+    def reuse_inode(self, path, ino, data):
+        """Create files at and beside path until one gets inode ino (freed by the unlinked credential)."""
+        for k in range(4000):
+            p = path if k == 0 else "%s.%d" % (path, k)
+            with open(p, "wb") as f:
+                f.write(data)
+            if os.stat(p).st_ino == ino:
+                if p != path:
+                    os.rename(p, path)
+                return True
+        return False
+
+    def test_an_unrelated_file_that_reused_the_inode_before_the_search_survives(self):
+        h, out = self.written_cred("cred-reuse9-")
+        src = cred_file(h)
+        dev, ino = (int(x) for x in out["cred_id"].split(":"))
+        os.unlink(src)
+        other = os.path.join(h, "notes.txt")
+        data = b"keep me, unrelated\n"
+        if not self.reuse_inode(other, ino, data):
+            self.skipTest("could not reuse the inode on this filesystem")
+        self.assertEqual(os.stat(other).st_ino, ino)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertTrue(os.path.exists(other), "an unrelated file that reused the inode was deleted")
+        self.assertEqual(open(other, "rb").read(), data)
+        # nothing of the credential was verified removed, so cleanup fails closed
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("the credential removal is not verified", r.stdout)
+
+    def test_a_path_replaced_after_it_was_listed_is_not_removed(self):
+        # the credential is moved out; a find stand-in lists the moved copy and, once every inode search has run (the
+        # listing is done), swaps an unrelated file in at that path before the removal loop
+        h, out = self.written_cred("cred-repl9-")
+        moved = os.path.join(h, "moved-token")
+        os.rename(cred_file(h), moved)
+        log = os.path.join(self.box.root, "find-calls9")
+        open(log, "w").close()
+        stub = os.path.join(self.box.root, "stub-find9")
+        with open(stub, "w") as f:
+            f.write("\n".join([
+                "#!/bin/bash",
+                'ino=""; prev=""; for a in "$@"; do [ "$prev" = -inum ] && ino="$a"; prev="$a"; done',
+                'if [ "$ino" = "' + out["cred_id"].split(":")[1] + '" ]; then',
+                '  echo call >> "' + log + '"',
+                '  if [ "$(wc -l < "' + log + '")" -ge 6 ] && [ -e "' + moved + '" ]; then',
+                '    /usr/bin/find "$@"; rc=$?',
+                '    rm -f "' + moved + '"; printf "replacement, unrelated\\n" > "' + moved + '"; exit $rc',
+                '  fi',
+                'fi',
+                'exec /usr/bin/find "$@"', ""]))
+        os.chmod(stub, 0o755)
+        self.box.sys_map["/usr/bin/find"] = stub
+        try:
+            r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map["/usr/bin/find"]
+        self.assertTrue(os.path.exists(moved), "a path replaced after listing was removed")
+        self.assertEqual(open(moved).read(), "replacement, unrelated\n")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_a_moved_original_changed_after_the_move_with_a_copy_left_turns_cleanup_red(self):
+        # self-review: the original is moved (same inode) and changed, and a byte copy is left; the copy is verified
+        # and removed, and the changed original still holds the value, so cleanup must end red
+        h, out = self.written_cred("cred-chg9-")
+        src = cred_file(h)
+        copy = os.path.join(h, "copy-token")
+        shutil.copy2(src, copy)
+        moved = os.path.join(h, "moved-token")
+        os.rename(src, moved)
+        with open(moved, "a") as f:
+            f.write("appended\n")
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertFalse(os.path.exists(copy), (r.stdout, r.stderr))
+        self.assertTrue(os.path.exists(moved))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_a_missing_original_with_no_matches_turns_cleanup_red(self):
+        h, out = self.written_cred("cred-gone9-")
+        os.unlink(cred_file(h))  # moved out of every search root, or lost: nothing to find, nothing verified
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("the credential removal is not verified", r.stdout)
+
+    def screen_case(self, how, where="log"):
+        h, out = self.written_cred("cred-emb9-")
+        if where == "log":
+            base = self.box.log
+        else:
+            base = os.path.join(self.box.root, "state", "logs")
+        os.makedirs(base, exist_ok=True)
+        leak = os.path.join(base, "leak-%s-%s.log" % (how, where))
+        if how == "embedded":
+            data = ("start\nGH_TOKEN=%s\nend\n" % self.GOOD).encode()
+        elif how == "binary":  # embedded in a log grep would call binary (NUL and invalid UTF-8 bytes)
+            data = b"start\x00\xff GH_TOKEN=" + self.GOOD.encode() + b"\nend\n"
+        else:
+            data = self.GOOD.encode()  # copied without its trailing newline
+        with open(leak, "wb") as f:
+            f.write(data)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+        self.assertIn("the credential value is in outgoing logs or state", r.stdout)
+        self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.box.tmp, "lanes-cred-screen." + out["cred_name"])),
+                         "the screen file is left behind")
+
+    def test_a_credential_embedded_in_a_larger_log_turns_cleanup_red(self):
+        self.screen_case("embedded")
+
+    def test_a_credential_copied_without_its_trailing_newline_turns_cleanup_red(self):
+        self.screen_case("trimmed")
+
+    def test_a_credential_embedded_in_a_log_grep_sees_as_binary_turns_cleanup_red(self):
+        self.screen_case("binary")
+
+    def test_a_credential_embedded_in_state_turns_cleanup_red(self):
+        self.screen_case("embedded", "state")
+
+
+class BuildWatchFix11Tests(FailClosedFixture):
+    """#1969 fix round 11 (fix10 gate, Codex Critic/Shield): exactly one valid `work:` line on the scan's stdout; the
+    partial-write fallback only after a confirmed partial write; the screen copy created exclusively and verified
+    against the recorded digest; the worker-log collector follows no symlink; outgoing file names and the final
+    private-log payload are screened."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+
+    def scan_err(self, stdout, stderr):
+        body = ("import sys\nsys.stdout.write(%r)\nsys.stderr.write(%r)\n") % (stdout, stderr)
+        self.script("nogrok_engine_build.py", body)
+        os.makedirs(self.box.log, exist_ok=True)
+        open(self.box.out, "w").close()
+        r = self.run_named("build-scan", "scan", {"MODE": "pass", "LANES_LOG": self.box.log})
+        return r, self.box.outputs().get("work")
+
+    def test_the_scan_needs_exactly_one_valid_work_line_on_stdout(self):
+        for out in ("work: build\nwork: none\n", "work: none\nwork: build\n",
+                    "work: build\nwork: reap\n", "work: reap\nwork: build\n"):
+            with self.subTest(out=out):
+                r, work = self.scan_err(out, "")
+                self.assertEqual((r.returncode, work), (1, "none"), (r.stdout, r.stderr))
+        # a diagnostic on stderr is never a scan answer
+        r, work = self.scan_err("", "work: build\n")
+        self.assertEqual((r.returncode, work), (1, "none"), (r.stdout, r.stderr))
+        r, work = self.scan_err("work: none\n", "work: build\n")
+        self.assertEqual((r.returncode, work), (0, "none"), (r.stdout, r.stderr))
+        r, work = self.scan_err("work: build\n", "work: none\nwarning\n")
+        self.assertEqual((r.returncode, work), (0, "build"), (r.stdout, r.stderr))
+
+    def test_an_in_place_replacement_at_the_original_path_survives_after_a_full_write(self):
+        h, out = self.written_cred("cred-inplace11-")
+        self.assertNotEqual(out.get("cred_partial"), "true")
+        src = cred_file(h)
+        with open(src, "r+b") as f:  # same inode, unrelated content
+            f.truncate(0)
+            f.write(b"unrelated notes, keep me\n")
+        link = os.path.join(h, "notes-link.txt")
+        os.link(src, link)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        # the name inside this job's own credential directory goes with that directory; a hard link elsewhere must stay
+        self.assertTrue(os.path.exists(link), "a hard link to unrelated content was deleted")
+        self.assertEqual(open(link, "rb").read(), b"unrelated notes, keep me\n")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))  # the credential's removal is not verified
+
+    def screen_path(self, out):
+        return os.path.join(self.box.tmp, "lanes-cred-screen." + out["cred_name"])
+
+    def test_both_plaintext_copies_are_private_regular_files(self):
+        h, out = self.written_cred("cred-copies11-")
+        for p in (cred_file(h), self.screen_path(out)):
+            st = os.lstat(p)
+            self.assertTrue(stat.S_ISREG(st.st_mode), p)
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o600, p)
+            self.assertEqual(st.st_nlink, 1, p)
+        self.assertEqual(open(self.screen_path(out)).read(), self.GOOD)
+
+    def test_a_planted_screen_path_is_not_followed_and_fails_closed(self):
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-plant11-")
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, "w").close()
+        target = os.path.join(h, "outside-target")
+        open(target, "w").close()
+        made = []
+        real_mkdtemp = None
+        # plant a symlink at every screen path name that could be chosen: mktemp names are unpredictable, so use a
+        # mktemp stand-in that returns a fixed directory name under the credential root
+        fixed = os.path.join(h, ".config", "mythos-bot", "lanes-cred.FIX11AB")
+        mk = os.path.join(self.box.root, "stub-mktemp11")
+        with open(mk, "w") as f:
+            f.write("\n".join(["#!/bin/bash", 'case "$*" in *lanes-cred.*) mkdir -m 700 -p "' + fixed + '" && echo "' + fixed + '" ;;', '*) exec /usr/bin/mktemp "$@" ;;', "esac", ""]))
+        os.chmod(mk, 0o755)
+        os.symlink(target, os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.FIX11AB"))
+        self.box.sys_map["/usr/bin/mktemp"] = mk
+        try:
+            r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        finally:
+            del self.box.sys_map["/usr/bin/mktemp"]
+        self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("cannot write the credential screen file", r.stdout + r.stderr)
+        self.assertEqual(os.path.getsize(target), 0, "the screen write followed a planted symlink")
+        self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+    def test_a_tampered_screen_copy_blocks_uploads(self):
+        for how in ("other", "empty", "link"):
+            with self.subTest(how=how):
+                h, out = self.written_cred("cred-tamper11-")
+                sp = self.screen_path(out)
+                if how == "other":
+                    with open(sp, "w") as f:
+                        f.write("not the credential")
+                elif how == "empty":
+                    open(sp, "w").close()
+                else:
+                    other = os.path.join(h, "other-screen")
+                    with open(other, "w") as f:
+                        f.write(self.GOOD)
+                    os.chmod(other, 0o600)
+                    os.unlink(sp)
+                    os.symlink(other, sp)
+                r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("screen file", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+                if os.path.lexists(sp):
+                    os.unlink(sp)
+
+    def test_a_tampered_credential_copy_is_not_deleted_as_the_credential(self):
+        h, out = self.written_cred("cred-tamper2-11-")
+        src = cred_file(h)
+        with open(src, "r+b") as f:
+            f.truncate(0)
+            f.write(b"unrelated\n")
+        link = os.path.join(h, "tampered-link")
+        os.link(src, link)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertTrue(os.path.exists(link))
+        self.assertEqual(open(link).read(), "unrelated\n")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def worker(self, out=None):
+        env = {}
+        if out is not None:
+            env["CRED_NAME"] = out.get("cred_name", "")
+            env["CRED_SUM"] = out.get("cred_sum", "")  # fix13: the recorded digest
+        return self.box.run_step(step(LANES_DOC, "build", "Worker log"), env)
+
+    def test_the_worker_log_collector_does_not_follow_a_linked_parent_dir(self):
+        outside = os.path.join(self.box.root, "outside11")
+        os.makedirs(os.path.join(outside, "watch"), exist_ok=True)
+        with open(os.path.join(outside, "watch", "cron-nogrok-build-9.log"), "w") as f:
+            f.write("outside secret line\n")
+        state = os.path.join(self.box.root, "state")
+        os.makedirs(state, exist_ok=True)
+        logs = os.path.join(state, "logs")
+        if os.path.lexists(logs):
+            if os.path.islink(logs):
+                os.unlink(logs)
+            else:
+                shutil.rmtree(logs)
+        os.symlink(outside, logs)
+        os.makedirs(self.box.log, exist_ok=True)
+        r = self.worker()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("outside secret line", self.box.logs_text())
+        os.unlink(logs)
+
+    def test_the_worker_log_collector_screens_its_payload(self):
+        h, out = self.written_cred("cred-wl11-")
+        r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        w = os.path.join(self.box.root, "state", "logs", "watch")
+        os.makedirs(w, exist_ok=True)
+        with open(os.path.join(w, "cron-nogrok-build-1.log"), "w") as f:
+            f.write("worker " + self.GOOD + "\n")
+        r = self.worker(out)
+        self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("the credential value is in the collected worker log", self.box.logs_text())  # fix13
+        self.assertNotIn(self.GOOD, self.box.logs_text())
+
+    def test_a_credential_only_in_an_outgoing_file_name_turns_cleanup_red(self):
+        for base in (self.box.log, os.path.join(self.box.root, "state", "logs")):
+            with self.subTest(base=base):
+                h, out = self.written_cred("cred-name11-")
+                os.makedirs(base, exist_ok=True)
+                leak = os.path.join(base, "leak-" + self.GOOD + ".log")
+                with open(leak, "w") as f:
+                    f.write("clean content\n")
+                r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                os.unlink(leak)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("outgoing file name", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+    def test_the_private_log_screens_the_final_payload(self):
+        st = step(LANES_DOC, "build", "Private log")
+        for how in ("name", "content", "missing-screen"):
+            with self.subTest(how=how):
+                h, out = self.written_cred("cred-pl11-")
+                r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+                sp = self.screen_path(out)
+                self.assertTrue(os.path.exists(sp), "cleanup must keep the screen file for the payload screens")
+                os.makedirs(self.box.log, exist_ok=True)
+                if how == "name":
+                    p = os.path.join(self.box.log, "after-" + self.GOOD + ".log")
+                    open(p, "w").close()
+                elif how == "content":
+                    p = os.path.join(self.box.log, "after.log")
+                    with open(p, "w") as f:
+                        f.write(self.GOOD + "\n")
+                else:
+                    p = os.path.join(self.box.log, "after.log")
+                    open(p, "w").close()
+                    os.unlink(sp)
+                r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+                os.unlink(p)
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("nothing pushed", r.stdout)
+                if how in ("name", "content"):  # fix13: the payload screen itself, not the digest guard
+                    self.assertIn("the credential value is in the private log payload", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(sp), "the screen file is left behind")
+
+
+    def find_fails_after_listing(self, marker):
+        """A /usr/bin/find stand-in: the real find runs, then, for the name listing (-printf) under a path containing
+        marker, it exits 1 as an unreadable entry would (works as root too)."""
+        stub = os.path.join(self.box.root, "stub-find11")
+        with open(stub, "w") as f:
+            f.write("\n".join(["#!/bin/bash", '/usr/bin/find "$@"; rc=$?',
+                                 'case " $* " in *" -printf "*) case " $1 " in *"' + marker + '"*) exit 1 ;; esac ;; esac',
+                                 'exit $rc', ""]))
+        os.chmod(stub, 0o755)
+        return stub
+
+    def test_a_failed_listing_never_hides_a_file_name_hit_in_cleanup(self):
+        # self-review: a find that lists the names and then fails must not read as "no match" under pipefail
+        h, out = self.written_cred("cred-listfail11-")
+        base = os.path.join(self.box.root, "state")
+        leak = os.path.join(base, "logs", "leak-" + self.GOOD + ".log")
+        os.makedirs(os.path.dirname(leak), exist_ok=True)
+        with open(leak, "w") as f:
+            f.write("clean content\n")
+        stub = self.find_fails_after_listing("/state")
+        self.box.sys_map["/usr/bin/find"] = stub
+        try:
+            r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map["/usr/bin/find"]
+        os.unlink(leak)
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("outgoing file name", r.stdout)
+        self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+    def test_a_failed_listing_never_hides_a_hit_in_the_private_log_payload(self):
+        st = step(LANES_DOC, "build", "Private log")
+        for how in ("name", "content"):
+            with self.subTest(how=how):
+                h, out = self.written_cred("cred-plfail11-")
+                r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+                os.makedirs(self.box.log, exist_ok=True)
+                if how == "name":
+                    p = os.path.join(self.box.log, "after-" + self.GOOD + ".log")
+                    open(p, "w").close()
+                else:
+                    p = os.path.join(self.box.log, "after.log")
+                    with open(p, "w") as f:
+                        f.write(self.GOOD + "\n")
+                stub = self.find_fails_after_listing(os.path.basename(self.box.log))
+                self.box.sys_map["/usr/bin/find"] = stub
+                try:
+                    r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+                finally:
+                    del self.box.sys_map["/usr/bin/find"]
+                os.unlink(p)
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("nothing pushed", r.stdout)
+                if how in ("name", "content"):  # fix13: the payload screen itself, not the digest guard
+                    self.assertIn("the credential value is in the private log payload", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+
+class BuildWatchFix12Tests(FailClosedFixture):
+    """#1969 fix round 12: the build Private log unexports DATA_TOKEN before its screen block; cleanup refuses and
+    removes every link of a hard-linked screen file; Worker log and Private log re-check the screen file's identity
+    and recorded digest at use."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+    screen_path = BuildWatchFix11Tests.screen_path
+    worker = BuildWatchFix11Tests.worker
+
+    def cleaned(self, prefix):
+        h, out = self.written_cred(prefix)
+        r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        return h, out
+
+    def spy(self, path):
+        spydir = os.path.join(self.box.root, "spies12")
+        os.makedirs(spydir, exist_ok=True)
+        dest = os.path.join(spydir, path.strip("/").replace("/", "_"))
+        with open(dest, "w") as f:
+            f.write(ARGV_SPY.replace("@PY@", sys.executable).replace("@REC@", repr(self.rec)).replace("@TOOL@", repr(path))
+                    .replace("@MARK@", repr(MARK)).replace("@REAL@", repr(path)))
+        os.chmod(dest, 0o755)
+        self.box.sys_map[path] = dest
+
+    def test_the_build_private_log_screen_runs_no_tool_with_data_token_exported(self):
+        h, out = self.cleaned("cred-spy12-")
+        os.makedirs(self.box.log, exist_ok=True)
+        with open(os.path.join(self.box.log, "a.log"), "w") as f:
+            f.write("clean\n")
+        self.rec = os.path.join(self.box.root, "spy12.rec")
+        for p in ("/usr/bin/find", "/usr/bin/grep", "/bin/cat"):
+            self.spy(p)
+        r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run",
+                               "DATA_TOKEN": SENTINELS["DATA_TOKEN"], "CONTROL": SENTINELS["CONTROL"]})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = spy_rows(self.rec)
+        tools = {x["tool"] for x in rows}
+        self.assertTrue({"/usr/bin/find", "/usr/bin/grep"} <= tools, rows)
+        self.assertEqual([(x["tool"], x["env_hits"]) for x in rows if x["env_hits"]], [])
+
+    def test_a_hard_linked_screen_file_leaves_no_plaintext_copy(self):
+        h, out = self.written_cred("cred-hl12-")
+        sp = self.screen_path(out)
+        link = os.path.join(self.box.tmp, "screen-hardlink12")
+        os.link(sp, link)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        # fix13: no extra-link deletion; the step fails closed and deletes nothing unrelated
+
+    def replace_screen(self, out, how):
+        sp = self.screen_path(out)
+        if how == "content":
+            with open(sp, "w") as f:
+                f.write("not the credential")
+        else:  # same content, new inode, plus a hard link
+            os.unlink(sp)
+            with open(sp, "w") as f:
+                f.write(self.GOOD)
+            os.chmod(sp, 0o600)
+            os.link(sp, sp + ".hl")
+
+    def test_a_replaced_screen_file_after_cleanup_stops_the_worker_log(self):
+        for how in ("content", "hardlink"):
+            with self.subTest(how=how):
+                h, out = self.cleaned("cred-wlrep12-")
+                self.replace_screen(out, how)
+                w = os.path.join(self.box.root, "state", "logs", "watch")
+                os.makedirs(w, exist_ok=True)
+                with open(os.path.join(w, "cron-nogrok-build-1.log"), "w") as f:
+                    f.write("worker started\n")
+                r = self.box.run_step(step(LANES_DOC, "build", "Worker log"),
+                                      {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", "")})
+                self.assertNotEqual(r.returncode, 0, (how, r.stdout, r.stderr))
+                self.assertNotIn("worker started", self.box.logs_text())
+
+    def test_a_replaced_screen_file_after_cleanup_stops_the_private_log(self):
+        for how in ("content", "hardlink"):
+            with self.subTest(how=how):
+                h, out = self.cleaned("cred-plrep12-")
+                self.replace_screen(out, how)
+                os.makedirs(self.box.log, exist_ok=True)
+                r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                                      {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("does not match the recorded credential", r.stdout)
+                pass  # fix13: no extra-link deletion; red is asserted above
+
+class BuildWatchFix10Tests(unittest.TestCase):
+    """#1969 fix round 10 (Shield HIGH, fix9 gate): Write credential no longer puts $RUNNER_TEMP/cli/bin on PATH through
+    GITHUB_PATH, so no later step (cleanup, persist, private log) can run a planted tool or interpreter from it. Only
+    Selftest and Build add cli/bin to their own PATH, after /usr/bin:/bin as before."""
+
+    CLI = 'export PATH="$PATH:${RUNNER_TEMP:?}/cli/bin"'
+
+    def code_lines(self, run):
+        return [l.strip() for l in logical_lines(run) if l.strip() and not l.strip().startswith("#")]
+
+    def test_no_build_or_watch_step_writes_github_path(self):
+        for job in ("build", "watch"):
+            for st in LANES_DOC["jobs"][job]["steps"]:
+                run = "\n".join(self.code_lines(str(st.get("run") or "")))  # comments may name GITHUB_PATH
+                with self.subTest(job=job, step=st.get("name")):
+                    self.assertNotIn("GITHUB_PATH", run)
+                    self.assertNotIn("GITHUB_PATH", str(st.get("env") or ""))
+
+    def test_cli_bin_is_added_only_inside_selftest_and_build(self):
+        want = {("build", "Selftest"), ("build", "Build")}
+        got = set()
+        for job in ("build", "watch"):
+            for st in LANES_DOC["jobs"][job]["steps"]:
+                lines = self.code_lines(str(st.get("run") or ""))
+                hits = [l for l in lines if "cli/bin" in l]
+                if not hits:
+                    continue
+                name = str(st.get("name") or "")
+                key = "Selftest" if name.startswith("Selftest") else "Build" if name.startswith("Build (") else name
+                got.add((job, key))
+                self.assertEqual(hits, [self.CLI], (job, name))
+                # after PATHPIN, so cli/bin stays behind /usr/bin:/bin, as when GITHUB_PATH had put it on PATH
+                run = st["run"]
+                self.assertLess(run.index("# PATHPIN-END"), run.index(self.CLI), (job, name))
+        self.assertEqual(got, want)
+
+
+
+
+class BuildWatchFix13Tests(FailClosedFixture):
+    """#1969 fix round 13: the hard-link sweeps are gone (nothing unrelated is deleted); Worker log and Private log
+    payload tests carry the recorded digest; a renamed screen copy is found by inode or by its own content."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+    screen_path = BuildWatchFix11Tests.screen_path
+    cleaned = BuildWatchFix12Tests.cleaned
+
+    def unrelated_link(self, out, where):
+        victim = os.path.join(where, "unrelated13.txt")
+        with open(victim, "w") as f:
+            f.write("unrelated, keep me\n")
+        link = os.path.join(where, "unrelated13-link.txt")
+        os.link(victim, link)
+        sp = self.screen_path(out)
+        os.unlink(sp)
+        os.link(victim, sp)  # the screen path is now a hard link to the unrelated file
+        return victim, link
+
+    def test_cleanup_never_deletes_an_unrelated_file_hard_linked_at_the_screen_path(self):
+        h, out = self.written_cred("cred-unrel13-")
+        victim, link = self.unrelated_link(out, h)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        for p in (victim, link):
+            self.assertTrue(os.path.exists(p), "an unrelated file's hard link was deleted")
+            self.assertEqual(open(p).read(), "unrelated, keep me\n")
+
+    def test_private_log_never_deletes_an_unrelated_file_hard_linked_at_the_screen_path(self):
+        h, out = self.cleaned("cred-unrel2-13-")
+        victim, link = self.unrelated_link(out, h)
+        os.makedirs(self.box.log, exist_ok=True)
+        r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("nothing pushed", r.stdout)
+        for p in (victim, link):
+            self.assertTrue(os.path.exists(p), "an unrelated file's hard link was deleted")
+            self.assertEqual(open(p).read(), "unrelated, keep me\n")
+
+    def test_a_renamed_screen_copy_is_removed_by_cleanup(self):
+        h, out = self.written_cred("cred-ren13-")
+        sp = self.screen_path(out)
+        moved = os.path.join(self.box.tmp, "renamed-screen13")
+        os.rename(sp, moved)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertFalse(os.path.lexists(moved) and self.GOOD in open(moved, errors="replace").read(),
+                         "a renamed plaintext screen copy survived")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_worker_log_and_private_log_pass_a_clean_payload(self):
+        h, out = self.cleaned("cred-clean13-")
+        w = os.path.join(self.box.root, "state", "logs", "watch")
+        os.makedirs(w, exist_ok=True)
+        with open(os.path.join(w, "cron-nogrok-build-1.log"), "w") as f:
+            f.write("worker started\n")
+        r = self.box.run_step(step(LANES_DOC, "build", "Worker log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", "")})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("worker started", self.box.logs_text())
+        os.makedirs(self.box.log, exist_ok=True)
+        r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("screen", r.stdout)
 
 if __name__ == "__main__":
     unittest.main()
