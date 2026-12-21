@@ -77,8 +77,10 @@ function runGuard(names) {
     };
     git('init', '-q');
     for (const n of names) {
-      fs.mkdirSync(path.dirname(path.join(dir, n)), { recursive: true });
-      fs.writeFileSync(path.join(dir, n), 'x');
+      // Buffer names keep raw bytes (e.g. 0xFF) that a JS string cannot hold.
+      const full = Buffer.concat([Buffer.from(dir + '/'), Buffer.isBuffer(n) ? n : Buffer.from(n)]);
+      fs.mkdirSync(full.subarray(0, full.lastIndexOf(0x2f)), { recursive: true });
+      fs.writeFileSync(full, 'x');
     }
     git('add', '-A');
     fs.writeFileSync(path.join(rt, 'guard.sh'), guard.run);
@@ -361,5 +363,48 @@ for (const name of ['NULL .txt', 'COMET .md', 'CON-x .txt', 'src/nullable .txt',
   test(`filename guard accepts the normal name with a space before the extension: ${JSON.stringify(name)}`, () => {
     const r = runGuard([name]);
     assert.equal(r.status, 0, r.out);
+  });
+}
+
+// Fix round 7 (Codex Critic): git allows raw bytes in filenames, so the reserved rule must not have to match
+// the rest of the component after the stem. Raw-byte names are passed as Buffers.
+// Each name is a list of UTF-8 text pieces and raw byte values, e.g. ['NUL.', 0xff, '.txt'].
+const raw = (...parts) => Buffer.concat(parts.map((p) => (typeof p === 'number' ? Buffer.from([p]) : Buffer.from(p, 'utf8'))));
+for (const name of [
+  ['NUL.', 0xff, '.txt'], ['src/COM1 .', 0xff], ['COM\u00b9.', 0xff], ['nul .', 0xc0, 0xaf, '.log'],
+]) {
+  test(`filename guard rejects reserved device name with raw bytes after the stem: ${JSON.stringify(name)}`, () => {
+    const r = runGuard(['ok.md', raw(...name)]);
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /Windows-reserved device name/);
+  });
+}
+
+// \xffNUL.txt and NUL\xff.txt are accepted: the component does not start with a reserved stem followed by the
+// end, spaces, or a dot, so Windows does not treat it as a device name. ok\xff.txt is an ordinary name.
+// grep -P in C.UTF-8 returns 1 (no match) on these invalid UTF-8 bytes rather than erroring, so they pass
+// the reserved and trailing rules normally; a grep error would still fail the step (exit other than 0 or 1).
+for (const name of [
+  [0xff, 'NUL.txt'], ['NUL', 0xff, '.txt'], ['ok', 0xff, '.txt'], ['src/ok', 0xff],
+]) {
+  test(`filename guard accepts a non-reserved name with raw bytes: ${JSON.stringify(name)}`, () => {
+    const r = runGuard([raw(...name)]);
+    assert.equal(r.status, 0, r.out);
+  });
+}
+
+test('reserved-name rule does not consume the extension (no .*)', () => {
+  const guard = steps().find((s) => String(s.name || '').includes('Windows-illegal'));
+  const line = guard.run.split('\n').find((l) => l.trim().startsWith('reserved='));
+  assert.ok(line);
+  assert.doesNotMatch(line, /\.\*/);
+});
+
+// Raw bytes next to the other rules: the trailing-dot/space rule and the illegal-character rule must still
+// reject when the component also holds an invalid UTF-8 byte.
+for (const name of [['ok', 0xff, '.'], ['ok', 0xff, ' '], ['dir', 0xff, './x'], ['a', 0xff, ':b'], ['a', 0xff, '\tb']]) {
+  test(`filename guard rejects a raw-byte name that breaks another rule: ${JSON.stringify(name)}`, () => {
+    const r = runGuard(['fine.md', raw(...name)]);
+    assert.notEqual(r.status, 0, r.out);
   });
 }

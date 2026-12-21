@@ -94,7 +94,7 @@ jobs:
             crc=$?
             set -e
           }
-          reserved='(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|¹|²|³))(?: *\..*| *[. ]*)?$'
+          reserved='(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|¹|²|³))(?: *\.| *$|$)'
           trailing='[. ]$'
           for rule in "$reserved" "$trailing"; do
             check_components "$rule"
