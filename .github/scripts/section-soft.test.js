@@ -155,7 +155,7 @@ function runBaseGuard(baseRef) {
   }
 }
 
-for (const name of ['section/fix+docs', 'section/café', 'section/a&b', 'section/x', 'section/a/b.c_d-e']) {
+for (const name of ['section/fix+docs', 'section/café', 'section/a&b', 'section/x', 'section/a/b.c_d-e', 'section/-a', 'section/foo/-bar']) {
   test(`base guard accepts the valid section branch ${name}`, () => {
     const r = runBaseGuard(name);
     assert.equal(r.status, 0, r.out);
@@ -176,7 +176,6 @@ const badNames = {
   'backslash': 'section/a\\b',
   'double dot': 'section/a..b',
   '@{': 'section/a@{b',
-  'leading dash in a component': 'section/-a',
   'trailing dot': 'section/a.',
   'trailing .lock': 'section/a.lock',
   'double slash': 'section/a//b',

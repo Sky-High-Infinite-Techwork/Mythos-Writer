@@ -45,10 +45,10 @@ jobs:
           # Accept any branch name git allows under section/, matching the section/** trigger (e.g. section/fix+docs,
           # section/café). git check-ref-format rejects control chars, space, ~ ^ : ? * [ \ , "..", "@{",
           # a trailing "." or ".lock", "//", a leading or trailing "/", and components starting with ".".
-          # A "-" that starts the name or any "/"-separated part is rejected too, so it can never look like an option.
+          # A "-" inside the name (section/-a, section/foo/-bar) is valid: the name always starts with "section/",
+          # and BASE_REF is only ever passed as a quoted argument, so it can never be read as an option.
           # BASE_REF comes from the job env and is always quoted, never interpolated into the shell.
           if [[ "$BASE_REF" != section/?* ]] \
-            || [[ "$BASE_REF" == -* || "$BASE_REF" == */-* ]] \
             || ! git check-ref-format --branch "$BASE_REF" >/dev/null 2>&1; then
             echo '::error::base is not a valid section/** branch'
             exit 1
