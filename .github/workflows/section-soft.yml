@@ -9,6 +9,8 @@ name: Section soft checks
 on:
   pull_request:
     branches: ['section/**']
+    # edited covers a retarget (base change), so the required check still reports on the new base.
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   group: section-soft-pr-${{ github.event.pull_request.number }}
@@ -29,6 +31,7 @@ jobs:
       contents: read
     env:
       BASE_REF: ${{ github.base_ref }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,16 +46,33 @@ jobs:
             echo "::error::base '$BASE_REF' is not a section/** branch"
             exit 1
           fi
-          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          # No fetch: checkout runs with persist-credentials: false, so a fetch fails on a private repo.
+          # fetch-depth: 0 already has the base commit in the PR merge commit's history.
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::base commit is missing or not a 40-char sha"
+            exit 1
+          fi
 
       - name: Scan the diff for committed secrets
         run: node .github/scripts/diff-guard.js
 
       - name: Guard, no Windows-illegal filenames in repo
+        shell: bash
         run: |
-          if git ls-files | grep -Pq '[\\<>:"|?*]'; then
+          set -euo pipefail
+          # NUL-delimited (-z), so git never quotes non-ASCII names like caf\303\251.md with backslashes.
+          names="$RUNNER_TEMP/section-soft-tracked-names"
+          git ls-files -z > "$names"
+          set +e
+          grep -zqP '[\\<>:"|?*]' "$names"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
             echo 'ERROR: tracked filenames contain Windows-illegal characters (one of: \ < > : " | ? *):'
-            git ls-files | grep -P '[\\<>:"|?*]'
+            grep -zP '[\\<>:"|?*]' "$names" | tr '\0' '\n'
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "ERROR: filename check failed (grep exit $rc)"
             exit 1
           fi
           echo "Guard passed: no Windows-illegal filenames tracked."
@@ -100,7 +120,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mb=$(git merge-base "origin/${BASE_REF}" HEAD)
+          mb=$(git merge-base "$BASE_SHA" HEAD)
           npm run test -w electron-main -- --changed "$mb" --passWithNoTests \
             --exclude src/uninstallVaultsNsh.oracleClassSweep.*.test.ts \
             --exclude src/uninstallVaultsNsh.guardRegionSweep.equiv*.test.ts \
@@ -110,5 +130,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mb=$(git merge-base "origin/${BASE_REF}" HEAD)
+          mb=$(git merge-base "$BASE_SHA" HEAD)
           npm run test -w frontend -- --changed "$mb" --passWithNoTests
