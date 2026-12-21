@@ -3479,6 +3479,13 @@ class TokenAndLogCopy(PersistFixture):
                 if st.get("id") not in ("persist", "privlog"):
                     continue
                 run = st["run"]
+                # fix12: the build Private log's screen verifier (fixed python, no token) runs before the hand-off
+                vs = run.find('# fix12: re-check identity (regular, owner, 0600, one link)')
+                if vs >= 0:
+                    mk = chr(39) + ' "$screen" && sok=1\n'
+                    ve = run.index(mk, vs) + len(mk)
+                    run = run[:vs] + run[ve:]
+                run = run.replace('export -n DATA_TOKEN', 'export -n DROPPED', 1)  # fix12: unexport, not a use
                 first = run.index('data_token="${DATA_TOKEN:-}"; unset DATA_TOKEN')
                 for m in re.finditer(r"python3|\$PY\b", run):
                     self.assertGreater(m.start(), first, (name, st["id"]))
@@ -6981,7 +6988,9 @@ class BuildWatchRound5Tests(FailClosedFixture):
         for job in NEW_LOG_JOBS:
             run = step(LANES_DOC, job, "privlog")["run"]
             self.assertLess(run.index(guard), run.index("# PRIVLOG-BEGIN"), job)
-            self.assertLess(run.index(guard), run.index("DATA_TOKEN"), job)
+            # fix12: the only earlier mention is the export -n that unexports DATA_TOKEN before the screen block
+            k = run.find('export -n DATA_TOKEN')
+            self.assertLess(run.index(guard), run.index("DATA_TOKEN", k + len("export -n DATA_TOKEN") if k >= 0 else 0), job)
         for job in LOG_JOBS:  # the six older copies are unchanged
             self.assertNotIn(guard, step(LANES_DOC, job, "privlog")["run"], job)
 
@@ -8599,6 +8608,101 @@ class BuildWatchFix11Tests(FailClosedFixture):
                 self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
                 self.assertIn("nothing pushed", r.stdout)
                 self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+
+class BuildWatchFix12Tests(FailClosedFixture):
+    """#1969 fix round 12: the build Private log unexports DATA_TOKEN before its screen block; cleanup refuses and
+    removes every link of a hard-linked screen file; Worker log and Private log re-check the screen file's identity
+    and recorded digest at use."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+    screen_path = BuildWatchFix11Tests.screen_path
+    worker = BuildWatchFix11Tests.worker
+
+    def cleaned(self, prefix):
+        h, out = self.written_cred(prefix)
+        r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        return h, out
+
+    def spy(self, path):
+        spydir = os.path.join(self.box.root, "spies12")
+        os.makedirs(spydir, exist_ok=True)
+        dest = os.path.join(spydir, path.strip("/").replace("/", "_"))
+        with open(dest, "w") as f:
+            f.write(ARGV_SPY.replace("@PY@", sys.executable).replace("@REC@", repr(self.rec)).replace("@TOOL@", repr(path))
+                    .replace("@MARK@", repr(MARK)).replace("@REAL@", repr(path)))
+        os.chmod(dest, 0o755)
+        self.box.sys_map[path] = dest
+
+    def test_the_build_private_log_screen_runs_no_tool_with_data_token_exported(self):
+        h, out = self.cleaned("cred-spy12-")
+        os.makedirs(self.box.log, exist_ok=True)
+        with open(os.path.join(self.box.log, "a.log"), "w") as f:
+            f.write("clean\n")
+        self.rec = os.path.join(self.box.root, "spy12.rec")
+        for p in ("/usr/bin/find", "/usr/bin/grep", "/bin/cat"):
+            self.spy(p)
+        r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run",
+                               "DATA_TOKEN": SENTINELS["DATA_TOKEN"], "CONTROL": SENTINELS["CONTROL"]})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        rows = spy_rows(self.rec)
+        tools = {x["tool"] for x in rows}
+        self.assertTrue({"/usr/bin/find", "/usr/bin/grep"} <= tools, rows)
+        self.assertEqual([(x["tool"], x["env_hits"]) for x in rows if x["env_hits"]], [])
+
+    def test_a_hard_linked_screen_file_leaves_no_plaintext_copy(self):
+        h, out = self.written_cred("cred-hl12-")
+        sp = self.screen_path(out)
+        link = os.path.join(self.box.tmp, "screen-hardlink12")
+        os.link(sp, link)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertFalse(os.path.lexists(sp), "the screen file survived")
+        self.assertFalse(os.path.lexists(link), "a hard-linked plaintext copy survived")
+
+    def replace_screen(self, out, how):
+        sp = self.screen_path(out)
+        if how == "content":
+            with open(sp, "w") as f:
+                f.write("not the credential")
+        else:  # same content, new inode, plus a hard link
+            os.unlink(sp)
+            with open(sp, "w") as f:
+                f.write(self.GOOD)
+            os.chmod(sp, 0o600)
+            os.link(sp, sp + ".hl")
+
+    def test_a_replaced_screen_file_after_cleanup_stops_the_worker_log(self):
+        for how in ("content", "hardlink"):
+            with self.subTest(how=how):
+                h, out = self.cleaned("cred-wlrep12-")
+                self.replace_screen(out, how)
+                w = os.path.join(self.box.root, "state", "logs", "watch")
+                os.makedirs(w, exist_ok=True)
+                with open(os.path.join(w, "cron-nogrok-build-1.log"), "w") as f:
+                    f.write("worker started\n")
+                r = self.box.run_step(step(LANES_DOC, "build", "Worker log"),
+                                      {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", "")})
+                self.assertNotEqual(r.returncode, 0, (how, r.stdout, r.stderr))
+                self.assertNotIn("worker started", self.box.logs_text())
+
+    def test_a_replaced_screen_file_after_cleanup_stops_the_private_log(self):
+        for how in ("content", "hardlink"):
+            with self.subTest(how=how):
+                h, out = self.cleaned("cred-plrep12-")
+                self.replace_screen(out, how)
+                os.makedirs(self.box.log, exist_ok=True)
+                r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                                      {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("does not match the recorded credential", r.stdout)
+                if how == "hardlink":
+                    self.assertFalse(os.path.lexists(self.screen_path(out) + ".hl"), "a hard-linked plaintext copy survived")
 
 
 class BuildWatchFix10Tests(unittest.TestCase):
