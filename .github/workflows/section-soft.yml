@@ -55,7 +55,7 @@ jobs:
           fi
           # No fetch: checkout runs with persist-credentials: false, so a fetch fails on a private repo.
           # fetch-depth: 0 already has the base commit in the PR merge commit's history.
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(git cat-file -t "$BASE_SHA" 2>/dev/null)" != commit ]; then
             echo "::error::base commit is missing or not a 40-char sha"
             exit 1
           fi
@@ -83,24 +83,24 @@ jobs:
             exit 1
           fi
           echo "Guard passed: no Windows-illegal filenames tracked."
-          # Per path component, also reject Windows-reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9,
-          # any case, with or without an extension) and components that end in "." or " ". Components are split
+          # Per path component, also reject Windows-reserved device names (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+          # COM1-9, LPT1-9, and COM/LPT with a superscript 1, 2 or 3; any case, with or without an extension) and components that end in "." or " ". Components are split
           # on "/" inside each NUL-delimited name, so names with newlines are handled too.
           comps="$RUNNER_TEMP/section-soft-path-components"
           tr '/' '\0' < "$names" > "$comps"
           check_components() { # $1 = PCRE for one component; sets crc to grep's exit code
             set +e
-            grep -zqP "$1" "$comps"
+            LC_ALL=C.UTF-8 grep -zqP "$1" "$comps"
             crc=$?
             set -e
           }
-          reserved='(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$'
+          reserved='(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|¹|²|³))(\..*)?$'
           trailing='[. ]$'
           for rule in "$reserved" "$trailing"; do
             check_components "$rule"
             if [ "$crc" -eq 0 ]; then
               echo 'ERROR: tracked paths contain a Windows-reserved device name or a component ending in "." or " ":'
-              grep -zP "$rule" "$comps" | tr '\0' '\n'
+              LC_ALL=C.UTF-8 grep -zP "$rule" "$comps" | tr '\0' '\n'
               exit 1
             elif [ "$crc" -ne 1 ]; then
               echo "ERROR: filename check failed (grep exit $crc)"

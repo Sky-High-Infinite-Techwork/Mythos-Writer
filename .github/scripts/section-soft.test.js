@@ -261,3 +261,86 @@ test('filename guard fails closed when the component check errors (grep exit 2)'
     fs.rmSync(rt, { recursive: true, force: true });
   }
 });
+
+// Fix round 5 (Codex Critic): superscript device names COM/LPT ¹ ² ³, plus CONIN$ and CONOUT$.
+const superscriptRows = [];
+for (const dev of ['COM', 'LPT']) {
+  for (const sup of ['\u00b9', '\u00b2', '\u00b3']) {
+    superscriptRows.push(`${dev}${sup}`, `${dev}${sup}.txt`, `src/${dev.toLowerCase()}${sup}/file.ts`, `${dev}${sup}.tar.gz`);
+  }
+}
+for (const name of [...superscriptRows, 'CONIN$', 'conout$.txt', 'src/ConIn$/x.ts']) {
+  test(`filename guard rejects reserved device name ${JSON.stringify(name)}`, () => {
+    const r = runGuard(['ok.md', name]);
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /Windows-reserved device name/);
+  });
+}
+
+for (const name of ['COM10.txt', 'COMET.txt', 'LPT10', 'src/LPT²x.txt', 'console¹.md', 'CONINPUT.txt']) {
+  test(`filename guard accepts the normal name ${JSON.stringify(name)}`, () => {
+    const r = runGuard([name]);
+    assert.equal(r.status, 0, r.out);
+  });
+}
+
+test('component checks run grep in a UTF-8 locale so superscripts match', () => {
+  const guard = steps().find((s) => String(s.name || '').includes('Windows-illegal'));
+  const greps = guard.run.split('\n').filter((l) => /grep -z/.test(l) && /comps/.test(l));
+  assert.ok(greps.length >= 2);
+  for (const l of greps) assert.match(l, /LC_ALL=C\.UTF-8 grep/);
+});
+
+// Fix round 5 (Codex Critic): the base commit SHA must be a 40-hex id of a commit that exists.
+function runBaseGuardSha(pick) {
+  const guard = steps().find((s) => String(s.name || '').includes('base is a section branch'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'section-soft-sha-'));
+  try {
+    const git = (...a) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    git('init', '-q');
+    fs.writeFileSync(path.join(dir, 'README.md'), 'base');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'base');
+    const ids = {
+      commit: git('rev-parse', 'HEAD'),
+      blob: git('rev-parse', 'HEAD:README.md'),
+      tree: git('rev-parse', 'HEAD^{tree}'),
+    };
+    fs.writeFileSync(path.join(dir, 'guard.sh'), guard.run);
+    const r = spawnSync('bash', [path.join(dir, 'guard.sh')], {
+      cwd: dir,
+      env: { ...process.env, BASE_REF: 'section/x', BASE_SHA: pick(ids) },
+      encoding: 'utf8',
+    });
+    return { status: r.status, out: r.stdout + r.stderr };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('base guard accepts a real commit SHA', () => {
+  const r = runBaseGuardSha((ids) => ids.commit);
+  assert.equal(r.status, 0, r.out);
+});
+
+const badShas = {
+  'a short SHA': () => 'abc123',
+  'a non-hex 40-char SHA': () => 'g'.repeat(40),
+  'a 41-char SHA': (ids) => ids.commit + 'a',
+  'an uppercase SHA': (ids) => ids.commit.toUpperCase(),
+  'an empty SHA': () => '',
+  'a well-formed SHA that is not in the repo': () => '0123456789abcdef0123456789abcdef01234567',
+  'a blob SHA': (ids) => ids.blob,
+  'a tree SHA': (ids) => ids.tree,
+};
+for (const [why, pick] of Object.entries(badShas)) {
+  test(`base guard fails closed on ${why}`, () => {
+    const r = runBaseGuardSha(pick);
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /base commit is missing or not a 40-char sha/);
+  });
+}
