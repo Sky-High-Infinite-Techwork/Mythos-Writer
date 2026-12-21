@@ -83,6 +83,31 @@ jobs:
             exit 1
           fi
           echo "Guard passed: no Windows-illegal filenames tracked."
+          # Per path component, also reject Windows-reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9,
+          # any case, with or without an extension) and components that end in "." or " ". Components are split
+          # on "/" inside each NUL-delimited name, so names with newlines are handled too.
+          comps="$RUNNER_TEMP/section-soft-path-components"
+          tr '/' '\0' < "$names" > "$comps"
+          check_components() { # $1 = PCRE for one component; sets crc to grep's exit code
+            set +e
+            grep -zqP "$1" "$comps"
+            crc=$?
+            set -e
+          }
+          reserved='(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$'
+          trailing='[. ]$'
+          for rule in "$reserved" "$trailing"; do
+            check_components "$rule"
+            if [ "$crc" -eq 0 ]; then
+              echo 'ERROR: tracked paths contain a Windows-reserved device name or a component ending in "." or " ":'
+              grep -zP "$rule" "$comps" | tr '\0' '\n'
+              exit 1
+            elif [ "$crc" -ne 1 ]; then
+              echo "ERROR: filename check failed (grep exit $crc)"
+              exit 1
+            fi
+          done
+          echo 'Guard passed: no Windows-reserved device names or trailing dots or spaces.'
 
       - name: Guard, all .github/workflows/*.yml files must parse as valid YAML
         run: python3 .github/scripts/check-workflow-yaml.py

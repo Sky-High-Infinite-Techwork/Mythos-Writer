@@ -76,7 +76,10 @@ function runGuard(names) {
       assert.equal(r.status, 0, r.stderr);
     };
     git('init', '-q');
-    for (const n of names) fs.writeFileSync(path.join(dir, n), 'x');
+    for (const n of names) {
+      fs.mkdirSync(path.dirname(path.join(dir, n)), { recursive: true });
+      fs.writeFileSync(path.join(dir, n), 'x');
+    }
     git('add', '-A');
     fs.writeFileSync(path.join(rt, 'guard.sh'), guard.run);
     const r = spawnSync('bash', [path.join(rt, 'guard.sh')], {
@@ -204,4 +207,57 @@ test('base guard passes BASE_REF only quoted, from the job env', () => {
     }
   }
   assert.equal(doc().jobs['section-soft'].env.BASE_REF, '${{ github.base_ref }}');
+});
+
+// Final-gate fix round 3 (Codex Critic): per path component, reject Windows-reserved device names and
+// components ending in "." or " ". Behavioral rows run the real guard step in a temp git repo.
+for (const names of [
+  ['console.ts'],
+  ['src/nullable.txt'],
+  ['a.b/c.ts'],
+  ['src/com10.js', 'lpt0.txt', 'auxiliary.md', 'src/dir.d/file e.ts'],
+  ['café/naïve.md'],
+]) {
+  test(`filename guard accepts ${names.join(', ')}`, () => {
+    const r = runGuard(names);
+    assert.equal(r.status, 0, r.out);
+  });
+}
+
+for (const name of [
+  'CON.ts', 'src/nul.txt', 'Aux', 'com1.js', 'lpt9', 'PRN', 'COM9.tar.gz', 'LPT1.log',
+  'dir./x', 'dir /x', 'file.', 'file ',
+]) {
+  test(`filename guard rejects ${JSON.stringify(name)}`, () => {
+    const r = runGuard(['ok.md', name]);
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /Windows-reserved device name|component ending/);
+  });
+}
+
+test('filename guard fails closed when the component check errors (grep exit 2)', () => {
+  const guard = steps().find((s) => String(s.name || '').includes('Windows-illegal'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'section-soft-guard-'));
+  const rt = fs.mkdtempSync(path.join(os.tmpdir(), 'section-soft-rt-'));
+  try {
+    const git = (...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir }).status, 0);
+    git('init', '-q');
+    fs.writeFileSync(path.join(dir, 'ok.md'), 'x');
+    git('add', '-A');
+    // grep stub: the component rules (they start with "(?i)^" or "[. ]") fail with exit 2; others run real grep.
+    const realGrep = spawnSync('bash', ['-c', 'command -v grep'], { encoding: 'utf8' }).stdout.trim();
+    fs.writeFileSync(path.join(rt, 'grep'), `#!/bin/sh\nfor a in "$@"; do case "$a" in '(?i)^'*|'[. ]$'*) exit 2;; esac; done\nexec '${realGrep}' "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(rt, 'guard.sh'), guard.run);
+    const r = spawnSync('bash', [path.join(rt, 'guard.sh')], {
+      cwd: dir,
+      env: { ...process.env, RUNNER_TEMP: rt, PATH: `${rt}:${process.env.PATH}` },
+      encoding: 'utf8',
+    });
+    const out = r.stdout + r.stderr;
+    assert.notEqual(r.status, 0, out);
+    assert.match(out, /filename check failed \(grep exit 2\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(rt, { recursive: true, force: true });
+  }
 });
