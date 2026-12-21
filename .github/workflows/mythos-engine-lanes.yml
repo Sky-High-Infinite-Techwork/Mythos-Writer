@@ -5498,6 +5498,10 @@ jobs:
           except OSError as e:
               sys.exit(f"::error title=Write credential::cannot write the credential screen file ({e.strerror})")
             ' || src_=$?
+          # fix13 (Shield Codex HIGH 2): record the screen copy's dev:inode, so cleanup finds it even if renamed
+          screen_id=""
+          [ "${src_:-0}" -ne 0 ] || screen_id="$(/usr/bin/stat -c %d:%i -- "$screen" 2>/dev/null)" || screen_id=""
+          if [[ "$screen_id" =~ ^[0-9]+:[0-9]+$ ]]; then echo "screen_id=$screen_id" >> "$GITHUB_OUTPUT"; fi
           unset write_token
           # recorded even if the write failed part way, so cleanup finds the file even if it was moved or hard-linked
           # under HOME, RUNNER_TEMP, the workspace or /var/tmp, whatever its name. No identity means the file was not
@@ -5643,6 +5647,7 @@ jobs:
           CRED_NAME: ${{ steps.cred.outputs.cred_name }}
           CRED_SUM: ${{ steps.cred.outputs.cred_sum }}
           CRED_PARTIAL: ${{ steps.cred.outputs.cred_partial }}
+          SCREEN_ID: ${{ steps.cred.outputs.screen_id }}
         run: |
           set -uo pipefail
           # The file backend is off before anything else, on every exit path. A failed GITHUB_ENV write (bookkeeping) does
@@ -5948,9 +5953,63 @@ jobs:
               done
             else
               [ -n "$bad" ] || bad="the credential screen file is missing"
-              # fix12: a hard-linked screen file leaves plaintext copies elsewhere; remove every link to it
-              if [ -f "$screen" ] && [ ! -L "$screen" ] && [ "$(/usr/bin/stat -c %h "$screen" 2>/dev/null)" != 1 ]; then
-                /usr/bin/find "$HOME" "${RUNNER_TEMP:-/nonexistent}" "${GITHUB_WORKSPACE:-/nonexistent}" /var/tmp /tmp /dev/shm -xdev -type f -samefile "$screen" -delete 2>/dev/null || true
+            fi
+          fi
+          # fix13 (Shield Codex HIGH 2): the screen copy holds the credential without its newline, so the content pass
+          # (exact credential length) cannot match it. If it is no longer at its own path with the recorded identity,
+          # find it by the recorded dev:inode or by its own length and sha256, remove it only if it still holds the
+          # screen content, verify it is gone, and end red (later payload screens need it at its path).
+          if [ "${CREATED:-}" = true ] && [[ "${CRED_NAME:-}" =~ ^lanes-cred\.[A-Za-z0-9]+$ ]] && [[ "${CRED_SUM:-}" =~ ^[0-9]+\ [0-9a-f]{64}$ ]]; then
+            screen="${RUNNER_TEMP:-}/lanes-cred-screen.${CRED_NAME:-}"
+            sid="${SCREEN_ID:-}"
+            if ! { [ -f "$screen" ] && [ ! -L "$screen" ] && { [ -z "$sid" ] || [ "$(/usr/bin/stat -c %d:%i -- "$screen" 2>/dev/null)" = "$sid" ]; }; }; then
+              [ -n "$bad" ] || bad="the credential screen file is missing or moved"
+              if [[ "$sid" =~ ^[0-9]+:[0-9]+$ ]]; then
+                while IFS= read -r -d '' f; do
+                  SCREEN_SHA="${CRED_SUM##* }" SCREEN_SIZE="${CRED_SUM%% *}" SCREEN_REC="$sid" /usr/bin/python3 -I -S -c '
+          import hashlib, os, stat, sys
+          want = os.environ.pop("SCREEN_SHA"); size = int(os.environ.pop("SCREEN_SIZE")) - 1
+          rec = os.environ.pop("SCREEN_REC")
+          try:
+              lst = os.lstat(sys.argv[1])
+              if not stat.S_ISREG(lst.st_mode): sys.exit(0)
+              fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+          except OSError:
+              sys.exit(0)
+          try:
+              st = os.fstat(fd)
+              data = os.read(fd, 4096)
+          finally:
+              os.close(fd)
+          same_inode = f"{st.st_dev}:{st.st_ino}" == rec
+          same_content = len(data) == size and hashlib.sha256(data + b"\n").hexdigest() == want
+          if stat.S_ISREG(st.st_mode) and same_content:
+              try:
+                  os.unlink(sys.argv[1])
+              except OSError:
+                  sys.exit(1)
+          sys.exit(0)
+          ' "$f" || [ -n "$bad" ] || bad="cannot remove a moved credential screen file"
+                done < <(for base in "$HOME" "${RUNNER_TEMP:-}" "${GITHUB_WORKSPACE:-}" /var/tmp /tmp /dev/shm; do
+                           [ -d "$base" ] && /usr/bin/find "$base" -xdev -type f \( -inum "${sid##*:}" -o -size "$(( ${CRED_SUM%% *} - 1 ))c" \) -print0 2>/dev/null
+                         done)
+                left=0
+                while IFS= read -r -d '' f; do
+                  SCREEN_SHA="${CRED_SUM##* }" SCREEN_SIZE="${CRED_SUM%% *}" /usr/bin/python3 -I -S -c '
+          import hashlib, os, sys
+          want = os.environ.pop("SCREEN_SHA"); size = int(os.environ.pop("SCREEN_SIZE")) - 1
+          try:
+              fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+          except OSError:
+              sys.exit(1)
+          data = os.read(fd, 4096)
+          os.close(fd)
+          sys.exit(0 if len(data) == size and hashlib.sha256(data + b"\n").hexdigest() == want else 1)
+          ' "$f" && left=1
+                done < <(for base in "$HOME" "${RUNNER_TEMP:-}" "${GITHUB_WORKSPACE:-}" /var/tmp /tmp /dev/shm; do
+                           [ -d "$base" ] && /usr/bin/find "$base" -xdev -type f -size "$(( ${CRED_SUM%% *} - 1 ))c" -print0 2>/dev/null
+                         done)
+                [ "$left" -eq 0 ] || [ -n "$bad" ] || bad="a credential screen copy is still present"
               fi
             fi
           fi
@@ -6300,10 +6359,6 @@ jobs:
           ' "$screen" && sok=1
               fi
               if [ "$sok" != 1 ]; then
-                # fix12: a hard link made after cleanup is another plaintext copy; remove every link to the screen file
-                if [ -f "$screen" ] && [ ! -L "$screen" ] && [ "$(/usr/bin/stat -c %h "$screen" 2>/dev/null)" != 1 ]; then
-                  /usr/bin/find "$HOME" "${RUNNER_TEMP:-/nonexistent}" "${GITHUB_WORKSPACE:-/nonexistent}" /var/tmp /tmp /dev/shm -xdev -type f -samefile "$screen" -delete 2>/dev/null || true
-                fi
                 echo "::error title=Private log::the credential screen file does not match the recorded credential; nothing pushed"; exit 1
               fi
               # self-review: names and contents are screened as two pipelines, each judged by both PIPESTATUS values,

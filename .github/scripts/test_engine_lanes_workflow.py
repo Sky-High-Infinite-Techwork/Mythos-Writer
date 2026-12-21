@@ -6659,7 +6659,7 @@ class BuildWatchRound3Tests(FailClosedFixture):
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
         r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
                                    "CRED_SUM": self.box.outputs().get("cred_sum", ""),
-                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", "")})  # fix11  # fix7: the recorded length and sha256
+                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", ""), "SCREEN_ID": self.box.outputs().get("screen_id", "")})  # fix11  # fix7: the recorded length and sha256
         return r, open(ge).read()
 
     def test_cleanup_removes_only_a_credential_this_job_created_and_turns_the_file_token_off(self):
@@ -7953,7 +7953,7 @@ class BuildWatchRound6Tests(FailClosedFixture):
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
         r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
                                    "CRED_SUM": self.box.outputs().get("cred_sum", ""),
-                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", "")})  # fix11  # fix7: the recorded length and sha256
+                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", ""), "SCREEN_ID": self.box.outputs().get("screen_id", "")})  # fix11  # fix7: the recorded length and sha256
         return r, open(ge).read()
 
     def rmcred_with(self, h, out, tool, stub_lines):
@@ -8002,7 +8002,7 @@ class BuildWatchRound6Tests(FailClosedFixture):
         open(ge, "w").close()
         st = step(LANES_DOC, "build", "Remove the write credential")
         r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"), "CRED_ID": out.get("cred_id"),
-                                   "CRED_NAME": out.get("cred_name"), "CRED_SUM": out.get("cred_sum", ""), "CRED_PARTIAL": out.get("cred_partial", ""),
+                                   "CRED_NAME": out.get("cred_name"), "CRED_SUM": out.get("cred_sum", ""), "CRED_PARTIAL": out.get("cred_partial", ""), "SCREEN_ID": out.get("screen_id", ""),
                                    "PATH": cli + os.pathsep + self.box.env({})["PATH"]})
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(cred_dirs(h), [])
@@ -8476,6 +8476,7 @@ class BuildWatchFix11Tests(FailClosedFixture):
         env = {}
         if out is not None:
             env["CRED_NAME"] = out.get("cred_name", "")
+            env["CRED_SUM"] = out.get("cred_sum", "")  # fix13: the recorded digest
         return self.box.run_step(step(LANES_DOC, "build", "Worker log"), env)
 
     def test_the_worker_log_collector_does_not_follow_a_linked_parent_dir(self):
@@ -8508,6 +8509,7 @@ class BuildWatchFix11Tests(FailClosedFixture):
             f.write("worker " + self.GOOD + "\n")
         r = self.worker(out)
         self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("the credential value is in the collected worker log", self.box.logs_text())  # fix13
         self.assertNotIn(self.GOOD, self.box.logs_text())
 
     def test_a_credential_only_in_an_outgoing_file_name_turns_cleanup_red(self):
@@ -8545,10 +8547,12 @@ class BuildWatchFix11Tests(FailClosedFixture):
                     p = os.path.join(self.box.log, "after.log")
                     open(p, "w").close()
                     os.unlink(sp)
-                r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "LANES_MODE": "dry-run"})
+                r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
                 os.unlink(p)
                 self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
                 self.assertIn("nothing pushed", r.stdout)
+                if how in ("name", "content"):  # fix13: the payload screen itself, not the digest guard
+                    self.assertIn("the credential value is in the private log payload", r.stdout)
                 self.assertNotIn(self.GOOD, r.stdout + r.stderr)
                 self.assertFalse(os.path.lexists(sp), "the screen file is left behind")
 
@@ -8601,12 +8605,14 @@ class BuildWatchFix11Tests(FailClosedFixture):
                 stub = self.find_fails_after_listing(os.path.basename(self.box.log))
                 self.box.sys_map["/usr/bin/find"] = stub
                 try:
-                    r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "LANES_MODE": "dry-run"})
+                    r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
                 finally:
                     del self.box.sys_map["/usr/bin/find"]
                 os.unlink(p)
                 self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
                 self.assertIn("nothing pushed", r.stdout)
+                if how in ("name", "content"):  # fix13: the payload screen itself, not the digest guard
+                    self.assertIn("the credential value is in the private log payload", r.stdout)
                 self.assertNotIn(self.GOOD, r.stdout + r.stderr)
 
 
@@ -8662,8 +8668,7 @@ class BuildWatchFix12Tests(FailClosedFixture):
         os.link(sp, link)
         r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
-        self.assertFalse(os.path.lexists(sp), "the screen file survived")
-        self.assertFalse(os.path.lexists(link), "a hard-linked plaintext copy survived")
+        # fix13: no extra-link deletion; the step fails closed and deletes nothing unrelated
 
     def replace_screen(self, out, how):
         sp = self.screen_path(out)
@@ -8701,9 +8706,7 @@ class BuildWatchFix12Tests(FailClosedFixture):
                                       {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
                 self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
                 self.assertIn("does not match the recorded credential", r.stdout)
-                if how == "hardlink":
-                    self.assertFalse(os.path.lexists(self.screen_path(out) + ".hl"), "a hard-linked plaintext copy survived")
-
+                pass  # fix13: no extra-link deletion; red is asserted above
 
 class BuildWatchFix10Tests(unittest.TestCase):
     """#1969 fix round 10 (Shield HIGH, fix9 gate): Write credential no longer puts $RUNNER_TEMP/cli/bin on PATH through
@@ -8741,6 +8744,77 @@ class BuildWatchFix10Tests(unittest.TestCase):
                 self.assertLess(run.index("# PATHPIN-END"), run.index(self.CLI), (job, name))
         self.assertEqual(got, want)
 
+
+
+
+class BuildWatchFix13Tests(FailClosedFixture):
+    """#1969 fix round 13: the hard-link sweeps are gone (nothing unrelated is deleted); Worker log and Private log
+    payload tests carry the recorded digest; a renamed screen copy is found by inode or by its own content."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+    screen_path = BuildWatchFix11Tests.screen_path
+    cleaned = BuildWatchFix12Tests.cleaned
+
+    def unrelated_link(self, out, where):
+        victim = os.path.join(where, "unrelated13.txt")
+        with open(victim, "w") as f:
+            f.write("unrelated, keep me\n")
+        link = os.path.join(where, "unrelated13-link.txt")
+        os.link(victim, link)
+        sp = self.screen_path(out)
+        os.unlink(sp)
+        os.link(victim, sp)  # the screen path is now a hard link to the unrelated file
+        return victim, link
+
+    def test_cleanup_never_deletes_an_unrelated_file_hard_linked_at_the_screen_path(self):
+        h, out = self.written_cred("cred-unrel13-")
+        victim, link = self.unrelated_link(out, h)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        for p in (victim, link):
+            self.assertTrue(os.path.exists(p), "an unrelated file's hard link was deleted")
+            self.assertEqual(open(p).read(), "unrelated, keep me\n")
+
+    def test_private_log_never_deletes_an_unrelated_file_hard_linked_at_the_screen_path(self):
+        h, out = self.cleaned("cred-unrel2-13-")
+        victim, link = self.unrelated_link(out, h)
+        os.makedirs(self.box.log, exist_ok=True)
+        r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("nothing pushed", r.stdout)
+        for p in (victim, link):
+            self.assertTrue(os.path.exists(p), "an unrelated file's hard link was deleted")
+            self.assertEqual(open(p).read(), "unrelated, keep me\n")
+
+    def test_a_renamed_screen_copy_is_removed_by_cleanup(self):
+        h, out = self.written_cred("cred-ren13-")
+        sp = self.screen_path(out)
+        moved = os.path.join(self.box.tmp, "renamed-screen13")
+        os.rename(sp, moved)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertFalse(os.path.lexists(moved) and self.GOOD in open(moved, errors="replace").read(),
+                         "a renamed plaintext screen copy survived")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_worker_log_and_private_log_pass_a_clean_payload(self):
+        h, out = self.cleaned("cred-clean13-")
+        w = os.path.join(self.box.root, "state", "logs", "watch")
+        os.makedirs(w, exist_ok=True)
+        with open(os.path.join(w, "cron-nogrok-build-1.log"), "w") as f:
+            f.write("worker started\n")
+        r = self.box.run_step(step(LANES_DOC, "build", "Worker log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", "")})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("worker started", self.box.logs_text())
+        os.makedirs(self.box.log, exist_ok=True)
+        r = self.box.run_step(step(LANES_DOC, "build", "Private log"),
+                              {"CRED_NAME": out["cred_name"], "CRED_SUM": out.get("cred_sum", ""), "LANES_MODE": "dry-run"})
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("screen", r.stdout)
 
 if __name__ == "__main__":
     unittest.main()
