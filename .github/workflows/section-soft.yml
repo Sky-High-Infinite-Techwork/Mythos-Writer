@@ -64,12 +64,12 @@ jobs:
           names="$RUNNER_TEMP/section-soft-tracked-names"
           git ls-files -z > "$names"
           set +e
-          grep -zqP '[\\<>:"|?*]' "$names"
+          grep -zqP '[\\\x01-\x1f<>:"|?*]' "$names"
           rc=$?
           set -e
           if [ "$rc" -eq 0 ]; then
-            echo 'ERROR: tracked filenames contain Windows-illegal characters (one of: \ < > : " | ? *):'
-            grep -zP '[\\<>:"|?*]' "$names" | tr '\0' '\n'
+            echo 'ERROR: tracked filenames contain Windows-illegal characters (one of: \ < > : " | ? *, or a control character):'
+            grep -zP '[\\\x01-\x1f<>:"|?*]' "$names" | tr '\0' '\n'
             exit 1
           elif [ "$rc" -ne 1 ]; then
             echo "ERROR: filename check failed (grep exit $rc)"
@@ -121,6 +121,11 @@ jobs:
         run: |
           set -euo pipefail
           mb=$(git merge-base "$BASE_SHA" HEAD)
+          # The vault-uninstaller oracle sweeps (oracleClassSweep.*, guardRegionSweep.equiv*, hardAC.nestedDownloads)
+          # stay excluded here on purpose. They pass on Linux, but they are slow: 36 files / 9648 tests took 22 min
+          # locally, and ci.yml runs them in its own oracle-sweeps job (2 shards, ~21 min per shard, 40 min timeout).
+          # That does not fit this soft check's 15 min timeout or the plan's "a few minutes", and PLAN.md section 2
+          # says part PRs get "No oracle-sweeps". They run in full CI on the section-to-main PR.
           npm run test -w electron-main -- --changed "$mb" --passWithNoTests \
             --exclude src/uninstallVaultsNsh.oracleClassSweep.*.test.ts \
             --exclude src/uninstallVaultsNsh.guardRegionSweep.equiv*.test.ts \

@@ -61,3 +61,68 @@ test('section-soft quick tests keep --changed test selection', () => {
 test('section-soft run steps never inline ${{ }} expressions', () => {
   assert.doesNotMatch(runs(), /\$\{\{/);
 });
+
+// Behavioral rows (PR #1970 re-gate fix round): run the real guard script in a temp git repo.
+const { spawnSync } = require('node:child_process');
+const os = require('node:os');
+
+function runGuard(names) {
+  const guard = steps().find((s) => String(s.name || '').includes('Windows-illegal'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'section-soft-guard-'));
+  const rt = fs.mkdtempSync(path.join(os.tmpdir(), 'section-soft-rt-'));
+  try {
+    const git = (...a) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    git('init', '-q');
+    for (const n of names) fs.writeFileSync(path.join(dir, n), 'x');
+    git('add', '-A');
+    fs.writeFileSync(path.join(rt, 'guard.sh'), guard.run);
+    const r = spawnSync('bash', [path.join(rt, 'guard.sh')], {
+      cwd: dir,
+      env: { ...process.env, RUNNER_TEMP: rt },
+      encoding: 'utf8',
+    });
+    return { status: r.status, out: r.stdout + r.stderr };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(rt, { recursive: true, force: true });
+  }
+}
+
+test('filename guard rejects a tracked name with a tab', () => {
+  const r = runGuard(['ok.md', 'tab\tname.md']);
+  assert.notEqual(r.status, 0, r.out);
+});
+
+test('filename guard rejects a tracked name with a newline', () => {
+  const r = runGuard(['ok.md', 'nl\nname.md']);
+  assert.notEqual(r.status, 0, r.out);
+});
+
+test('filename guard accepts a non-ASCII name like café.md', () => {
+  const r = runGuard(['café.md', 'naïve résumé.md']);
+  assert.equal(r.status, 0, r.out);
+});
+
+test('filename guard still rejects a Windows-illegal backslash name', () => {
+  const r = runGuard(['back\\slash.md']);
+  assert.notEqual(r.status, 0, r.out);
+});
+
+// PR #1970 re-gate, Shield: the vault-uninstaller oracle sweeps are excluded from the soft check on purpose
+// (slow, ~22 min; PLAN.md section 2: part PRs get no oracle-sweeps; they run in full CI on the section-to-main PR).
+// This row goes red if the exclusion loses that stated reason, or if the job timeout stops leaving room for it.
+test('oracle-sweep exclusions in the soft check are deliberate and documented', () => {
+  const step = steps().find((s) => String(s.name || '').startsWith('Quick tests (electron-main'));
+  for (const s of [
+    'src/uninstallVaultsNsh.oracleClassSweep.*.test.ts',
+    'src/uninstallVaultsNsh.guardRegionSweep.equiv*.test.ts',
+    'src/uninstallVaultsNsh.hardAC.nestedDownloads.test.ts',
+  ]) assert.ok(step.run.includes(`--exclude ${s}`), s);
+  assert.match(step.run, /stay excluded here on purpose/);
+  assert.match(step.run, /PLAN\.md section 2/);
+  assert.match(step.run, /section-to-main PR/);
+  assert.ok(doc().jobs['section-soft']['timeout-minutes'] <= 15, 'soft check stays short');
+});
