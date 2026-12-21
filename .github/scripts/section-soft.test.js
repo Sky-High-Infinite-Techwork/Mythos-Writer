@@ -120,9 +120,89 @@ test('oracle-sweep exclusions in the soft check are deliberate and documented', 
     'src/uninstallVaultsNsh.oracleClassSweep.*.test.ts',
     'src/uninstallVaultsNsh.guardRegionSweep.equiv*.test.ts',
     'src/uninstallVaultsNsh.hardAC.nestedDownloads.test.ts',
-  ]) assert.ok(step.run.includes(`--exclude ${s}`), s);
+  ]) assert.ok(step.run.includes(`--exclude '${s}'`), s); // quoted globs (Claude note)
   assert.match(step.run, /stay excluded here on purpose/);
   assert.match(step.run, /PLAN\.md section 2/);
   assert.match(step.run, /section-to-main PR/);
   assert.ok(doc().jobs['section-soft']['timeout-minutes'] <= 15, 'soft check stays short');
+});
+
+// Final-gate fix round (Codex Critic): the base-ref guard must accept every branch name git allows under
+// section/, matching the section/** trigger. These rows run the real guard step in a temp git repo.
+function runBaseGuard(baseRef) {
+  const guard = steps().find((s) => String(s.name || '').includes('base is a section branch'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'section-soft-base-'));
+  try {
+    const git = (...a) => {
+      const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    git('init', '-q');
+    fs.writeFileSync(path.join(dir, 'README.md'), 'base');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'base');
+    const sha = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(dir, 'guard.sh'), guard.run);
+    const r = spawnSync('bash', [path.join(dir, 'guard.sh')], {
+      cwd: dir,
+      env: { ...process.env, BASE_REF: baseRef, BASE_SHA: sha },
+      encoding: 'utf8',
+    });
+    return { status: r.status, out: r.stdout + r.stderr };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+for (const name of ['section/fix+docs', 'section/café', 'section/a&b', 'section/x', 'section/a/b.c_d-e']) {
+  test(`base guard accepts the valid section branch ${name}`, () => {
+    const r = runBaseGuard(name);
+    assert.equal(r.status, 0, r.out);
+  });
+}
+
+const badNames = {
+  'space': 'section/a b',
+  'tab': 'section/a\tb',
+  'newline': 'section/a\nb',
+  'DEL': 'section/a\x7fb',
+  'tilde': 'section/a~b',
+  'caret': 'section/a^b',
+  'colon': 'section/a:b',
+  'question mark': 'section/a?b',
+  'asterisk': 'section/a*b',
+  'open bracket': 'section/a[b',
+  'backslash': 'section/a\\b',
+  'double dot': 'section/a..b',
+  '@{': 'section/a@{b',
+  'leading dash in a component': 'section/-a',
+  'trailing dot': 'section/a.',
+  'trailing .lock': 'section/a.lock',
+  'double slash': 'section/a//b',
+  'trailing slash': 'section/a/',
+  'component starting with dot': 'section/.a',
+  'empty name': 'section/',
+  'not a section branch': 'main',
+  'shell metacharacters only outside section/': 'feature/$(touch pwned)',
+};
+for (const [why, name] of Object.entries(badNames)) {
+  test(`base guard rejects a base with ${why}`, () => {
+    const r = runBaseGuard(name);
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /not a valid section\/\*\* branch/);
+  });
+}
+
+test('base guard passes BASE_REF only quoted, from the job env', () => {
+  const guard = steps().find((s) => String(s.name || '').includes('base is a section branch'));
+  for (const line of guard.run.split('\n')) {
+    if (line.trim().startsWith('#')) continue;
+    for (const m of line.matchAll(/\$BASE_REF/g)) {
+      const before = line[m.index - 1];
+      const after = line[m.index + m[0].length];
+      assert.ok(before === '"' && after === '"', `unquoted $BASE_REF in: ${line}`);
+    }
+  }
+  assert.equal(doc().jobs['section-soft'].env.BASE_REF, '${{ github.base_ref }}');
 });
