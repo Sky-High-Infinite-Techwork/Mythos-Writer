@@ -84,7 +84,7 @@ jobs:
           fi
           echo "Guard passed: no Windows-illegal filenames tracked."
           # Per path component, also reject Windows-reserved device names (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
-          # COM1-9, LPT1-9, and COM/LPT with a superscript 1, 2 or 3; any case, with or without an extension) and components that end in "." or " ". Components are split
+          # COM1-9, LPT1-9, and COM/LPT with a superscript 1, 2 or 3; any case, with or without an extension, also with spaces before the extension or trailing dots or spaces) and components that end in "." or " ". Components are split
           # on "/" inside each NUL-delimited name, so names with newlines are handled too.
           comps="$RUNNER_TEMP/section-soft-path-components"
           tr '/' '\0' < "$names" > "$comps"
@@ -94,7 +94,7 @@ jobs:
             crc=$?
             set -e
           }
-          reserved='(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|¹|²|³))(\..*)?$'
+          reserved='(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|¹|²|³))(?: *\..*| *[. ]*)?$'
           trailing='[. ]$'
           for rule in "$reserved" "$trailing"; do
             check_components "$rule"

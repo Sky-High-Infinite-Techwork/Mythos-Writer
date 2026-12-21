@@ -344,3 +344,22 @@ for (const [why, pick] of Object.entries(badShas)) {
     assert.match(r.out, /base commit is missing or not a 40-char sha/);
   });
 }
+
+// Fix round 6 (Codex Critic): Windows ignores spaces before the extension, and trailing dots or spaces,
+// when it recognizes reserved device names.
+for (const name of [
+  'NUL .txt', 'src/COM1  .log', 'COM\u00b9 .x', 'nul  .txt', 'src/LPT\u00b2 .dat', 'CONIN$ .txt',
+  'NUL.', 'AUX ', 'com1 ', 'src/LPT9.',
+]) {
+  test(`filename guard rejects reserved device name with spaces or trailing dots: ${JSON.stringify(name)}`, () => {
+    const r = runGuard(['ok.md', name]);
+    assert.notEqual(r.status, 0, r.out);
+  });
+}
+
+for (const name of ['NULL .txt', 'COMET .md', 'CON-x .txt', 'src/nullable .txt', 'COM10 .txt', 'console .md']) {
+  test(`filename guard accepts the normal name with a space before the extension: ${JSON.stringify(name)}`, () => {
+    const r = runGuard([name]);
+    assert.equal(r.status, 0, r.out);
+  });
+}
