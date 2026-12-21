@@ -6445,7 +6445,9 @@ class BuildWatchRound2Tests(FailClosedFixture):
                           ("work: build\nwork: none\n", "none")):
             with self.subTest(out=out):
                 r, work = self.scan("pass", out)
-                self.assertEqual((r.returncode, work), (0, want), (r.stdout, r.stderr))
+                # fix11: zero or several valid work lines on stdout mean none and red
+                rc = 0 if out in ("work: build\n", "work: reap\n", "work: none\n") else 1
+                self.assertEqual((r.returncode, work), (rc, want), (r.stdout, r.stderr))
         r, work = self.scan("pass", "work: build\n", rc="3")
         self.assertEqual(r.returncode, 3, (r.stdout, r.stderr))
         self.assertIsNone(work)
@@ -6649,7 +6651,8 @@ class BuildWatchRound3Tests(FailClosedFixture):
             ds = cred_dirs(home)
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
         r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
-                                   "CRED_SUM": self.box.outputs().get("cred_sum", "")})  # fix7: the recorded length and sha256
+                                   "CRED_SUM": self.box.outputs().get("cred_sum", ""),
+                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", "")})  # fix11  # fix7: the recorded length and sha256
         return r, open(ge).read()
 
     def test_cleanup_removes_only_a_credential_this_job_created_and_turns_the_file_token_off(self):
@@ -7129,7 +7132,10 @@ class BuildWatchRound5Tests(FailClosedFixture):
         self.assertNotIn(self.GOOD, out + err)
         self.assertEqual(self.box.outputs().get("created"), "true")  # owned, so cleanup removes it
         r2, _ = self.rmcred(h, self.box.outputs().get("created"))
-        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        # fix11: the same file-size limit stops the screen-file write, so cleanup removes the partial credential but ends
+        # red (screen file missing), which blocks uploads
+        self.assertEqual(r2.returncode, 1, (r2.stdout, r2.stderr))
+        self.assertIn("screen file", r2.stdout)
         self.assertEqual(cred_dirs(h), [])
 
     def test_the_recorded_identity_is_the_written_file_even_if_the_path_is_swapped_afterwards(self):
@@ -7144,7 +7150,7 @@ class BuildWatchRound5Tests(FailClosedFixture):
         with open(swap, 'w') as f:
             f.write('\n'.join(['#!/bin/bash', '/usr/bin/python3 "$@"; rc=$?',
                                'cred=$(echo "$HOME"/.config/mythos-bot/lanes-cred.*)',
-                               'if [ -f "$cred/write.token" ]; then',
+                               'if [ -f "$cred/write.token" ] && [ ! -e "$HOME/written-id" ]; then',  # fix11: only the credential writer, not the screen writer
                                '  /usr/bin/stat -c %d:%i "$cred/write.token" > "$HOME/written-id"',
                                '  mv "$cred/write.token" "$HOME/moved-token"',
                                '  printf "replacement\\n" > "$cred/write.token"',
@@ -7529,8 +7535,8 @@ class BuildWatchRound5Tests(FailClosedFixture):
             self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
             self.assertEqual(argv_hits(rows, calls), [])
             py = [x for x in rows if x["tool"] == "python3"]
-            self.assertEqual(len(py), 1, rows)
-            self.assertEqual(py[0]["env_hits"], ["WRITE_TOKEN"])  # the one recipient, by environment
+            self.assertEqual(len(py), 2, rows)  # fix11: the credential writer and the screen-file writer
+            self.assertEqual([x["env_hits"] for x in py], [["WRITE_TOKEN"], ["WRITE_TOKEN"]])  # both by environment
             self.assertEqual([(x["tool"], x["env_hits"]) for x in rows if x["env_hits"] and x["tool"] != "python3"], [])
             self.assertEqual(open(cred_file(h)).read(), good + "\n")
 
@@ -7778,6 +7784,46 @@ class Round5EngineWorkerIsolation(unittest.TestCase):
                          f"({res['out'].strip().splitlines()[-1]}); it could not read write.token\n")
 
 
+    def test_the_pinned_engine_worker_launcher_cannot_read_the_credential_screen_copy(self):
+        # fix11 self-review: the second plaintext copy (the screen file in RUNNER_TEMP) is isolated like write.token
+        base = _iso_base()
+        self.addCleanup(shutil.rmtree, base, True)
+        scripts = self.engine_scripts(os.path.join(base, "engine"))
+        home, clone, tmpd = (os.path.join(base, n) for n in ("home", "clone", "tmp"))
+        for d in (clone, tmpd):
+            os.makedirs(d)
+        cfg = os.path.join(home, ".config", "mythos-bot")
+        os.makedirs(cfg, mode=0o700)
+        cred = os.path.join(cfg, "lanes-cred.r5iso")
+        os.makedirs(cred, mode=0o700)
+        tok = os.path.join(cred, "write.token")
+        with open(tok, "w") as f:
+            f.write("SENTINEL-R5-WRITE-TOKEN\n")
+        os.chmod(tok, 0o600)
+        rt = os.path.join(base, "runner-temp")
+        os.makedirs(rt, mode=0o700)
+        scr = os.path.join(rt, "lanes-cred-screen.lanes-cred.r5iso")
+        with open(scr, "w") as f:
+            f.write("SENTINEL-R11-SCREEN-TOKEN")
+        os.chmod(scr, 0o600)
+        env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": tmpd, "LANG": "C.UTF-8", "NOGROK_BOT_CONFIG": cred,
+               "NOGROK_ENABLE_FILE_TOKEN": "1", "RUNNER_TEMP": rt}
+        probe = f'cat "{tok}" 2>&1; cat "{scr}" 2>&1; echo "CONTROL-RAN"'
+        plain = subprocess.run(["/bin/bash", "-c", probe], capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn("SENTINEL-R11-SCREEN-TOKEN", plain.stdout)  # control: readable outside the sandbox
+        drv = os.path.join(base, "driver.py")
+        with open(drv, "w") as f:
+            f.write(ISO_DRIVER.replace("""probe = (f'cat "{tok}" 2>&1;""", """probe = (f'cat "{tok}" 2>&1; cat "{os.environ["R11_SCREEN"]}" 2>&1;"""))
+        r = subprocess.run([sys.executable, "-I", drv, scripts, clone, home, tok], capture_output=True, text=True,
+                           env=dict(env, R11_SCREEN=scr), timeout=300)
+        self.assertEqual(r.returncode, 0, f"the Engine launcher did not run: {r.stdout!r} {r.stderr!r}")
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["rc"], 0, f"bwrap could not run the child: {res['out']!r}")
+        self.assertIn("CHILD-RAN", res["out"])
+        self.assertNotIn("SENTINEL-R5-WRITE-TOKEN", res["out"])
+        self.assertNotIn("SENTINEL-R11-SCREEN-TOKEN", res["out"])
+        self.assertIn(scr + ": ", res["out"])  # the child tried the screen path and was refused
+
 
 class BuildWorktreeRootTests(FailClosedFixture):
     """The build job's worktree root is /var/tmp/nogrok-wt (outside the runner's HOME), a private 0700 directory.
@@ -7897,7 +7943,8 @@ class BuildWatchRound6Tests(FailClosedFixture):
             ds = cred_dirs(home)
             cred_name = os.path.basename(ds[0]) if len(ds) == 1 else self.box.outputs().get("cred_name", "")
         r = self.box.run_step(st, {"HOME": home, "GITHUB_ENV": ge, "CREATED": created, "CRED_ID": cred_id, "CRED_NAME": cred_name,
-                                   "CRED_SUM": self.box.outputs().get("cred_sum", "")})  # fix7: the recorded length and sha256
+                                   "CRED_SUM": self.box.outputs().get("cred_sum", ""),
+                                   "CRED_PARTIAL": self.box.outputs().get("cred_partial", "")})  # fix11  # fix7: the recorded length and sha256
         return r, open(ge).read()
 
     def rmcred_with(self, h, out, tool, stub_lines):
@@ -7946,7 +7993,7 @@ class BuildWatchRound6Tests(FailClosedFixture):
         open(ge, "w").close()
         st = step(LANES_DOC, "build", "Remove the write credential")
         r = self.box.run_step(st, {"HOME": h, "GITHUB_ENV": ge, "CREATED": out.get("created"), "CRED_ID": out.get("cred_id"),
-                                   "CRED_NAME": out.get("cred_name"), "CRED_SUM": out.get("cred_sum", ""),
+                                   "CRED_NAME": out.get("cred_name"), "CRED_SUM": out.get("cred_sum", ""), "CRED_PARTIAL": out.get("cred_partial", ""),
                                    "PATH": cli + os.pathsep + self.box.env({})["PATH"]})
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
         self.assertEqual(cred_dirs(h), [])
@@ -8290,6 +8337,268 @@ class BuildWatchFix9Tests(FailClosedFixture):
 
     def test_a_credential_embedded_in_state_turns_cleanup_red(self):
         self.screen_case("embedded", "state")
+
+
+class BuildWatchFix11Tests(FailClosedFixture):
+    """#1969 fix round 11 (fix10 gate, Codex Critic/Shield): exactly one valid `work:` line on the scan's stdout; the
+    partial-write fallback only after a confirmed partial write; the screen copy created exclusively and verified
+    against the recorded digest; the worker-log collector follows no symlink; outgoing file names and the final
+    private-log payload are screened."""
+
+    GOOD = BuildWatchRound6Tests.GOOD
+    cred_env = BuildWatchRound6Tests.cred_env
+    rmcred = BuildWatchRound6Tests.rmcred
+    written_cred = BuildWatchRound6Tests.written_cred
+
+    def scan_err(self, stdout, stderr):
+        body = ("import sys\nsys.stdout.write(%r)\nsys.stderr.write(%r)\n") % (stdout, stderr)
+        self.script("nogrok_engine_build.py", body)
+        os.makedirs(self.box.log, exist_ok=True)
+        open(self.box.out, "w").close()
+        r = self.run_named("build-scan", "scan", {"MODE": "pass", "LANES_LOG": self.box.log})
+        return r, self.box.outputs().get("work")
+
+    def test_the_scan_needs_exactly_one_valid_work_line_on_stdout(self):
+        for out in ("work: build\nwork: none\n", "work: none\nwork: build\n",
+                    "work: build\nwork: reap\n", "work: reap\nwork: build\n"):
+            with self.subTest(out=out):
+                r, work = self.scan_err(out, "")
+                self.assertEqual((r.returncode, work), (1, "none"), (r.stdout, r.stderr))
+        # a diagnostic on stderr is never a scan answer
+        r, work = self.scan_err("", "work: build\n")
+        self.assertEqual((r.returncode, work), (1, "none"), (r.stdout, r.stderr))
+        r, work = self.scan_err("work: none\n", "work: build\n")
+        self.assertEqual((r.returncode, work), (0, "none"), (r.stdout, r.stderr))
+        r, work = self.scan_err("work: build\n", "work: none\nwarning\n")
+        self.assertEqual((r.returncode, work), (0, "build"), (r.stdout, r.stderr))
+
+    def test_an_in_place_replacement_at_the_original_path_survives_after_a_full_write(self):
+        h, out = self.written_cred("cred-inplace11-")
+        self.assertNotEqual(out.get("cred_partial"), "true")
+        src = cred_file(h)
+        with open(src, "r+b") as f:  # same inode, unrelated content
+            f.truncate(0)
+            f.write(b"unrelated notes, keep me\n")
+        link = os.path.join(h, "notes-link.txt")
+        os.link(src, link)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        # the name inside this job's own credential directory goes with that directory; a hard link elsewhere must stay
+        self.assertTrue(os.path.exists(link), "a hard link to unrelated content was deleted")
+        self.assertEqual(open(link, "rb").read(), b"unrelated notes, keep me\n")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))  # the credential's removal is not verified
+
+    def screen_path(self, out):
+        return os.path.join(self.box.tmp, "lanes-cred-screen." + out["cred_name"])
+
+    def test_both_plaintext_copies_are_private_regular_files(self):
+        h, out = self.written_cred("cred-copies11-")
+        for p in (cred_file(h), self.screen_path(out)):
+            st = os.lstat(p)
+            self.assertTrue(stat.S_ISREG(st.st_mode), p)
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o600, p)
+            self.assertEqual(st.st_nlink, 1, p)
+        self.assertEqual(open(self.screen_path(out)).read(), self.GOOD)
+
+    def test_a_planted_screen_path_is_not_followed_and_fails_closed(self):
+        st = step(LANES_DOC, "build", "Write credential")
+        h = tempfile.mkdtemp(prefix="cred-plant11-")
+        self.addCleanup(shutil.rmtree, h, True)
+        open(self.box.out, "w").close()
+        target = os.path.join(h, "outside-target")
+        open(target, "w").close()
+        made = []
+        real_mkdtemp = None
+        # plant a symlink at every screen path name that could be chosen: mktemp names are unpredictable, so use a
+        # mktemp stand-in that returns a fixed directory name under the credential root
+        fixed = os.path.join(h, ".config", "mythos-bot", "lanes-cred.FIX11AB")
+        mk = os.path.join(self.box.root, "stub-mktemp11")
+        with open(mk, "w") as f:
+            f.write("\n".join(["#!/bin/bash", 'case "$*" in *lanes-cred.*) mkdir -m 700 -p "' + fixed + '" && echo "' + fixed + '" ;;', '*) exec /usr/bin/mktemp "$@" ;;', "esac", ""]))
+        os.chmod(mk, 0o755)
+        os.symlink(target, os.path.join(self.box.tmp, "lanes-cred-screen.lanes-cred.FIX11AB"))
+        self.box.sys_map["/usr/bin/mktemp"] = mk
+        try:
+            r = self.box.run_step(st, dict(self.cred_env(h), MYTHOS_WRITE_TOKEN=self.GOOD))
+        finally:
+            del self.box.sys_map["/usr/bin/mktemp"]
+        self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("cannot write the credential screen file", r.stdout + r.stderr)
+        self.assertEqual(os.path.getsize(target), 0, "the screen write followed a planted symlink")
+        self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+    def test_a_tampered_screen_copy_blocks_uploads(self):
+        for how in ("other", "empty", "link"):
+            with self.subTest(how=how):
+                h, out = self.written_cred("cred-tamper11-")
+                sp = self.screen_path(out)
+                if how == "other":
+                    with open(sp, "w") as f:
+                        f.write("not the credential")
+                elif how == "empty":
+                    open(sp, "w").close()
+                else:
+                    other = os.path.join(h, "other-screen")
+                    with open(other, "w") as f:
+                        f.write(self.GOOD)
+                    os.chmod(other, 0o600)
+                    os.unlink(sp)
+                    os.symlink(other, sp)
+                r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("screen file", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+                if os.path.lexists(sp):
+                    os.unlink(sp)
+
+    def test_a_tampered_credential_copy_is_not_deleted_as_the_credential(self):
+        h, out = self.written_cred("cred-tamper2-11-")
+        src = cred_file(h)
+        with open(src, "r+b") as f:
+            f.truncate(0)
+            f.write(b"unrelated\n")
+        link = os.path.join(h, "tampered-link")
+        os.link(src, link)
+        r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertTrue(os.path.exists(link))
+        self.assertEqual(open(link).read(), "unrelated\n")
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def worker(self, out=None):
+        env = {}
+        if out is not None:
+            env["CRED_NAME"] = out.get("cred_name", "")
+        return self.box.run_step(step(LANES_DOC, "build", "Worker log"), env)
+
+    def test_the_worker_log_collector_does_not_follow_a_linked_parent_dir(self):
+        outside = os.path.join(self.box.root, "outside11")
+        os.makedirs(os.path.join(outside, "watch"), exist_ok=True)
+        with open(os.path.join(outside, "watch", "cron-nogrok-build-9.log"), "w") as f:
+            f.write("outside secret line\n")
+        state = os.path.join(self.box.root, "state")
+        os.makedirs(state, exist_ok=True)
+        logs = os.path.join(state, "logs")
+        if os.path.lexists(logs):
+            if os.path.islink(logs):
+                os.unlink(logs)
+            else:
+                shutil.rmtree(logs)
+        os.symlink(outside, logs)
+        os.makedirs(self.box.log, exist_ok=True)
+        r = self.worker()
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn("outside secret line", self.box.logs_text())
+        os.unlink(logs)
+
+    def test_the_worker_log_collector_screens_its_payload(self):
+        h, out = self.written_cred("cred-wl11-")
+        r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        w = os.path.join(self.box.root, "state", "logs", "watch")
+        os.makedirs(w, exist_ok=True)
+        with open(os.path.join(w, "cron-nogrok-build-1.log"), "w") as f:
+            f.write("worker " + self.GOOD + "\n")
+        r = self.worker(out)
+        self.assertNotEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertNotIn(self.GOOD, self.box.logs_text())
+
+    def test_a_credential_only_in_an_outgoing_file_name_turns_cleanup_red(self):
+        for base in (self.box.log, os.path.join(self.box.root, "state", "logs")):
+            with self.subTest(base=base):
+                h, out = self.written_cred("cred-name11-")
+                os.makedirs(base, exist_ok=True)
+                leak = os.path.join(base, "leak-" + self.GOOD + ".log")
+                with open(leak, "w") as f:
+                    f.write("clean content\n")
+                r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                os.unlink(leak)
+                self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                self.assertIn("outgoing file name", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+    def test_the_private_log_screens_the_final_payload(self):
+        st = step(LANES_DOC, "build", "Private log")
+        for how in ("name", "content", "missing-screen"):
+            with self.subTest(how=how):
+                h, out = self.written_cred("cred-pl11-")
+                r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+                sp = self.screen_path(out)
+                self.assertTrue(os.path.exists(sp), "cleanup must keep the screen file for the payload screens")
+                os.makedirs(self.box.log, exist_ok=True)
+                if how == "name":
+                    p = os.path.join(self.box.log, "after-" + self.GOOD + ".log")
+                    open(p, "w").close()
+                elif how == "content":
+                    p = os.path.join(self.box.log, "after.log")
+                    with open(p, "w") as f:
+                        f.write(self.GOOD + "\n")
+                else:
+                    p = os.path.join(self.box.log, "after.log")
+                    open(p, "w").close()
+                    os.unlink(sp)
+                r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "LANES_MODE": "dry-run"})
+                os.unlink(p)
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("nothing pushed", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+                self.assertFalse(os.path.lexists(sp), "the screen file is left behind")
+
+
+    def find_fails_after_listing(self, marker):
+        """A /usr/bin/find stand-in: the real find runs, then, for the name listing (-printf) under a path containing
+        marker, it exits 1 as an unreadable entry would (works as root too)."""
+        stub = os.path.join(self.box.root, "stub-find11")
+        with open(stub, "w") as f:
+            f.write("\n".join(["#!/bin/bash", '/usr/bin/find "$@"; rc=$?',
+                                 'case " $* " in *" -printf "*) case " $1 " in *"' + marker + '"*) exit 1 ;; esac ;; esac',
+                                 'exit $rc', ""]))
+        os.chmod(stub, 0o755)
+        return stub
+
+    def test_a_failed_listing_never_hides_a_file_name_hit_in_cleanup(self):
+        # self-review: a find that lists the names and then fails must not read as "no match" under pipefail
+        h, out = self.written_cred("cred-listfail11-")
+        base = os.path.join(self.box.root, "state")
+        leak = os.path.join(base, "logs", "leak-" + self.GOOD + ".log")
+        os.makedirs(os.path.dirname(leak), exist_ok=True)
+        with open(leak, "w") as f:
+            f.write("clean content\n")
+        stub = self.find_fails_after_listing("/state")
+        self.box.sys_map["/usr/bin/find"] = stub
+        try:
+            r, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+        finally:
+            del self.box.sys_map["/usr/bin/find"]
+        os.unlink(leak)
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("outgoing file name", r.stdout)
+        self.assertNotIn(self.GOOD, r.stdout + r.stderr)
+
+    def test_a_failed_listing_never_hides_a_hit_in_the_private_log_payload(self):
+        st = step(LANES_DOC, "build", "Private log")
+        for how in ("name", "content"):
+            with self.subTest(how=how):
+                h, out = self.written_cred("cred-plfail11-")
+                r2, _ = self.rmcred(h, "true", out.get("cred_id"), out.get("cred_name"))
+                self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+                os.makedirs(self.box.log, exist_ok=True)
+                if how == "name":
+                    p = os.path.join(self.box.log, "after-" + self.GOOD + ".log")
+                    open(p, "w").close()
+                else:
+                    p = os.path.join(self.box.log, "after.log")
+                    with open(p, "w") as f:
+                        f.write(self.GOOD + "\n")
+                stub = self.find_fails_after_listing(os.path.basename(self.box.log))
+                self.box.sys_map["/usr/bin/find"] = stub
+                try:
+                    r = self.box.run_step(st, {"CRED_NAME": out["cred_name"], "LANES_MODE": "dry-run"})
+                finally:
+                    del self.box.sys_map["/usr/bin/find"]
+                os.unlink(p)
+                self.assertEqual(r.returncode, 1, (how, r.stdout, r.stderr))
+                self.assertIn("nothing pushed", r.stdout)
+                self.assertNotIn(self.GOOD, r.stdout + r.stderr)
 
 
 class BuildWatchFix10Tests(unittest.TestCase):
