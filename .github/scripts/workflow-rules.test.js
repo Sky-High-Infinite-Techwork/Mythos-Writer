@@ -197,3 +197,5 @@ test('deleted workflows are absent', () => {
 require('./batch-automerge.test.js');
 // Phase 1 unattended controller and workflow contracts. Loaded here so CI runs it.
 require('./unattended.test.js');
+// section-soft.yml regression rows (PR #1970). Loaded here so CI runs it.
+require('./section-soft.test.js');

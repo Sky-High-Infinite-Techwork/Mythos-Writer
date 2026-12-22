@@ -1,0 +1,171 @@
+name: Section soft checks
+
+# Soft, fast checks for part PRs whose base is a section/** branch (Skyy, Dec 19, 2026, 6:13 PM MT).
+# Part PRs merge into their section branch on these checks only. The full CI (ci.yml) and the
+# tip-bound mythos/final-gate run on the one PR from the section branch into main.
+# Steps are copied from ci.yml (setup, lint, typecheck) and its diff-guard job.
+# The job name "section-soft" is the check the section/** ruleset requires.
+
+on:
+  pull_request:
+    branches: ['section/**']
+    # edited covers a retarget (base change), so the required check still reports on the new base.
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: section-soft-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  section-soft:
+    name: section-soft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      BASE_REF: ${{ github.base_ref }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Guard, the base is a section branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Accept any branch name git allows under section/, matching the section/** trigger (e.g. section/fix+docs,
+          # section/café). git check-ref-format rejects control chars, space, ~ ^ : ? * [ \ , "..", "@{",
+          # a trailing "." or ".lock", "//", a leading or trailing "/", and components starting with ".".
+          # A "-" inside the name (section/-a, section/foo/-bar) is valid: the name always starts with "section/",
+          # and BASE_REF is only ever passed as a quoted argument, so it can never be read as an option.
+          # BASE_REF comes from the job env and is always quoted, never interpolated into the shell.
+          if [[ "$BASE_REF" != section/?* ]] \
+            || ! git check-ref-format --branch "$BASE_REF" >/dev/null 2>&1; then
+            echo '::error::base is not a valid section/** branch'
+            exit 1
+          fi
+          # No fetch: checkout runs with persist-credentials: false, so a fetch fails on a private repo.
+          # fetch-depth: 0 already has the base commit in the PR merge commit's history.
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(git cat-file -t "$BASE_SHA" 2>/dev/null)" != commit ]; then
+            echo "::error::base commit is missing or not a 40-char sha"
+            exit 1
+          fi
+
+      - name: Scan the diff for committed secrets
+        run: node .github/scripts/diff-guard.js
+
+      - name: Guard, no Windows-illegal filenames in repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          # NUL-delimited (-z), so git never quotes non-ASCII names like caf\303\251.md with backslashes.
+          names="$RUNNER_TEMP/section-soft-tracked-names"
+          git ls-files -z > "$names"
+          set +e
+          grep -zqP '[\\\x01-\x1f<>:"|?*]' "$names"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo 'ERROR: tracked filenames contain Windows-illegal characters (one of: \ < > : " | ? *, or a control character):'
+            grep -zP '[\\\x01-\x1f<>:"|?*]' "$names" | tr '\0' '\n'
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "ERROR: filename check failed (grep exit $rc)"
+            exit 1
+          fi
+          echo "Guard passed: no Windows-illegal filenames tracked."
+          # Per path component, also reject Windows-reserved device names (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+          # COM1-9, LPT1-9, and COM/LPT with a superscript 1, 2 or 3; any case, with or without an extension, also with spaces before the extension or trailing dots or spaces) and components that end in "." or " ". Components are split
+          # on "/" inside each NUL-delimited name, so names with newlines are handled too.
+          comps="$RUNNER_TEMP/section-soft-path-components"
+          tr '/' '\0' < "$names" > "$comps"
+          check_components() { # $1 = PCRE for one component; sets crc to grep's exit code
+            set +e
+            LC_ALL=C.UTF-8 grep -zqP "$1" "$comps"
+            crc=$?
+            set -e
+          }
+          reserved='(?i)^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)([1-9]|¹|²|³))(?: *\.| *$|$)'
+          trailing='[. ]$'
+          for rule in "$reserved" "$trailing"; do
+            check_components "$rule"
+            if [ "$crc" -eq 0 ]; then
+              echo 'ERROR: tracked paths contain a Windows-reserved device name or a component ending in "." or " ":'
+              LC_ALL=C.UTF-8 grep -zP "$rule" "$comps" | tr '\0' '\n'
+              exit 1
+            elif [ "$crc" -ne 1 ]; then
+              echo "ERROR: filename check failed (grep exit $crc)"
+              exit 1
+            fi
+          done
+          echo 'Guard passed: no Windows-reserved device names or trailing dots or spaces.'
+
+      - name: Guard, all .github/workflows/*.yml files must parse as valid YAML
+        run: python3 .github/scripts/check-workflow-yaml.py
+
+      - name: Deinit stale git submodule registrations
+        run: git submodule deinit --all -f 2>/dev/null || true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Cache node_modules
+        id: nm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            frontend/node_modules
+            electron-main/node_modules
+            shared/node_modules
+            ~/.cache/electron
+          key: nm-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: source scripts/ci-retry.sh && retry npm ci
+
+      - name: Lint (frontend)
+        run: npm run lint -w frontend
+
+      - name: Type-check (frontend)
+        run: npm run typecheck -w frontend
+
+      - name: Type-check (electron-main)
+        run: npm run typecheck -w electron-main
+
+      # Quick tests: only the test files vitest sees as affected by the changes since the
+      # merge-base with the section branch. The full unit suites run in ci.yml on the section-to-main PR.
+      - name: Quick tests (electron-main, changed only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mb=$(git merge-base "$BASE_SHA" HEAD)
+          # The vault-uninstaller oracle sweeps (oracleClassSweep.*, guardRegionSweep.equiv*, hardAC.nestedDownloads)
+          # stay excluded here on purpose. They pass on Linux, but they are slow: 36 files / 9648 tests took 22 min
+          # locally, and ci.yml runs them in its own oracle-sweeps job (2 shards, ~21 min per shard, 40 min timeout).
+          # That does not fit this soft check's 15 min timeout or the plan's "a few minutes", and PLAN.md section 2
+          # says part PRs get "No oracle-sweeps". They run in full CI on the section-to-main PR.
+          npm run test -w electron-main -- --changed "$mb" --passWithNoTests \
+            --exclude 'src/uninstallVaultsNsh.oracleClassSweep.*.test.ts' \
+            --exclude 'src/uninstallVaultsNsh.guardRegionSweep.equiv*.test.ts' \
+            --exclude 'src/uninstallVaultsNsh.hardAC.nestedDownloads.test.ts'
+
+      - name: Quick tests (frontend, changed only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mb=$(git merge-base "$BASE_SHA" HEAD)
+          npm run test -w frontend -- --changed "$mb" --passWithNoTests
