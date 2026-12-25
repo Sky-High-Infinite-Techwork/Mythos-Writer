@@ -26,6 +26,9 @@ xvfb-run --auto-servernum npx playwright test e2e/<spec>.spec.ts --reporter=list
 npm run preflight                       # full CI-parity gate; `-- --fast` skips e2e (CI-PREFLIGHT.md)
 ```
 
+## Pre-check before you push or say "done" (required)
+Run the builder pre-check in `.claude/skills/builder-precheck/SKILL.md` (Cursor: `.cursor/rules/builder-precheck.mdc`) on your final commit; those files hold the steps.
+
 ## Tests
 - If a change alters behavior, add or update tests in the same PR. Each new test must fail before the fix.
 - Never weaken a test to get green: no deleted assertions, `.skip`/`.only`, widened timeouts or looser locators.
@@ -45,4 +48,4 @@ npm run preflight                       # full CI-parity gate; `-- --fast` skips
 - After deleting, renaming or moving a file, symbol, view or path, rg the repo for the old name and fix every comment, doc and spec that still names it in the same PR.
 
 ## Final report
-What changed; tests added or relied on; why `ci` and `notes-windows` should pass (or why N/A); remaining risks.
+The `Pre-check:` block; what changed; tests added or relied on; why `ci` and `notes-windows` should pass (or why N/A); remaining risks.
