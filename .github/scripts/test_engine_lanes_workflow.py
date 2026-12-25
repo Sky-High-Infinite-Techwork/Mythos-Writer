@@ -5020,7 +5020,8 @@ PATHPIN_SITES = (  # steps that run Engine code from a script file with no token
     ("tick", "fix", ("nogrok_autofix.py",)), ("tick", "scan", ("nogrok_final_gate.py",)),
     ("gate", "pass", ("nogrok_final_gate.py",)), ("fix", "round", ("nogrok_autofix.py",)),
 )
-# Engine 605f38a0 scripts the steps start with /usr/bin/python3 that reach none of gh_ro, gh_fallback, gh_auth,
+# Engine 64445bb6 (re-checked from 605f38a0: engine_state.py only gained a docstring line and one RULES row) scripts
+# the steps start with /usr/bin/python3 that reach none of gh_ro, gh_fallback, gh_auth,
 # gate_arm_automerge or nogrok_engine_proof (their import closure) and run git only with a fixed PATH or none: they
 # hold no token either (persist unsets DATA_TOKEN and CONTROL first), so they carry no pin.
 R7_NO_GH_SCRIPTS = ("engine_state.py", "data_repo_cutover.py", "electron_cache.py")  # ("$PY" -c json reads: no Engine)
