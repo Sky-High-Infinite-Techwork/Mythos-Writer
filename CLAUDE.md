@@ -39,6 +39,20 @@ npm run preflight                       # full CI-parity gate; `-- --fast` skips
 - Match import casing exactly (Linux CI is case-sensitive).
 - Build filesystem paths with `path` helpers; never hardcode separators.
 
+## Keep sessions small (Skyy, 2026-12-27)
+1. One session, one job. When the job is finished, write the note and stop. New work goes to a new session.
+2. Read only what the job needs: one section or a line range, not whole files. Never skip a safety or checking rule to save tokens. When unsure, read it.
+3. Take fewer, bigger steps. Put commands that don't depend on each other in one call. Print only the lines you need; save long output to a file and search it.
+4. Save the job's note at each finished piece of work and before any wait, not after every small step. Keep it to about one screen, with links, and no secrets. Lane builders: the note is your one `HANDOFF` comment on the PR, edited in place. Other jobs: one comment on the issue or PR with Goal, Now, Next step, Branch and last commit, Decisions, Key facts, Ruled out.
+5. After a compression, or when picking up a job, read the note first. Then recheck the current commit, whether each approval still covers it, and the required checks. The live state wins over the note. Don't re-read files the note covers unless they changed.
+6. Wake up less: wait for an event, not a timer. Message another session only for a result, a blocker or a question.
+7. If a session has been quiet for over an hour and new work comes in, start a new session from the note (review and CI-fix rounds still go to the lane's own agent).
+8. When the note passes its cap, tidy it, but keep a line for every decision and everything ruled out.
+
+## Compact instructions
+When you compress this conversation, keep these word for word: the job and its links, the branch and last commit, the exact next step, every decision or approval from Skyy with its date, everything ruled out and why, open blockers, and the ids of anything still running or waited on. Drop file contents, logs and finished steps, and keep a path or link to each instead.
+After a compression, read the job's note first. Then recheck the current commit, the approvals and the required checks.
+
 ## Code hygiene
 
 - ARIA: prefer native elements; any role you add follows its full WAI-ARIA pattern; never aria-label a plain span/div; never leave a focusable control inside an aria-hidden subtree; run axe on changed components.
